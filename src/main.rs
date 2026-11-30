@@ -1,5 +1,6 @@
 mod buffer;
 mod editor;
+mod execution;
 mod file;
 mod language;
 mod screen;
@@ -20,6 +21,7 @@ use std::ffi::OsString;
 use std::io::{self, BufWriter, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 const HELP: &str = "flatcode — full-screen ProperTee editor
 Usage: flatcode [--vi | --standard] [--] [FILE]
@@ -28,7 +30,8 @@ Open a UTF-8 script, or start an untitled buffer. A new path is created on save.
 Use --vi to start in vi normal mode, or --standard for direct text entry.
 The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
-F1 help    F2 switch mode    F4 format    Tab complete
+F1 help    F2 switch mode    F4 format    Tab complete    Ctrl+K check syntax
+F7 run     F8 debug / continue    F9 toggle breakpoint
 Ctrl+O open    Ctrl+S save    Ctrl+F find    Ctrl+Q quit";
 
 enum Args {
@@ -120,10 +123,20 @@ fn run(mode: Mode, path: Option<PathBuf>) -> io::Result<()> {
     let mut output = BufWriter::new(io::stdout().lock());
     let mut view = screen::View::default();
     let colors = std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty());
+    let mut size = terminal::size()?;
+    let mut redraw = true;
     while !editor.quit {
-        let size = terminal::size()?;
-        view.draw(&mut output, &editor, size, colors)?;
+        let update = editor.poll_execution();
+        if redraw || update {
+            size = terminal::size()?;
+            view.draw(&mut output, &editor, size, colors)?;
+        }
+        if editor.execution_active() && !event::poll(Duration::from_millis(30))? {
+            redraw = false;
+            continue;
+        }
         editor.handle(event::read()?, usize::from(size.1.saturating_sub(2).max(1)));
+        redraw = true;
     }
     Ok(())
 }

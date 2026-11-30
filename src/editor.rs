@@ -1,7 +1,9 @@
 use crate::buffer::{Buffer, TAB_STOP};
+use crate::execution::{self, Execution, Kind, Tab};
 use crate::file::ScriptFile;
 use crate::language::{self, Completion, Syntax};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use propertee_core::interp::DebugCommand;
 use std::mem;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -94,6 +96,7 @@ pub enum Panel {
     Help,
     Prompt(Input),
     Confirm(Action),
+    Execution(Box<Execution>),
 }
 
 enum Clipboard {
@@ -152,6 +155,7 @@ impl Editor {
                 match &mut self.panel {
                     Panel::Prompt(input) => input.insert(&text),
                     Panel::Editing if self.mode != Mode::ViNormal => {
+                        self.message.clear();
                         let text = text.replace("\r\n", "\n").replace('\r', "\n");
                         self.buffer
                             .insert(&text.replace('\n', self.buffer.newline()));
@@ -259,6 +263,111 @@ impl Editor {
         };
     }
 
+    fn check_syntax(&mut self) {
+        self.message = match language::check_syntax(self.buffer.text()) {
+            Ok(()) => "Syntax OK".into(),
+            Err(e) => {
+                self.buffer
+                    .go_to_source(e.line.max(1) as u32, e.col.max(0) as u32);
+                e.message
+            }
+        };
+    }
+
+    fn launch(&mut self, kind: Kind) {
+        self.buffer.end_typing();
+        self.completion = None;
+        self.found = None;
+        self.vi_prefix = None;
+        self.message.clear();
+        match Execution::start(
+            kind,
+            self.buffer.text(),
+            self.file.path.as_deref(),
+            &self.buffer.breakpoints,
+        ) {
+            Ok(run) => self.panel = Panel::Execution(Box::new(run)),
+            Err(e) => self.message = format!("Could not start {}: {e}", kind.name()),
+        }
+    }
+
+    pub fn execution_active(&self) -> bool {
+        matches!(&self.panel, Panel::Execution(run) if run.active())
+    }
+
+    pub fn poll_execution(&mut self) -> bool {
+        let Panel::Execution(run) = &mut self.panel else {
+            return false;
+        };
+        let was_positioned = run.location().is_some();
+        let changed = run.poll(&self.buffer.breakpoints);
+        if changed && !was_positioned {
+            if let Some(at) = run.entry_location() {
+                self.buffer.go_to_source(at.line, at.column);
+            }
+        }
+        changed
+    }
+
+    fn breakpoint(&mut self) {
+        let action = if self.buffer.toggle_breakpoint() {
+            "set"
+        } else {
+            "removed"
+        };
+        self.message = format!("Breakpoint {action} at line {}", self.buffer.row() + 1);
+    }
+
+    fn execution_key(&mut self, mut run: Box<Execution>, key: KeyEvent, body: usize) {
+        let page = execution::pane_height(body).saturating_sub(1).max(1);
+        let limit = run.rows().saturating_sub(page);
+        let scroll = run.scroll.min(limit);
+        match key.code {
+            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                drop(run);
+                self.request(Action::Quit);
+                return;
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => run.stop(),
+            KeyCode::Char(_) if !printable(key) => {}
+            KeyCode::Esc if !run.active() => return,
+            KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => run.stop(),
+            KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
+                self.launch(Kind::Run);
+                return;
+            }
+            KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
+                self.launch(Kind::Debug);
+                return;
+            }
+            KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
+            KeyCode::F(10) | KeyCode::Char('n') => run.resume(DebugCommand::StepOver),
+            KeyCode::F(11) if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                run.resume(DebugCommand::StepOut)
+            }
+            KeyCode::Char('o') => run.resume(DebugCommand::StepOut),
+            KeyCode::F(11) | KeyCode::Char('s') => run.resume(DebugCommand::StepInto),
+            KeyCode::F(9) | KeyCode::Char('b') => {
+                self.buffer.toggle_breakpoint();
+                run.sync_breakpoints(&self.buffer.breakpoints);
+            }
+            KeyCode::Tab | KeyCode::BackTab => run.toggle_tab(),
+            KeyCode::Up | KeyCode::Char('k') => self.buffer.vertical(-1, false),
+            KeyCode::Down | KeyCode::Char('j') => self.buffer.vertical(1, false),
+            KeyCode::PageUp if run.tab == Tab::Output => run.scroll = (scroll + page).min(limit),
+            KeyCode::PageDown if run.tab == Tab::Variables => {
+                run.scroll = (scroll + page).min(limit)
+            }
+            KeyCode::PageUp | KeyCode::PageDown => run.scroll = scroll.saturating_sub(page),
+            KeyCode::Home => run.scroll = if run.tab == Tab::Output { limit } else { 0 },
+            KeyCode::End => run.scroll = if run.tab == Tab::Output { 0 } else { limit },
+            KeyCode::Left => run.left = run.left.saturating_sub(8),
+            KeyCode::Right => run.pan_right(page),
+            _ => {}
+        }
+        self.panel = Panel::Execution(run);
+    }
+
     fn submit(&mut self, input: Input) {
         match input.kind {
             PromptKind::Find => {
@@ -307,6 +416,10 @@ impl Editor {
             ("e", "") => self.prompt(PromptKind::Open, String::new()),
             ("e", path) => self.request(Action::Open(path.into())),
             ("format", "") => self.format(),
+            ("check", "") => self.check_syntax(),
+            ("run", "") => self.launch(Kind::Run),
+            ("debug", "") => self.launch(Kind::Debug),
+            ("break", "") => self.breakpoint(),
             ("help", "") => self.panel = Panel::Help,
             ("", "") => {}
             _ => self.message = format!("Unknown command: {input}"),
@@ -399,6 +512,7 @@ impl Editor {
             self.buffer.end_typing();
         }
         match mem::replace(&mut self.panel, Panel::Editing) {
+            Panel::Execution(run) => return self.execution_key(run, k, page),
             Panel::Help => return,
             Panel::Confirm(action) => {
                 match k.code {
@@ -450,6 +564,7 @@ impl Editor {
                 KeyCode::Char('o') => self.prompt(PromptKind::Open, String::new()),
                 KeyCode::Char('q') => self.request(Action::Quit),
                 KeyCode::Char('f') => self.prompt(PromptKind::Find, String::new()),
+                KeyCode::Char('k') => self.check_syntax(),
                 KeyCode::Char('h') => self.prompt(PromptKind::ReplaceFind, String::new()),
                 KeyCode::Char('z') => self.buffer.undo(),
                 KeyCode::Char('y' | 'r') => self.buffer.redo(),
@@ -486,6 +601,9 @@ impl Editor {
             KeyCode::F(4) => self.format(),
             KeyCode::F(5) => self.prompt(PromptKind::ReplaceFind, String::new()),
             KeyCode::F(6) => self.prompt(PromptKind::SaveAs(None), String::new()),
+            KeyCode::F(7) => self.launch(Kind::Run),
+            KeyCode::F(8) => self.launch(Kind::Debug),
+            KeyCode::F(9) => self.breakpoint(),
             KeyCode::Char('F' | 'f')
                 if k.modifiers.contains(KeyModifiers::ALT)
                     && (shift || k.code == KeyCode::Char('F')) =>

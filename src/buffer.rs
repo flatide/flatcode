@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -59,6 +59,7 @@ pub struct Buffer {
     redo: Vec<Change>,
     typing: bool,
     pub revision: u64,
+    pub breakpoints: BTreeSet<u32>,
 }
 
 impl Buffer {
@@ -73,6 +74,7 @@ impl Buffer {
             redo: Vec::new(),
             typing: false,
             revision: 0,
+            breakpoints: BTreeSet::new(),
         }
     }
 
@@ -174,6 +176,20 @@ impl Buffer {
         self.preferred_column = None;
     }
 
+    // ProperTee reports one-based lines and zero-based Unicode character columns.
+    pub fn go_to_source(&mut self, line: u32, column: u32) {
+        let row = (line.saturating_sub(1) as usize).min(self.rows() - 1);
+        let mut chars = 0;
+        for (offset, grapheme) in self.line(row).grapheme_indices(true) {
+            chars += grapheme.chars().count();
+            if chars > column as usize {
+                self.go(self.start(row) + offset, false);
+                return;
+            }
+        }
+        self.go(self.end(row), false);
+    }
+
     pub fn vertical(&mut self, delta: isize, select: bool) {
         let column = self.preferred_column.unwrap_or_else(|| self.column());
         let row = self.row().saturating_add_signed(delta).min(self.rows() - 1);
@@ -240,10 +256,49 @@ impl Buffer {
     }
 
     fn splice(&mut self, range: Range<usize>, value: &str, cursor: usize) {
-        self.text.replace_range(range, value);
-        self.starts = line_starts(&self.text);
+        let old_len = self.text.len();
+        let first_row = self.row_at(range.start);
+        self.text.replace_range(range.clone(), value);
+        let old_starts = std::mem::replace(&mut self.starts, line_starts(&self.text));
+        if !self.breakpoints.is_empty() {
+            let replacement_end = range.start + value.len();
+            let last_row = self.row_at(replacement_end);
+            self.breakpoints = self
+                .breakpoints
+                .iter()
+                .filter_map(|&line| {
+                    let row = line as usize - 1;
+                    let byte = old_starts[row];
+                    let new_row = if byte < range.start {
+                        self.row_at(byte)
+                    } else if byte >= range.end {
+                        self.row_at(replacement_end + (byte - range.end))
+                    } else if value.is_empty()
+                        && old_starts.get(row + 1).copied().unwrap_or(old_len) <= range.end
+                    {
+                        return None; // the entire marked line was removed
+                    } else {
+                        // For a rewritten block (e.g. Format), retain relative line numbers.
+                        (self.row_at(range.start) + row - first_row).min(last_row)
+                    };
+                    u32::try_from(new_row + 1).ok()
+                })
+                .collect();
+        }
         self.go(cursor, false);
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn toggle_breakpoint(&mut self) -> bool {
+        let Ok(line) = u32::try_from(self.row() + 1) else {
+            return false;
+        };
+        if self.breakpoints.remove(&line) {
+            false
+        } else {
+            self.breakpoints.insert(line);
+            true
+        }
     }
 
     pub fn replace(&mut self, range: Range<usize>, value: &str, cursor: usize) {

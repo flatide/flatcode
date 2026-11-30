@@ -2,7 +2,52 @@ use crate::buffer::Buffer;
 use crossterm::style::Color;
 use propertee_cli::{format, line_editor};
 use propertee_core::parser::{self, Piece, PieceKind};
+use propertee_core::SyntaxError;
+use std::borrow::Cow;
 use std::ops::Range;
+
+fn lone_returns(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices('\r')
+        .map(|(i, _)| i)
+        .filter(|&i| text.as_bytes().get(i + 1) != Some(&b'\n'))
+}
+
+// The editor treats a lone CR as a line ending. The engine counts only LF.
+// Adjust trivia so each token begins at its editor line and character column.
+pub fn script_source(source: &str) -> Cow<'_, str> {
+    if lone_returns(source).next().is_none() {
+        return Cow::Borrowed(source);
+    }
+    let mut snapshot = String::with_capacity(source.len());
+    for piece in parser::pieces(source) {
+        let part = piece.text(source);
+        if matches!(piece.kind, PieceKind::Whitespace | PieceKind::BlockComment) {
+            let mut start = 0;
+            for i in lone_returns(part) {
+                snapshot.push_str(&part[start..i]);
+                snapshot.push('\n');
+                start = i + 1;
+            }
+            snapshot.push_str(&part[start..]);
+        } else {
+            snapshot.push_str(part);
+            if piece.kind == PieceKind::String {
+                let missing = lone_returns(part).count();
+                if missing > 0 {
+                    // Keep the literal byte-for-byte, then realign the next token.
+                    snapshot.extend(std::iter::repeat_n('\n', missing));
+                    let tail = part.rsplit(['\r', '\n']).next().unwrap_or_default();
+                    snapshot.extend(std::iter::repeat_n(' ', tail.chars().count()));
+                }
+            }
+        }
+    }
+    Cow::Owned(snapshot)
+}
+
+pub fn check_syntax(source: &str) -> Result<(), SyntaxError> {
+    parser::parse(&script_source(source), "<memory>").map(drop)
+}
 
 pub struct Token {
     pub piece: Piece,

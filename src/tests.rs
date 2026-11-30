@@ -1,5 +1,6 @@
 use crate::buffer::Buffer;
 use crate::editor::{Editor, Mode, Panel};
+use crate::execution::{Execution, State, Tab};
 use crate::file::ScriptFile;
 use crate::language::{format_buffer, Syntax};
 use crate::screen::View;
@@ -163,6 +164,69 @@ fn formatting_is_an_undoable_edit_and_partial_tokens_are_preserved() {
         .unwrap_err()
         .contains("line 1, column 7"));
     assert_eq!(invalid.revision, 0);
+}
+
+#[test]
+fn syntax_check_uses_unsaved_text_without_running_or_saving_it() {
+    let dir = Scratch::new();
+    let file = dir.path("script.tee");
+    let marker = dir.path("ran");
+    fs::write(&file, "x = )").unwrap();
+    let mut e = Editor::new(ScriptFile::open(file.clone()).unwrap(), Mode::Standard);
+    ctrl(&mut e, 'a');
+    paste(
+        &mut e,
+        &format!(
+            "WRITE_FILE(\"{}\", \"ran\")\nFAIL(\"runtime\")",
+            marker.display()
+        ),
+    );
+    ctrl(&mut e, 'a');
+    let selection = e.buffer.selection();
+    let revision = e.buffer.revision;
+    ctrl(&mut e, 'k');
+    assert_eq!(e.message, "Syntax OK");
+    assert_eq!(e.buffer.selection(), selection);
+    assert_eq!(e.buffer.revision, revision);
+    assert!(matches!(e.panel, Panel::Editing));
+    assert!(!marker.exists());
+    assert_eq!(fs::read_to_string(file).unwrap(), "x = )");
+
+    paste(&mut e, "import absent as m\nreturn m::f()");
+    assert!(e.message.is_empty());
+    ctrl(&mut e, 'k');
+    assert_eq!(e.message, "Syntax OK");
+}
+
+#[test]
+fn syntax_check_locates_the_first_error_and_rechecks_the_correction() {
+    let text = "x=\"첫째\r둘째\"\r\n\tvalue = \"🙂\" + )";
+    let mut e = editor(text, Mode::ViNormal);
+    typed(&mut e, ":check");
+    key(&mut e, KeyCode::Enter);
+    assert!(
+        e.message.starts_with("syntax error at 3:16"),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.buffer.cursor(), text.find(')').unwrap());
+    assert_eq!(e.buffer.revision, 0);
+    typed(&mut e, "xA1");
+    ctrl(&mut e, 'k');
+    assert_eq!(e.message, "Syntax OK");
+    assert!(matches!(e.mode, Mode::ViInsert));
+
+    let incomplete = "if true then\nx=1\n";
+    for (source, at) in [
+        (incomplete, incomplete.len()),
+        ("x=1\ny=@", 6),
+        ("x=1\ne\u{301}=2", 4), // cursor on the grapheme containing the invalid accent
+    ] {
+        let mut e = editor(source, Mode::Standard);
+        ctrl(&mut e, 'k');
+        assert!(e.message.starts_with("syntax error at "), "{}", e.message);
+        assert_eq!(e.buffer.cursor(), at);
+    }
 }
 
 #[test]
@@ -356,4 +420,292 @@ fn concurrent_saves_from_the_same_original_leave_one_complete_winner() {
         .collect();
     assert_eq!(winners.len(), 1);
     assert_eq!(fs::read_to_string(path).unwrap(), winners[0]);
+}
+
+fn wait_execution(e: &mut Editor, ready: impl Fn(&Execution) -> bool) -> &Execution {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        e.poll_execution();
+        let Panel::Execution(run) = &e.panel else {
+            panic!("expected execution panel")
+        };
+        if ready(run) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}: {:?}",
+            run.state.label(),
+            run.output
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let Panel::Execution(run) = &e.panel else {
+        unreachable!()
+    };
+    run
+}
+
+#[test]
+fn run_executes_the_unsaved_buffer_in_a_fresh_engine() {
+    let dir = Scratch::new();
+    let path = dir.path("script.tee");
+    fs::write(&path, "return 99").unwrap();
+    let mut e = Editor::new(ScriptFile::open(path.clone()).unwrap(), Mode::Standard);
+    ctrl(&mut e, 'a');
+    paste(&mut e, "x=21\nPRINT(\"한글\")\nresult=x*2");
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Finished));
+    assert_eq!(
+        run.output.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["한글", "Result: 42"]
+    );
+    key(&mut e, KeyCode::Esc);
+    assert!(e.file.dirty(e.buffer.text()));
+    assert_eq!(fs::read_to_string(path).unwrap(), "return 99");
+    ctrl(&mut e, 'a');
+    paste(&mut e, "PRINT(x)");
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Failed(Some(_))));
+}
+
+#[test]
+fn debugger_steps_into_over_and_out_with_live_breakpoints_and_scopes() {
+    let source = "x=4\nfunction twice(n) do\n    doubled=n*2\n    return doubled\nend\nresult=twice(x)\nPRINT(result)";
+    let mut e = editor(source, Mode::ViNormal);
+    typed(&mut e, ":debug");
+    key(&mut e, KeyCode::Enter);
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert!(matches!(&run.state, State::Paused(p) if p.reason == "entry" && p.at.line == 1));
+    assert_eq!(e.buffer.row(), 0);
+    for _ in 0..5 {
+        key(&mut e, KeyCode::Down);
+    }
+    key(&mut e, KeyCode::F(9));
+    key(&mut e, KeyCode::F(8));
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert!(matches!(&run.state, State::Paused(p) if p.reason == "breakpoint" && p.at.line == 6));
+    key(&mut e, KeyCode::F(11));
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    let State::Paused(p) = &run.state else {
+        unreachable!()
+    };
+    assert_eq!(p.at.line, 3);
+    assert!(p.inspector.iter().any(|v| v.trim() == "n = 4"));
+    assert!(p.inspector.iter().any(|v| v.trim() == "x = 4"));
+    assert!(p
+        .inspector
+        .iter()
+        .any(|v| v.trim_start().starts_with("twice  ")));
+    key(&mut e, KeyCode::F(10));
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert!(
+        matches!(&run.state, State::Paused(p) if p.at.line == 4 && p.inspector.iter().any(|v| v.trim() == "doubled = 8"))
+    );
+    modified(&mut e, KeyCode::F(11), KeyModifiers::SHIFT);
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert!(
+        matches!(&run.state, State::Paused(p) if p.at.line == 7 && p.inspector.iter().any(|v| v == "twice returned 8"))
+    );
+    key(&mut e, KeyCode::Tab);
+    assert!(matches!(&e.panel, Panel::Execution(r) if r.tab == Tab::Output));
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Finished));
+    assert!(run.output.iter().any(|s| s == "8"));
+}
+
+#[test]
+fn source_relative_imports_report_module_pauses_without_marking_the_entry() {
+    let dir = Scratch::new();
+    let module = dir.path("math.tee");
+    fs::write(
+        &module,
+        "function inc(n) do\n    debug\n    return n + 1\nend",
+    )
+    .unwrap();
+    let path = dir.path("new.tee");
+    let mut e = Editor::new(ScriptFile::open(path.clone()).unwrap(), Mode::Standard);
+    paste(&mut e, "import math as m\nreturn m::inc(2)");
+    key(&mut e, KeyCode::F(7));
+    assert!(wait_execution(&mut e, |r| !r.active())
+        .output
+        .iter()
+        .any(|s| s == "Result: 3"));
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    let State::Paused(p) = &run.state else {
+        unreachable!()
+    };
+    assert_eq!(
+        p.at.source,
+        module.canonicalize().unwrap().to_string_lossy()
+    );
+    assert_eq!((p.at.line, p.reason), (2, "debug"));
+    assert!(run.entry_location().is_none());
+    assert!(!path.exists());
+}
+
+#[test]
+fn syntax_and_runtime_errors_focus_the_entry_line_and_handled_errors_print_once() {
+    for (bad, line) in [
+        ("x=1\ny = )", 2),
+        ("x=1\nFAIL(\"oops\")", 2),
+        (
+            "on error do\n    PRINT(\"handled\")\nend\nFAIL(\"oops\")",
+            4,
+        ),
+    ] {
+        let mut e = editor(bad, Mode::Standard);
+        key(&mut e, KeyCode::F(7));
+        let run = wait_execution(&mut e, |r| !r.active());
+        assert!(
+            matches!(run.state, State::Failed(Some(_))),
+            "{:?}",
+            run.output
+        );
+        assert_eq!(run.entry_location().unwrap().line, line);
+        if bad.starts_with("on error") {
+            assert_eq!(run.output.iter().filter(|s| s.contains("oops")).count(), 1);
+            assert!(run.output.iter().any(|s| s == "handled"));
+        }
+        assert_eq!(e.buffer.row() + 1, line as usize);
+    }
+}
+
+#[test]
+fn stop_interrupts_running_sleep_and_a_paused_or_starting_debugger() {
+    let mut e = editor(
+        "PRINT(\"ready\")\nSLEEP(60000)\nPRINT(\"late\")",
+        Mode::Standard,
+    );
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| r.output.iter().any(|s| s == "ready"));
+    key(&mut e, KeyCode::F(12));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Stopped));
+    assert!(!run.output.iter().any(|s| s == "late"));
+    for wait_for_entry in [false, true] {
+        key(&mut e, KeyCode::F(8));
+        if wait_for_entry {
+            wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+        }
+        typed(&mut e, "x");
+        assert!(matches!(
+            wait_execution(&mut e, |r| !r.active()).state,
+            State::Stopped
+        ));
+    }
+    key(&mut e, KeyCode::Esc);
+    assert!(matches!(e.panel, Panel::Editing));
+}
+
+#[test]
+fn stopping_at_a_multi_worker_break_ends_the_whole_script() {
+    let source = "function work(n) do\n    debug\n    return n\nend\n\
+                  multi jobs do\n    thread a: work(1)\n    thread b: work(2)\nend\nPRINT(\"late\")";
+    let mut e = editor(source, Mode::Standard);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert!(matches!(&run.state, State::Paused(p) if p.reason == "debug"
+        && p.thread == "work" && p.at.line == 2
+        && p.inspector.iter().any(|s| matches!(s.trim(), "n = 1" | "n = 2"))));
+    ctrl(&mut e, 'c');
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Stopped));
+    assert!(!run.output.iter().any(|s| s == "late"));
+}
+
+#[test]
+fn breakpoints_use_editor_lines_and_preserve_multiline_cr_string_values() {
+    let source = "word=\"가\r나\"; next=2\r\ndebug\rreturn word == \"가\\r나\"";
+    let mut e = editor(source, Mode::Standard);
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::F(9));
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(run.output.iter().any(|s| s == "Result: true"));
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert!(
+        matches!(&run.state, State::Paused(p) if p.reason == "breakpoint"
+        && (p.at.line, p.at.column) == (2, 4))
+    );
+    assert!(e.buffer.text()[e.buffer.cursor()..].starts_with("next=2"));
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert!(matches!(&run.state, State::Paused(p) if p.reason == "debug" && p.at.line == 3));
+    assert_eq!(e.buffer.text(), source);
+}
+
+#[test]
+fn inspecting_a_nested_file_lines_value_keeps_it_lazy() {
+    let dir = Scratch::new();
+    let path = dir.path("lines.txt");
+    fs::write(&path, "before\n").unwrap();
+    let source = format!(
+        "pending={{\"rows\": FILE_LINES(\"{}\")}}\ndebug\nPRINT(pending.rows.1)",
+        path.display()
+    );
+    let mut e = editor(&source, Mode::Standard);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert!(matches!(&run.state, State::Paused(p)
+        if p.inspector.iter().any(|s| s.contains("pending =") && s.contains("<unread FILE_LINES"))));
+    // A lazy read must still detect that the original file was truncated.
+    fs::write(path, "").unwrap();
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(&run.state, State::Failed(Some(at)) if at.line == 3));
+    assert!(run.output.iter().any(|s| s.contains("was truncated")));
+}
+
+#[test]
+fn output_history_keeps_the_latest_lines_and_the_typed_result() {
+    let lines = (0..1060)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join("\\n");
+    let mut e = editor(
+        &format!("PRINT(\"{lines}\")\nreturn \"42\""),
+        Mode::Standard,
+    );
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Finished));
+    assert_eq!(run.output.len(), 1000);
+    assert_eq!(run.output[0], "61");
+    assert_eq!(run.output[999], "Result: \"42\"");
+}
+
+#[test]
+fn breakpoint_tracks_its_line_across_insert_delete_and_undo() {
+    let mut e = editor("x=1\r\nPRINT(x)", Mode::Standard);
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::F(9));
+    modified(&mut e, KeyCode::Home, KeyModifiers::CONTROL);
+    paste(&mut e, "// note\n");
+    assert_eq!(
+        e.buffer.breakpoints.iter().copied().collect::<Vec<_>>(),
+        [3]
+    );
+    ctrl(&mut e, 'z');
+    assert_eq!(
+        e.buffer.breakpoints.iter().copied().collect::<Vec<_>>(),
+        [2]
+    );
+    key(&mut e, KeyCode::Down);
+    ctrl(&mut e, 'x');
+    assert!(e.buffer.breakpoints.is_empty());
 }

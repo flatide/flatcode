@@ -75,6 +75,8 @@ def standard_session(binary, directory):
         t.expect("Ln 2  Col 6")
         t.paste('("한글")\nend\n')
         t.expect("Ln 4  Col 1")
+        t.send("\x0b")  # Ctrl+K checks the unsaved buffer
+        t.expect("Syntax OK")
         t.send("\x1bOS")  # F4
         t.expect("Formatted")
         t.send("\x1a")  # undo formatting
@@ -104,11 +106,83 @@ def vi_session(binary, directory):
         t.expect("VI INSERT")
         t.send("+3")
         t.expect("Ln 2  Col 9")
+        t.send(")")
         t.send("\x1b")
         t.expect("VI NORMAL")
+        t.send("gg:check\r")
+        t.expect("Ln 2  Col 9")
+        t.expect("syntax error at 2:9")
+        t.send("x:check\r")
+        t.expect("Syntax OK")
         t.send(":wq\r")
         t.exited()
     assert path.read_bytes() == 'first="한글"\r\nname=2+3'.encode()
+
+
+def debug_session(binary, directory):
+    path = directory / "debug.tee"
+    original = b'return 99\n'
+    path.write_bytes(original)
+    with Terminal(binary, directory, "--standard", path.name) as t:
+        t.expect("F1 Help")
+        t.send("\x01")  # select all, replace in memory only
+        t.paste("x=4\nfunction twice(n) do\n    doubled=n*2\n    return doubled\nend\nresult=twice(x)\nPRINT(result)\nreturn result")
+        t.expect("Ln 8")
+        t.send("\x1b[18~")  # F7
+        t.expect("Run finished | Output")
+        t.expect("Result: 8")
+        t.send("\x1b[19~")  # F8
+        t.expect("line 1:1 (entry)")
+        t.send("\x1b[B" * 5)
+        t.expect("Ln 6  Col 1")
+        t.send("\x1b[20~")  # F9, set a breakpoint while paused
+        t.expect("6* ")
+        t.send("c")
+        t.expect("6*>")
+        t.expect("line 6:1 (breakpoint)")
+        t.send("\x1b[23~")  # F11, step into
+        t.expect("line 3:5 (step)")
+        t.expect("n = 4")
+        t.send("\x1b[21~")  # F10, step over
+        t.expect("line 4:5 (step)")
+        t.expect("doubled = 8")
+        t.send("o")
+        t.expect("line 7:1 (step)")
+        t.send("\t")
+        t.expect("Debug paused | Output")
+        t.send("c")
+        t.expect("Debug finished | Output")
+        t.expect("Debug session finished")
+        t.send("\x1b")
+        t.expect("F1 Help")
+        t.send("\x11")
+        t.expect("Unsaved changes")
+        t.send("d")
+        t.exited()
+    assert path.read_bytes() == original
+
+
+def stop_session(binary, directory):
+    with Terminal(binary, directory, "--vi") as t:
+        t.expect("VI NORMAL")
+        t.send("i")
+        t.expect("VI INSERT")
+        t.paste('PRINT("wait" + "ing")\nSLEEP(60000)')
+        t.expect("Ln 2")
+        t.send("\x1b")
+        t.expect("VI NORMAL")
+        t.send(":run\r")
+        t.expect("Run running | Output")
+        t.expect("waiting")
+        t.resize(10, 54)
+        t.process.send_signal(signal.SIGWINCH)
+        t.send("\x1b[24~")  # F12
+        t.expect("Run stopped | Output")
+        t.expect("Execution stopped")
+        t.send("\x1b")
+        t.expect("VI NORMAL")
+        t.send(":q!\r")
+        t.exited()
 
 
 if __name__ == "__main__":
@@ -116,4 +190,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         standard_session(binary, Path(temp))
         vi_session(binary, Path(temp))
-    print("Standard and vi terminal sessions passed.")
+        debug_session(binary, Path(temp))
+        stop_session(binary, Path(temp))
+    print("Standard, vi, run/debug and stop terminal sessions passed.")

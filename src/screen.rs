@@ -1,9 +1,12 @@
 use crate::buffer::{cell_width, display_width};
 use crate::editor::{Editor, Mode, Panel};
+use crate::execution::{pane_height, Execution, State, Tab};
 use crate::language::Completion;
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
 use crossterm::queue;
-use crossterm::style::{Attribute, Color, Print, SetAttribute, SetForegroundColor};
+use crossterm::style::{
+    Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
 use crossterm::terminal::{Clear, ClearType};
 use std::io::{self, Write};
 use unicode_segmentation::UnicodeSegmentation;
@@ -15,7 +18,10 @@ const HELP: &[&str] = &[
     "Ctrl+O  Open file       Ctrl+S  Save         F6  Save as",
     "Ctrl+Q  Quit            F2  Standard / vi    F4  Format",
     "Ctrl+F  Find            F3 / Shift+F3  Next / previous match",
-    "F5  Replace all (literal text)",
+    "F5  Replace all (literal text)     Ctrl+K  Check syntax",
+    "F7  Run    F8  Debug / continue    F9  Toggle breakpoint    F12  Stop",
+    "Debug: s step into, n over, o out, c continue, Tab output / variables",
+    "Run pane: Up/Down source, PgUp/PgDn scroll, Left/Right pan, Esc stop/back",
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
     "",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
@@ -26,7 +32,7 @@ const HELP: &[&str] = &[
     "h j k l  Move    w b  Words    0 ^ $  Line    gg G  File",
     "i a I A  Insert    o O  Open line    Esc  Return to normal",
     "x dd  Delete    yy p  Copy / paste    u Ctrl+R  Undo / redo",
-    "/  Find    n N  Repeat    :w  :wq  :q  :q!  :e path  :format",
+    "/  Find    n N  Repeat    :w  :wq  :q  :q!  :e path  :format  :check",
 ];
 
 #[derive(Default)]
@@ -115,6 +121,49 @@ fn completion_menu(
     Ok(())
 }
 
+fn draw_execution(
+    out: &mut impl Write,
+    run: &Execution,
+    y: usize,
+    height: usize,
+    width: usize,
+) -> io::Result<()> {
+    if height == 0 {
+        return Ok(());
+    }
+    clear_row(out, y)?;
+    queue!(out, SetAttribute(Attribute::Reverse))?;
+    let name = if run.tab == Tab::Output {
+        "Output"
+    } else {
+        "Variables"
+    };
+    let mut header = format!("{} {} | {name}", run.kind.name(), run.state.label());
+    if let State::Paused(p) = &run.state {
+        header.push_str(&format!(
+            " | {} line {}:{} ({})",
+            p.thread,
+            p.at.line,
+            p.at.column + 1,
+            p.reason
+        ));
+        if p.at.source != run.entry {
+            header.push_str(&format!(" | {}", p.at.source));
+        }
+    }
+    let used = text(out, &header, 0, width)?;
+    write!(out, "{:pad$}", "", pad = width - used)?;
+    let count = height - 1;
+    let first = run.first_row(count);
+    for i in 0..count {
+        clear_row(out, y + 1 + i)?;
+        if let Some(line) = run.row(first + i) {
+            text(out, line, run.left, width)?;
+        }
+    }
+    Ok(())
+}
+
 impl View {
     pub fn draw(
         &mut self,
@@ -127,7 +176,14 @@ impl View {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let body = height.saturating_sub(2);
+        let total_body = height.saturating_sub(2);
+        let run = match &e.panel {
+            Panel::Execution(run) => Some(&**run),
+            _ => None,
+        };
+        let pane = run.map_or(0, |_| pane_height(total_body));
+        let body = total_body - pane;
+        let position = run.and_then(Execution::entry_location);
         let b = &e.buffer;
         let digits = b.rows().to_string().len();
         let gutter = if width >= digits + 8 { digits + 2 } else { 0 };
@@ -157,6 +213,8 @@ impl View {
             if line_row >= b.rows() {
                 continue;
             }
+            let marked = position.is_some_and(|p| p.line as usize == line_row + 1);
+            let failed = marked && run.is_some_and(|r| matches!(r.state, State::Failed(_)));
             if gutter > 0 {
                 if colors {
                     queue!(
@@ -168,16 +226,39 @@ impl View {
                         })
                     )?;
                 }
+                let bp = if b.breakpoints.contains(&((line_row + 1) as u32)) {
+                    '*'
+                } else {
+                    ' '
+                };
+                let pointer = if failed {
+                    '!'
+                } else if marked {
+                    '>'
+                } else {
+                    ' '
+                };
+                if marked {
+                    queue!(out, SetAttribute(Attribute::Reverse))?;
+                }
                 queue!(
                     out,
-                    Print(format!("{:>digits$}  ", line_row + 1)),
-                    SetForegroundColor(Color::Reset)
+                    Print(format!("{:>digits$}{bp}{pointer}", line_row + 1)),
+                    SetAttribute(Attribute::Reset)
                 )?;
             }
-            self.code_line(out, e, line_row, available, colors)?;
+            let background = (colors && marked).then_some(if failed {
+                Color::DarkRed
+            } else {
+                Color::DarkBlue
+            });
+            self.code_line(out, e, line_row, available, colors, background)?;
+        }
+        if let Some(run) = run {
+            draw_execution(out, run, body, pane, width)?;
         }
         if height >= 2 {
-            clear_row(out, body)?;
+            clear_row(out, total_body)?;
             queue!(out, SetAttribute(Attribute::Reverse))?;
             let name = e
                 .file
@@ -185,7 +266,10 @@ impl View {
                 .as_ref()
                 .map_or_else(|| "[untitled]".into(), |p| p.to_string_lossy());
             let dirty = if e.file.dirty(b.text()) { " [+]" } else { "" };
-            let status = format!(" {}{dirty}  {name}", e.mode.label());
+            let status = format!(
+                " {}{dirty}  {name}",
+                run.map_or(e.mode.label(), |r| r.kind.name())
+            );
             let position = format!("  Ln {}  Col {} ", row + 1, col + 1);
             let room = if width >= 32 {
                 width.saturating_sub(position.len())
@@ -201,6 +285,21 @@ impl View {
         clear_row(out, height - 1)?;
         let mut caret = None;
         match &e.panel {
+            Panel::Execution(run) => {
+                let hint = match run.state {
+                    State::Paused(_) => {
+                        "s Into  n Over  o Out  c Continue  b Break  Tab Output/Vars  x Stop"
+                    }
+                    State::Running | State::Stopping => {
+                        "F12/x Stop   F9 Breakpoint   PgUp/PgDn Output"
+                    }
+                    _ => "Esc Edit   F7 Run   F8 Debug   F9 Breakpoint   PgUp/PgDn Output",
+                };
+                text(out, hint, 0, width)?;
+                if body > 0 {
+                    caret = Some((gutter + col - self.left, row - self.top));
+                }
+            }
             Panel::Help => {
                 text(out, "Press any key to return", 0, width)?;
             }
@@ -232,7 +331,7 @@ impl View {
                     completion_menu(out, c, cursor, width, body)?;
                 } else {
                     let hint = if e.message.is_empty() {
-                        "F1 Help   ^S Save   ^F Find   Tab Complete   F4 Format   F2 Mode   ^Q Quit"
+                        "F1 Help  ^S Save  F4 Format  ^K Check  F7 Run  F8 Debug  F9 Break  ^Q Quit"
                     } else {
                         &e.message
                     };
@@ -262,6 +361,7 @@ impl View {
         row: usize,
         width: usize,
         colors: bool,
+        background: Option<Color>,
     ) -> io::Result<()> {
         let start = e.buffer.start(row);
         let spans = &e.syntax.tokens;
@@ -270,6 +370,9 @@ impl View {
         let mut previous = (Color::Reset, false);
         let right = self.left + width;
         let mut col = 0;
+        if let Some(bg) = background {
+            queue!(out, SetBackgroundColor(bg))?;
+        }
         for (byte, g) in e.buffer.line(row).grapheme_indices(true) {
             if col >= right {
                 break;
@@ -294,6 +397,9 @@ impl View {
                         SetAttribute(Attribute::Reset),
                         SetForegroundColor(color)
                     )?;
+                    if let Some(bg) = background {
+                        queue!(out, SetBackgroundColor(bg))?;
+                    }
                     if selected {
                         queue!(out, SetAttribute(Attribute::Reverse))?;
                     }
