@@ -4,7 +4,9 @@ Linux 터미널에서 ProperTee 스크립트를 편집하는 풀스크린 에디
 
 ## 빌드와 실행
 
-Rust 1.97 이상과 같은 상위 디렉터리에 있는 `../propertee-rust` 작업 트리가 필요합니다. Flatcode는 `propertee-core`의 토큰 분석기·런타임·디버거와 `propertee-cli`의 편집 및 실행 모듈을 사용합니다. 다른 곳에서 빌드할 때는 `parser/pieces.rs`, `line_editor.rs`, `format.rs`가 포함된 작업 트리를 사용하세요.
+x86-64 Linux에서는 저장소에 포함된 정적 실행 파일을 `./dist/flatcode example.tee`로 실행하세요.
+
+소스에서 빌드하려면 Rust 1.97 이상과 같은 상위 디렉터리에 있는 `../propertee-rust` 작업 트리가 필요합니다. Flatcode는 `propertee-core`의 토큰 분석기·런타임·디버거와 `propertee-cli`의 편집 및 실행 모듈을 사용합니다. 다른 곳에서 빌드할 때는 `parser/pieces.rs`, `line_editor.rs`, `format.rs`가 포함된 작업 트리를 사용하세요.
 
 ```sh
 cargo build --release --locked
@@ -14,14 +16,13 @@ cargo build --release --locked
 
 경로를 생략하면 빈 문서로 시작합니다. 새 경로는 처음 저장할 때 파일로 생성됩니다. 기본 입력 방식은 일반 모드이며, REPL과 같이 `PROPERTEE2_EDIT_MODE=vi`를 설정할 수 있습니다. 실행 인자 `--standard` 또는 `--vi`가 환경 설정보다 우선합니다.
 
-다른 호스트에서 x86-64 Linux용 정적 실행 파일을 만들려면 다음 명령을 사용하세요.
+x86-64 Linux용 배포 파일을 갱신하려면 다음 명령을 사용하세요.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --locked --target x86_64-unknown-linux-musl
+install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
 ```
-
-생성된 `target/x86_64-unknown-linux-musl/release/flatcode` 파일 하나를 Linux에 복사해 `./flatcode example.tee`로 실행할 수 있습니다.
 
 ## 편집 키
 
