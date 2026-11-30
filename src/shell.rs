@@ -14,14 +14,19 @@ const SCROLLBACK_ROWS: usize = 1000;
 const IO_CHUNK: usize = 8192;
 const IO_CHUNKS_PER_POLL: usize = 8;
 
-pub fn pane_height(body: usize) -> usize {
-    body.div_ceil(2).min(body.saturating_sub(1))
+// Pane heights include the title. Keep a shell output row and enough space
+// above it for source, debugger title and output whenever the window permits.
+pub fn pane_height(body: usize, preferred: Option<usize>) -> usize {
+    let minimum = 2.min(body.saturating_sub(1));
+    let maximum = body.saturating_sub(3).max(minimum);
+    preferred
+        .unwrap_or_else(|| body.div_ceil(2))
+        .clamp(minimum, maximum)
 }
 
-fn dimensions((width, height): (u16, u16)) -> (NonZeroU16, NonZeroU16) {
-    let pane = pane_height(usize::from(height.saturating_sub(2)));
+fn dimensions((width, content_rows): (u16, u16)) -> (NonZeroU16, NonZeroU16) {
     (
-        NonZeroU16::new(pane.saturating_sub(1) as u16).unwrap_or(NonZeroU16::MIN),
+        NonZeroU16::new(content_rows).unwrap_or(NonZeroU16::MIN),
         // A wide character occupies two cells even when the outer view clips it.
         NonZeroU16::new(width.max(2)).unwrap(),
     )
@@ -105,20 +110,27 @@ impl vt100::Callbacks for TerminalInput {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ShellPane {
+    Hidden,
+    Unfocused,
+    Focused,
+}
+
 pub struct Shell {
     child: Child,
     master: File,
     parser: Parser<TerminalInput>,
-    pub visible: bool,
+    pub pane: ShellPane,
 }
 
 impl Shell {
     #[cfg(unix)]
-    pub fn open(directory: &Path, size: (u16, u16)) -> io::Result<Self> {
+    pub fn open(directory: &Path, content_size: (u16, u16)) -> io::Result<Self> {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        let (rows, cols) = dimensions(size);
+        let (rows, cols) = dimensions(content_size);
         let pty = rustix_openpty::openpty(None, Some(&winsize(rows, cols)))?;
         let master = File::from(pty.controller);
         fs::fcntl_setfl(&master, fs::fcntl_getfl(&master)? | fs::OFlags::NONBLOCK)?;
@@ -154,7 +166,7 @@ impl Shell {
                 SCROLLBACK_ROWS,
                 TerminalInput::default(),
             ),
-            visible: true,
+            pane: ShellPane::Focused,
         })
     }
 
@@ -170,8 +182,8 @@ impl Shell {
         self.parser.screen()
     }
 
-    pub fn resize(&mut self, size: (u16, u16)) -> io::Result<()> {
-        let (rows, cols) = dimensions(size);
+    pub fn resize(&mut self, content_size: (u16, u16)) -> io::Result<()> {
+        let (rows, cols) = dimensions(content_size);
         if self.screen().size() != (rows, cols) {
             #[cfg(unix)]
             termios::tcsetwinsize(&self.master, winsize(rows, cols))?;
@@ -380,8 +392,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_height_clamps_the_divider_even_in_tiny_windows() {
+        for (body, minimum, default, maximum) in [
+            (0, 0, 0, 0),
+            (1, 0, 0, 0),
+            (2, 1, 1, 1),
+            (3, 2, 2, 2),
+            (4, 2, 2, 2),
+            (5, 2, 2, 2),
+            (6, 2, 3, 3),
+            (22, 2, 11, 19),
+        ] {
+            assert_eq!(pane_height(body, Some(0)), minimum);
+            assert_eq!(pane_height(body, None), default);
+            assert_eq!(pane_height(body, Some(usize::MAX)), maximum);
+        }
+    }
+
+    #[test]
     fn a_one_column_view_can_receive_wide_shell_output() {
-        let (rows, cols) = dimensions((1, 3));
+        let (rows, cols) = dimensions((1, 1));
         let mut parser = Parser::new(rows, cols, 0);
         parser.process("한글".as_bytes());
         assert_eq!(parser.screen().contents(), "글");

@@ -4,7 +4,9 @@ use crate::execution::{Execution, State, Tab};
 use crate::file::ScriptFile;
 use crate::language::{format_buffer, Syntax};
 use crate::screen::View;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::style::Color;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,6 +67,14 @@ fn typed(e: &mut Editor, s: &str) {
 }
 fn paste(e: &mut Editor, s: &str) {
     e.handle(Event::Paste(s.into()), 10)
+}
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
 }
 fn prompt_value(e: &mut Editor, s: &Path) {
     paste(e, s.to_str().unwrap());
@@ -528,6 +538,102 @@ fn replace_all_and_line_indentation_keep_their_undo_boundaries() {
 }
 
 #[test]
+fn toggling_comments_preserves_mixed_lines_selection_direction_and_history() {
+    let source = "\t한글 = 1 // tail\r\n  // 설명\n \t\r\tPRINT(\"//\")\r\nkeep";
+    let commented = "\t// 한글 = 1 // tail\r\n  // // 설명\n \t\r\t// PRINT(\"//\")\r\nkeep";
+    for (mode, reverse) in [
+        (Mode::Standard, false),
+        (Mode::ViNormal, true),
+        (Mode::ViInsert, false),
+    ] {
+        let mut e = editor(source, mode);
+        let endpoints = |text: &str| {
+            let start = text.find('글').unwrap();
+            let end = text.find("keep").unwrap(); // column zero on the excluded line
+            if reverse {
+                (end, start)
+            } else {
+                (start, end)
+            }
+        };
+        let (anchor, head) = endpoints(source);
+        e.buffer.go(anchor, false);
+        e.buffer.go(head, true);
+        e.buffer.breakpoints.extend([1, 2, 4, 5]);
+        ctrl(&mut e, '/');
+        assert_eq!(e.buffer.text(), commented);
+        assert_eq!(
+            (e.buffer.selection_anchor(), e.buffer.cursor()),
+            endpoints(commented)
+        );
+        ctrl(&mut e, '7');
+        assert_eq!(e.buffer.text(), source);
+        assert_eq!(
+            (e.buffer.selection_anchor(), e.buffer.cursor()),
+            (anchor, head)
+        );
+        ctrl(&mut e, 'z');
+        assert_eq!(e.buffer.text(), commented);
+        ctrl(&mut e, 'y');
+        assert_eq!(e.buffer.text(), source);
+        assert!(e.buffer.breakpoints.iter().copied().eq([1, 2, 4, 5]));
+    }
+}
+
+#[test]
+fn vi_comment_commands_only_change_leading_markers_and_skip_noop_edits() {
+    let source = "  //already\r\n\tPRINT(\"//\")\n\t//\tkeep\n \t\nnext";
+    let mut e = editor(source, Mode::ViNormal);
+    e.buffer.go(e.buffer.start(4), true);
+    for _ in 0..2 {
+        typed(&mut e, ":comment");
+        key(&mut e, KeyCode::Enter);
+        assert_eq!(
+            e.buffer.text(),
+            "  //already\r\n\t// PRINT(\"//\")\n\t//\tkeep\n \t\nnext"
+        );
+        assert_eq!(e.buffer.revision, 1);
+        assert_eq!(e.buffer.selection(), Some(0..e.buffer.start(4)));
+    }
+    for _ in 0..2 {
+        typed(&mut e, ":uncomment");
+        key(&mut e, KeyCode::Enter);
+        assert_eq!(
+            e.buffer.text(),
+            "  already\r\n\tPRINT(\"//\")\n\t\tkeep\n \t\nnext"
+        );
+        assert_eq!(e.buffer.revision, 2);
+        assert_eq!(e.buffer.selection(), Some(0..e.buffer.start(4)));
+    }
+}
+
+#[test]
+fn commenting_the_current_line_tracks_the_caret_and_keeps_empty_line_breakpoints() {
+    let mut e = editor("\tPRINT(1)\n//", Mode::Standard);
+    e.buffer.go(1, false);
+    ctrl(&mut e, '_');
+    assert_eq!(e.buffer.text(), "\t// PRINT(1)\n//");
+    assert_eq!(e.buffer.cursor(), 4);
+    assert!(e.buffer.selection().is_none());
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.cursor(), 1);
+
+    e.buffer.go(e.buffer.start(1) + 1, false); // inside the final // marker
+    key(&mut e, KeyCode::F(9));
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.text(), "\tPRINT(1)\n");
+    assert_eq!(e.buffer.cursor(), e.buffer.start(1));
+    assert!(e.buffer.breakpoints.contains(&2));
+    let revision = e.buffer.revision;
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.revision, revision);
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), "\tPRINT(1)\n//");
+    assert_eq!(e.buffer.cursor(), e.buffer.start(1) + 1);
+    assert!(e.buffer.breakpoints.contains(&2));
+}
+
+#[test]
 fn newline_dedents_else_and_end_as_a_single_edit() {
     let mut e = editor("if true then\n    else", Mode::Standard);
     modified(&mut e, KeyCode::End, KeyModifiers::CONTROL);
@@ -615,6 +721,68 @@ fn run_executes_the_unsaved_buffer_in_a_fresh_engine() {
 }
 
 #[test]
+fn mouse_selection_tracks_both_scroll_offsets_and_the_line_number_gutter() {
+    let mut e = editor(&"0123456789abcdef\n".repeat(24), Mode::Standard);
+    let mut view = View::default();
+    let size = (12, 7); // Five source rows, four gutter cells, eight text cells.
+    e.buffer.go(e.buffer.end(8), false);
+    view.draw(&mut std::io::sink(), &e, size, false).unwrap();
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    view.handle(&mut e, mouse(down, 5, 1), size);
+    let anchor = e.buffer.start(5) + 10;
+    assert_eq!(e.buffer.cursor(), anchor);
+    view.draw(&mut std::io::sink(), &e, size, false).unwrap();
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 5, 1), size);
+    view.handle(&mut e, mouse(up, 5, 1), size);
+    let head = e.buffer.start(8) + 10;
+    assert_eq!(e.buffer.selection(), Some(anchor..head));
+
+    // A plain wheel scroll preserves the selection. A gutter click uses the
+    // displayed row even when the caret is now outside the viewport.
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 5, 1), size);
+    assert_eq!(e.buffer.selection(), Some(anchor..head));
+    view.draw(&mut std::io::sink(), &e, size, false).unwrap();
+    view.handle(&mut e, mouse(down, 1, 0), size);
+    view.handle(&mut e, mouse(up, 1, 0), size);
+    assert_eq!(e.buffer.cursor(), e.buffer.start(10));
+    assert_eq!(e.buffer.selection(), None);
+
+    let narrow = (7, 7); // The line-number gutter disappears.
+    view.draw(&mut std::io::sink(), &e, narrow, false).unwrap();
+    view.handle(&mut e, mouse(down, 2, 0), narrow);
+    assert_eq!(e.buffer.cursor(), e.buffer.start(10) + 2);
+}
+
+#[test]
+fn vi_mouse_selection_uses_the_end_of_line_and_cancels_pending_counts() {
+    let mut e = editor("hello\nlast", Mode::ViNormal);
+    let mut view = View::default();
+    let size = (32, 8);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    typed(&mut e, "3");
+    view.handle(&mut e, mouse(down, 25, 0), size);
+    assert_eq!(e.buffer.cursor(), 4); // A vi block caret stays on the last letter.
+    view.handle(&mut e, mouse(up, 4, 0), size);
+    assert_eq!(e.buffer.selection(), Some(1..5));
+    typed(&mut e, "x");
+    assert_eq!(e.buffer.text(), "h\nlast");
+    typed(&mut e, "u");
+    typed(&mut e, "3");
+    view.handle(&mut e, mouse(down, 4, 0), size);
+    view.handle(&mut e, mouse(up, 4, 0), size);
+    typed(&mut e, "x");
+    assert_eq!(e.buffer.text(), "hllo\nlast");
+
+    view.handle(&mut e, mouse(down, 5, 0), size);
+    view.handle(&mut e, mouse(up, 5, 1), size);
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.buffer.selection(), None);
+    assert_eq!(e.buffer.row(), 1);
+}
+
+#[test]
 fn wheel_scrolls_paused_variables_from_the_top() {
     let mut script = (1..=20)
         .map(|n| format!("v{n} = {n}\n"))
@@ -639,16 +807,7 @@ fn wheel_scrolls_paused_variables_from_the_top() {
         (MouseEventKind::ScrollDown, 6),
         (MouseEventKind::ScrollUp, 3),
     ] {
-        view.handle(
-            &mut e,
-            Event::Mouse(MouseEvent {
-                kind,
-                column: 8,
-                row: 10,
-                modifiers: KeyModifiers::NONE,
-            }),
-            size,
-        );
+        view.handle(&mut e, mouse(kind, 8, 10), size);
         assert!(matches!(&e.panel, Panel::Execution(run) if run.first_row(5) == expected));
         assert_eq!(e.buffer.cursor(), cursor);
     }

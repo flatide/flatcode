@@ -1,10 +1,11 @@
-use crate::buffer::{cell_width, display_width};
+use crate::buffer::{cell_width, display_width, Buffer};
 use crate::editor::{Editor, Mode, Panel};
 use crate::execution::{pane_height, Execution, State, Tab};
 use crate::language::Completion;
-use crate::shell;
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
-use crossterm::event::{Event, KeyEventKind, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::queue;
 use crossterm::style::{
     Attribute, Color, ContentStyle, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -12,26 +13,27 @@ use crossterm::style::{
 };
 use crossterm::terminal::{Clear, ClearType};
 use std::io::{self, Write};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const HELP: &[&str] = &[
     "Flatcode keys",
-    "",
     "Ctrl+O  Open file       Ctrl+S  Save         F6  Save as",
     "Ctrl+Q  Quit            F2  Standard / vi    F4  Format",
     "Ctrl+F  Find            F3 / Shift+F3  Next / previous match",
     "F5  Replace all (literal text)     Ctrl+K  Check syntax",
-    "Ctrl+T  Open / hide terminal     Shift+PgUp/PgDn  Terminal history",
-    "Mouse wheel / trackpad  Scroll the pane under the pointer",
+    "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
+    "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
+    "Wheel / trackpad  Scroll pane under pointer    Left-drag in terminal  Copy text",
+    "Drag terminal title or Alt+Up/Down  Resize terminal",
     "F7  Run    F8  Debug / continue    F9  Toggle breakpoint    F12  Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
     "Run pane: Up/Down source, PgUp/PgDn scroll, Left/Right pan, Esc stop/back",
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
-    "",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
-    "Shift+movement  Select      Ctrl+A  Select all in an input mode",
-    "Ctrl+C/X/V  Copy / cut / paste locally     Ctrl+Z/Y  Undo / redo",
+    "Click  Move caret    Drag / Shift+movement  Select    Shift+click  Extend",
+    "Ctrl+A  All (input mode)   Ctrl+C/X/V  Copy/cut/paste locally   Ctrl+Z/Y  Undo/redo",
     "",
     "Vi normal",
     "h j k l  Move   w b  Words   0 ^ $  Line   gg G  File   12G/12<Enter>  Line 12",
@@ -46,13 +48,105 @@ pub struct View {
     left: usize,
     // A wheel gesture can leave the editing cursor outside the viewport.
     cursor_when_scrolled: Option<usize>,
+    drag: Option<MouseDrag>,
 }
 
-fn bottom_height(e: &Editor, body: usize) -> usize {
-    if e.visible_shell().is_some() {
-        shell::pane_height(body)
-    } else if matches!(e.panel, Panel::Execution(_)) {
-        pane_height(body)
+pub enum Update {
+    None,
+    Redraw,
+    Copy(String),
+}
+
+// (row, column) sorts in reading order, including for a backwards drag.
+type CellPosition = (u16, u16);
+
+enum MouseDrag {
+    Source {
+        anchor: usize,
+        last_cell: CellPosition,
+    },
+    Terminal(Box<TerminalSelection>),
+    Divider {
+        start_row: usize,
+        previous_height: Option<usize>,
+        moved: bool,
+    },
+}
+
+struct TerminalSelection {
+    // The shell keeps reading its PTY while the user selects this frame.
+    screen: vt100::Screen,
+    anchor: CellPosition,
+    head: Option<CellPosition>,
+}
+
+impl TerminalSelection {
+    fn range(&self, head: CellPosition) -> Range<CellPosition> {
+        let (start_row, mut start_col) = self.anchor.min(head);
+        let (end_row, end_col) = self.anchor.max(head);
+        if self
+            .screen
+            .cell(start_row, start_col)
+            .is_some_and(|c| c.is_wide_continuation())
+        {
+            start_col = start_col.saturating_sub(1);
+        }
+        let width = if self
+            .screen
+            .cell(end_row, end_col)
+            .is_some_and(|c| c.is_wide())
+        {
+            2
+        } else {
+            1
+        };
+        let after_end = end_col
+            .saturating_add(width)
+            .min(self.screen.size().1.get());
+        (start_row, start_col)..(end_row, after_end)
+    }
+
+    fn text(&self, end: CellPosition) -> Option<String> {
+        if self.head.is_none() && end == self.anchor {
+            return None;
+        }
+        let range = self.range(end);
+        let (start_row, start_col) = range.start;
+        let (end_row, end_col) = range.end;
+        let text = self
+            .screen
+            .contents_between(start_row, start_col, end_row, end_col);
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+struct PaneLayout {
+    // The source fills the rows above the execution and terminal panes.
+    execution: Range<usize>,
+    terminal: Range<usize>,
+}
+
+impl PaneLayout {
+    fn new(e: &Editor, height: u16) -> Self {
+        let body = usize::from(height.saturating_sub(2));
+        let terminal_rows = e.visible_shell().map_or(0, |_| e.shell_height(height));
+        let editor_rows = body - terminal_rows;
+        let execution_rows = if matches!(e.panel, Panel::Execution(_)) && !e.shell_focused() {
+            pane_height(editor_rows)
+        } else {
+            0
+        };
+        Self {
+            execution: editor_rows - execution_rows..editor_rows,
+            terminal: editor_rows..body,
+        }
+    }
+}
+
+fn gutter_width(rows: usize, width: usize) -> usize {
+    let digits = rows.to_string().len();
+    if width >= digits + 8 {
+        digits + 2
     } else {
         0
     }
@@ -166,27 +260,34 @@ fn shell_style(cell: &vt100::Cell, colors: bool) -> ContentStyle {
 fn draw_shell(
     out: &mut impl Write,
     screen: &vt100::Screen,
-    y: usize,
-    height: usize,
+    selected: Option<Range<CellPosition>>,
+    rows: &Range<usize>,
     width: usize,
     colors: bool,
+    focused: bool,
 ) -> io::Result<()> {
-    if height == 0 {
+    if rows.is_empty() {
         return Ok(());
     }
-    clear_row(out, y)?;
+    clear_row(out, rows.start)?;
     queue!(out, SetAttribute(Attribute::Reverse))?;
-    let header = if screen.scrollback() == 0 {
+    let mut header = if screen.scrollback() == 0 {
         "Terminal".to_owned()
     } else {
         format!("Terminal  ({} rows back)", screen.scrollback())
     };
+    header.push_str(if focused {
+        "  |  Shell focused   Ctrl+G to editor"
+    } else {
+        "  |  Editor focused   Ctrl+G to shell"
+    });
+    header.push_str("   Drag title or Alt+Up/Down to resize");
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
     // Paint only the emulated cells. A child can clear or move within its own
     // screen without ever sending cursor, clipboard or title commands to ours.
-    for row in 0..height - 1 {
-        clear_row(out, y + 1 + row)?;
+    for (row, y) in (rows.start + 1..rows.end).enumerate() {
+        clear_row(out, y)?;
         let mut style = ContentStyle::new();
         for col in 0..width {
             let Some(cell) = screen.cell(row as u16, col as u16) else {
@@ -195,7 +296,13 @@ fn draw_shell(
             if cell.is_wide_continuation() {
                 continue;
             }
-            let next = shell_style(cell, colors);
+            let mut next = shell_style(cell, colors);
+            if selected
+                .as_ref()
+                .is_some_and(|r| r.contains(&(row as u16, col as u16)))
+            {
+                next.attributes.toggle(Attribute::Reverse);
+            }
             if next != style {
                 queue!(out, SetAttribute(Attribute::Reset), SetStyle(next))?;
                 style = next;
@@ -255,36 +362,202 @@ fn draw_execution(
 }
 
 impl View {
-    pub fn handle(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> bool {
+    pub fn handle(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> Update {
+        let panes = PaneLayout::new(e, size.1);
         if let Event::Mouse(mouse) = event {
-            return self.wheel(e, mouse, size);
+            let delta = match mouse.kind {
+                MouseEventKind::ScrollUp => -3,
+                MouseEventKind::ScrollDown => 3,
+                _ => return self.mouse_button(e, mouse, size.0, &panes),
+            };
+            let selecting_source = matches!(self.drag, Some(MouseDrag::Source { .. }));
+            if selecting_source && usize::from(mouse.row) >= panes.execution.start {
+                return Update::None;
+            }
+            let canceled = !selecting_source && self.drag.take().is_some();
+            return if self.wheel(e, mouse, size.0, &panes, delta) || canceled {
+                Update::Redraw
+            } else {
+                Update::None
+            };
         }
         let input = matches!(event, Event::Key(k) if k.kind != KeyEventKind::Release)
             || matches!(event, Event::Paste(_));
-        let shell_focused = e.visible_shell().is_some();
-        e.handle(event, usize::from(size.1.saturating_sub(2).max(1)));
-        if input && (!shell_focused || e.visible_shell().is_none()) {
+        let shell_focused = e.shell_focused();
+        if input || matches!(event, Event::Resize(..) | Event::FocusLost) {
+            if let Some(drag) = self.drag.take() {
+                if matches!(event, Event::Key(k) if k.code == KeyCode::Esc) {
+                    match drag {
+                        MouseDrag::Source { anchor, .. } => e.select_source(anchor, anchor),
+                        MouseDrag::Divider {
+                            previous_height, ..
+                        } => {
+                            e.set_shell_preference(previous_height);
+                        }
+                        MouseDrag::Terminal(_) => {}
+                    }
+                    return Update::Redraw;
+                }
+            }
+        }
+        if input && shell_focused {
+            e.message.clear();
+        }
+        e.handle(event, panes.terminal.start.max(1));
+        if input && (!shell_focused || !e.shell_focused()) {
             self.cursor_when_scrolled = None;
         }
-        true
+        Update::Redraw
     }
 
-    fn wheel(&mut self, e: &mut Editor, mouse: MouseEvent, size: (u16, u16)) -> bool {
-        let delta = match mouse.kind {
-            MouseEventKind::ScrollUp => -3,
-            MouseEventKind::ScrollDown => 3,
-            _ => return false,
-        };
-        let body = usize::from(size.1.saturating_sub(2));
+    fn source_offset(&self, buffer: &Buffer, cell: CellPosition, width: u16, rows: usize) -> usize {
+        let row = self.top + usize::from(cell.0).min(rows - 1);
+        if row >= buffer.rows() {
+            return buffer.text().len();
+        }
+        let gutter = gutter_width(buffer.rows(), usize::from(width));
+        let column = usize::from(cell.1.min(width - 1));
+        if column < gutter {
+            return buffer.start(row);
+        }
+        buffer.offset_at_column(row, self.left + column - gutter)
+    }
+
+    fn mouse_button(
+        &mut self,
+        e: &mut Editor,
+        mouse: MouseEvent,
+        width: u16,
+        panes: &PaneLayout,
+    ) -> Update {
+        if width == 0 || !matches!(e.panel, Panel::Editing | Panel::Execution(_)) {
+            return Update::None;
+        }
+        let terminal = &panes.terminal;
+        let row = usize::from(mouse.row);
+        let pointer = (mouse.row, mouse.column);
+        let terminal_cell = (
+            row.saturating_sub(terminal.start + 1)
+                .min(terminal.len().saturating_sub(2)) as u16,
+            mouse.column.min(width - 1),
+        );
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
+                if row >= terminal.end || mouse.column >= width {
+                    return Update::None;
+                }
+                if row < panes.execution.start {
+                    let at = self.source_offset(&e.buffer, pointer, width, panes.execution.start);
+                    let anchor = if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                        e.buffer.selection_anchor()
+                    } else {
+                        at
+                    };
+                    self.cursor_when_scrolled = None;
+                    e.select_source(anchor, at);
+                    self.drag = Some(MouseDrag::Source {
+                        anchor,
+                        last_cell: pointer,
+                    });
+                    return Update::Redraw;
+                }
+                if !terminal.contains(&row) {
+                    return Update::None;
+                }
+                if row == terminal.start {
+                    self.drag = Some(MouseDrag::Divider {
+                        start_row: row,
+                        previous_height: e.preferred_shell_rows(),
+                        moved: false,
+                    });
+                    return Update::Redraw;
+                }
+                let Some(shell) = e.visible_shell() else {
+                    return Update::None;
+                };
+                self.drag = Some(MouseDrag::Terminal(Box::new(TerminalSelection {
+                    screen: shell.screen().clone(),
+                    anchor: terminal_cell,
+                    head: None,
+                })));
+                if e.shell_focused() {
+                    e.message.clear();
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                let Some(mut drag) = self.drag.take() else {
+                    return Update::None;
+                };
+                let released = matches!(mouse.kind, MouseEventKind::Up(_));
+                match &mut drag {
+                    MouseDrag::Source { anchor, last_cell } => {
+                        if pointer != *last_cell && panes.execution.start > 0 {
+                            let at = self.source_offset(
+                                &e.buffer,
+                                pointer,
+                                width,
+                                panes.execution.start,
+                            );
+                            e.select_source(*anchor, at);
+                            *last_cell = pointer;
+                        }
+                    }
+                    MouseDrag::Divider {
+                        start_row,
+                        previous_height,
+                        moved,
+                    } => {
+                        if released && row == *start_row {
+                            e.set_shell_preference(*previous_height);
+                            if !*moved && mouse.column < width {
+                                e.focus_shell(true);
+                            }
+                        } else {
+                            *moved |= row != *start_row;
+                            e.set_shell_height(terminal.end.saturating_sub(row));
+                        }
+                    }
+                    MouseDrag::Terminal(selection) => {
+                        if !released {
+                            selection.head = Some(terminal_cell);
+                        } else if selection.head.is_none()
+                            && terminal_cell == selection.anchor
+                            && terminal.contains(&row)
+                            && row > terminal.start
+                            && mouse.column < width
+                        {
+                            e.focus_shell(true);
+                        } else if let Some(text) = selection.text(terminal_cell) {
+                            return Update::Copy(text);
+                        }
+                    }
+                }
+                if !released {
+                    self.drag = Some(drag);
+                }
+            }
+            _ => return Update::None,
+        }
+        Update::Redraw
+    }
+
+    fn wheel(
+        &mut self,
+        e: &mut Editor,
+        mouse: MouseEvent,
+        width: u16,
+        panes: &PaneLayout,
+        delta: isize,
+    ) -> bool {
         let y = usize::from(mouse.row);
-        if mouse.column >= size.0
-            || y >= body
+        if mouse.column >= width
+            || y >= panes.terminal.end
             || !matches!(e.panel, Panel::Editing | Panel::Execution(_))
         {
             return false;
         }
-        let pane = bottom_height(e, body);
-        let source = body - pane;
+        let source = panes.execution.start;
         if y < source {
             let last = e.buffer.rows().saturating_sub(source);
             let top = self.top.saturating_add_signed(delta).min(last);
@@ -292,18 +565,33 @@ impl View {
                 return false;
             }
             self.top = top;
+            if let Some(MouseDrag::Source { anchor, .. }) = self.drag {
+                let pointer = (mouse.row, mouse.column);
+                let at = self.source_offset(&e.buffer, pointer, width, source);
+                e.select_source(anchor, at);
+                self.drag = Some(MouseDrag::Source {
+                    anchor,
+                    last_cell: pointer,
+                });
+            }
             self.cursor_when_scrolled = Some(e.buffer.cursor());
-        } else if y == source {
+        } else if y == source || y == panes.terminal.start {
             return false; // pane header
-        } else if let Some(shell) = e.shell.as_mut().filter(|s| s.visible) {
+        } else if panes.terminal.contains(&y) {
+            if e.shell_focused() {
+                e.message.clear();
+            }
+            let Some(shell) = &mut e.shell else {
+                return false;
+            };
             shell.wheel(
                 delta,
                 mouse.column,
-                (y - source - 1) as u16,
+                (y - panes.terminal.start - 1) as u16,
                 mouse.modifiers,
             );
         } else if let Panel::Execution(run) = &mut e.panel {
-            run.scroll_rows(delta, pane - 1);
+            run.scroll_rows(delta, panes.execution.len() - 1);
         }
         true
     }
@@ -324,13 +612,28 @@ impl View {
             Panel::Execution(run) => Some(&**run),
             _ => None,
         };
-        let shell = e.visible_shell().map(|s| s.screen());
-        let pane = bottom_height(e, total_body);
-        let body = total_body - pane;
+        let live_shell = e.visible_shell().map(|s| s.screen());
+        let stale_drag = match &self.drag {
+            Some(MouseDrag::Terminal(selection)) => {
+                live_shell.is_none_or(|screen| selection.screen.size() != screen.size())
+            }
+            Some(MouseDrag::Divider { .. }) => live_shell.is_none(),
+            _ => false,
+        };
+        if stale_drag {
+            self.drag = None;
+        }
+        let selection = match &self.drag {
+            Some(MouseDrag::Terminal(s)) => Some(s.as_ref()),
+            _ => None,
+        };
+        let shell = selection.map(|s| &s.screen).or(live_shell);
+        let panes = PaneLayout::new(e, size.1);
+        let body = panes.execution.start;
+        let shell_focused = e.shell_focused();
         let position = run.and_then(Execution::entry_location);
         let b = &e.buffer;
-        let digits = b.rows().to_string().len();
-        let gutter = if width >= digits + 8 { digits + 2 } else { 0 };
+        let gutter = gutter_width(b.rows(), width);
         let available = width - gutter;
         let row = b.row();
         let col = b.column();
@@ -369,6 +672,7 @@ impl View {
             let marked = position.is_some_and(|p| p.line as usize == line_row + 1);
             let failed = marked && run.is_some_and(|r| matches!(r.state, State::Failed(_)));
             if gutter > 0 {
+                let digits = gutter - 2;
                 if colors {
                     queue!(
                         out,
@@ -407,10 +711,26 @@ impl View {
             });
             self.code_line(out, e, line_row, available, colors, background)?;
         }
+        if let Some(run) = run {
+            draw_execution(
+                out,
+                run,
+                panes.execution.start,
+                panes.execution.len(),
+                width,
+            )?;
+        }
         if let Some(screen) = shell {
-            draw_shell(out, screen, body, pane, width, colors)?;
-        } else if let Some(run) = run {
-            draw_execution(out, run, body, pane, width)?;
+            let selected = selection.and_then(|s| s.head.map(|head| s.range(head)));
+            draw_shell(
+                out,
+                screen,
+                selected,
+                &panes.terminal,
+                width,
+                colors,
+                shell_focused,
+            )?;
         }
         if height >= 2 {
             clear_row(out, total_body)?;
@@ -439,19 +759,32 @@ impl View {
         }
         clear_row(out, height - 1)?;
         let mut caret = None;
-        match (shell, &e.panel) {
+        match (
+            shell.filter(|_| shell_focused || selection.is_some()),
+            &e.panel,
+        ) {
             (Some(screen), _) => {
                 text(
                     out,
-                    "Ctrl+T Hide terminal   Wheel / Shift+PgUp/PgDn Scroll   exit Close shell",
+                    if selection.is_some() {
+                        "Release to copy   Esc Cancel"
+                    } else if !e.message.is_empty() {
+                        &e.message
+                    } else {
+                        "Ctrl+T Hide terminal   Drag to copy   Wheel / Shift+PgUp/PgDn Scroll   exit Close shell"
+                    },
                     0,
                     width,
                 )?;
-                if pane > 1 && screen.scrollback() == 0 && !screen.hide_cursor() {
+                if selection.is_none()
+                    && panes.terminal.len() > 1
+                    && screen.scrollback() == 0
+                    && !screen.hide_cursor()
+                {
                     let (y, x) = screen.cursor_position();
                     caret = Some((
                         usize::from(x).min(width - 1),
-                        body + 1 + usize::from(y).min(pane - 2),
+                        panes.terminal.start + 1 + usize::from(y).min(panes.terminal.len() - 2),
                     ));
                 }
             }
@@ -520,13 +853,12 @@ impl View {
         }
         queue!(out, SetAttribute(Attribute::Reset))?;
         if let Some((x, y)) = caret {
-            let shape = if shell.is_some()
-                || e.mode == Mode::ViNormal && matches!(e.panel, Panel::Editing)
-            {
-                SetCursorStyle::SteadyBlock
-            } else {
-                SetCursorStyle::SteadyBar
-            };
+            let shape =
+                if shell_focused || e.mode == Mode::ViNormal && matches!(e.panel, Panel::Editing) {
+                    SetCursorStyle::SteadyBlock
+                } else {
+                    SetCursorStyle::SteadyBar
+                };
             queue!(out, MoveTo(x as u16, y as u16), shape, Show)?;
         }
         out.flush()
@@ -594,5 +926,36 @@ impl View {
             queue!(out, SetAttribute(Attribute::Reverse), Print(" "))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU16;
+
+    #[test]
+    fn terminal_selection_snaps_to_wide_glyphs_and_joins_only_soft_wraps() {
+        let size = NonZeroU16::new(5).unwrap();
+        let mut parser = vt100::Parser::new(size, size, 0);
+        parser.process("A한e\u{301}Bcd\r\n\r\n\x1b[31m끝!\x1b[m".as_bytes());
+        // The first line wraps after B. The next logical line is empty.
+        let mut selection = TerminalSelection {
+            screen: parser.screen().clone(),
+            anchor: (0, 2), // second cell of 한
+            head: None,
+        };
+        assert_eq!(selection.text((0, 2)), None);
+        assert_eq!(
+            selection.text((3, 0)).as_deref(),
+            Some("한e\u{301}Bcd\n\n끝")
+        );
+        selection.anchor = (3, 1); // drag backwards from the second cell of 끝
+        assert_eq!(
+            selection.text((0, 1)).as_deref(),
+            Some("한e\u{301}Bcd\n\n끝")
+        );
+        selection.head = Some((3, 1));
+        assert_eq!(selection.text((3, 1)).as_deref(), Some("끝"));
     }
 }

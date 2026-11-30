@@ -1,5 +1,6 @@
 """Drive the built flatcode binary on a Unix PTY. Uses only Python's standard library."""
 
+import base64
 import fcntl
 import os
 from pathlib import Path
@@ -54,6 +55,15 @@ class Terminal:
         """Send a wheel report with one-based outer terminal coordinates."""
         button = {"up": 64, "down": 65}[direction] | modifiers
         self.send(f"\x1b[<{button};{column};{row}M")
+
+    def left(self, action, column, row, modifiers=0):
+        button = (32 if action == "drag" else 0) | modifiers
+        suffix = "m" if action == "up" else "M"
+        self.send(f"\x1b[<{button};{column};{row}{suffix}")
+
+    def expect_clipboard(self, text):
+        encoded = base64.b64encode(text.encode()).decode()
+        return self.expect(f"\x1b]52;c;{encoded}\x1b\\")
 
     def exited(self):
         cleanup = self.expect("\x1b[?1049l")
@@ -166,8 +176,11 @@ def debug_session(binary, directory):
         t.expect("Result: 8")
         t.send("\x1b[19~")  # F8
         t.expect("line 1:1 (entry)")
-        t.send("\x1b[B" * 5)
-        t.expect("Ln 6  Col 1")
+        t.left("down", 7, 6)
+        t.left("up", 7, 6)
+        t.expect("Ln 6  Col 4")
+        t.left("down", 7, 18)  # clicking the variables pane leaves the source caret in place
+        t.left("up", 7, 18)
         t.send("\x1b[20~")  # F9, set a breakpoint while paused
         t.expect("6* ")
         t.send("c")
@@ -297,6 +310,186 @@ def shell_session(binary, directory):
     assert script.read_text() == "return 4"
 
 
+def shell_focus_session(binary, directory):
+    path = directory / "focus.tee"
+    tail = "\n" + "// line\n" * 25
+    path.write_text("return 1" + tail)
+    env = {**SHELL_ENV, "SSH_TTY": "/dev/pts/test"}
+    with Terminal(binary, directory, "--standard", path.name, env=env) as t:
+        t.expect("F1 Help")
+        t.send("\x1b[F\x14")  # End, open terminal
+        t.expect("Shell focused")
+        t.send("kept=yes; printf 'job-%s\\n' ready; "
+               "while [ ! -f focus.resume ]; do sleep 0.03; done; "
+               "printf 'job-%s\\n' finished\r")
+        t.expect("job-ready")
+        t.send("\x07")  # Ctrl+G, while the shell's foreground job is running
+        t.expect("Editor focused")
+        t.expect("Ln 1  Col 9")
+        t.expect("\x1b[1;13H\x1b[6 q")  # editor caret after the four-cell gutter
+        t.send("+")
+        t.paste("2")
+        t.send("\x13")
+        t.expect("Saved focus.tee")
+        assert path.read_text() == "return 1+2" + tail
+        (directory / "focus.resume").touch()
+        assert b"Editor focused" in t.expect("job-finished")
+
+        # Page by the source pane height; a search prompt keeps keyboard focus.
+        t.send("\x1b[6~")
+        t.expect("Ln 12")
+        t.send("\x06")
+        t.expect("Find: ")
+        t.left("down", 3, 13)
+        t.left("up", 3, 13)
+        t.send("\x07")
+        t.paste("return")
+        t.expect("Find: return")
+        t.send("\r\x1b[F")
+        t.expect("Ln 1  Col 11")
+
+        t.send("\x1b[H\x07")  # leave the source caret at the start of the line
+        t.expect("Shell focused")
+        t.send("printf '\\033[2J\\033[Hkeep-%s\\nanswer=%s%s\\n' \"$kept\" + 3\r")
+        t.expect("keep-yes")
+        t.expect("answer=+3")
+        t.left("down", 15, 1)  # click after return 1+2 in the source
+        t.left("up", 15, 1)
+        t.expect("Editor focused")
+        t.left("down", 8, 14)
+        t.left("drag", 9, 14)
+        t.left("up", 9, 14)
+        t.expect_clipboard("+3")
+        t.expect("Editor focused")
+        t.send("\x16\x13")  # paste straight from the background terminal and save
+        t.expect("Saved focus.tee")
+        assert path.read_text() == "return 1+2+3" + tail
+
+        # Run output, live shell output and the source coexist.
+        t.send("\x1b[18~")
+        t.expect("Result: 6")
+        t.expect("Editor focused")
+        t.expect("answer=+3")
+        t.send("\x1b")
+        t.expect("F1 Help")
+        t.send("\x1bOQ")  # F2, vi normal
+        t.expect("VI NORMAL")
+        t.send("12")  # a pending count ends when the editor loses focus
+        t.left("down", 5, 13)
+        t.left("up", 5, 13)
+        t.expect("Shell focused")
+        t.send("printf 'click-%s\\n' \"$kept\"\r")
+        t.expect("click-yes")
+        t.send("\x07j")
+        t.expect("Ln 2 ")
+        t.send("i")
+        t.expect("VI INSERT")
+        t.send("\x07\x07")
+        t.expect("Editor focused")
+        t.expect("VI INSERT")
+        t.send("\x14")  # hide from editor focus; reopen the same session
+        t.expect("F1 Help")
+        t.send("\x14")
+        t.expect("Shell focused")
+        t.send("exit\r")
+        t.expect("Terminal closed")
+        t.send("\x11")
+        t.exited()
+
+
+def shell_resize_session(binary, directory):
+    script = directory / "resize.tee"
+    script.write_text("n=1\nPRINT(n)")
+    # A fullscreen foreground process reports the kernel's PTY size on each SIGWINCH.
+    watcher = directory / "watch_size.py"
+    watcher.write_text(r"""
+import os, signal, sys
+def report(*_):
+    cols, rows = os.get_terminal_size(1)
+    os.write(1, f"\x1b[2J\x1b[HPTY-{rows}x{cols}".encode())
+signal.signal(signal.SIGWINCH, report)
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+report()
+while True:
+    signal.pause()
+""")
+    with Terminal(binary, directory, "--standard", script.name, env=SHELL_ENV) as t:
+        def expect_size(rows, focus, height=24, cols=96):
+            # Match the painted divider, who has input, and the actual child size.
+            header = height - 2 - rows
+            t.expect(f"\x1b[{header};1H\x1b[0m\x1b[2K\x1b[7mTerminal")
+            t.expect(focus + " focused")
+            t.expect(f"PTY-{rows}x{cols}")
+
+        def resize_window(height, cols):
+            t.resize(height, cols)
+            t.process.send_signal(signal.SIGWINCH)
+
+        t.expect("F1 Help")
+        t.send("\x14")
+        t.expect("Shell focused")
+        t.send(f"{shlex.quote(sys.executable)} {watcher.name}\r")
+        expect_size(10, "Shell")
+        t.left("down", 8, 12)
+        t.left("drag", 8, 9)
+        expect_size(13, "Shell")  # already resized with the button down
+        t.send("\x1b")
+        expect_size(10, "Shell")
+        t.left("up", 8, 9)
+        resize_window(30, 80)
+        expect_size(13, "Shell", 30, 80)  # Esc restored automatic half-height
+        resize_window(24, 96)
+        expect_size(10, "Shell")
+
+        t.send("\x1b[1;3A")  # Alt+Up, from the shell
+        expect_size(11, "Shell")
+        t.send("\x07")
+        expect_size(11, "Editor")
+        t.left("down", 8, 11)
+        t.left("drag", 8, 8)
+        expect_size(14, "Editor")
+        t.left("up", 8, 8)
+        t.send("\x1b[1;3B")  # Alt+Down, from the editor
+        expect_size(13, "Editor")
+        t.send("\x14")  # hide and reopen at the chosen height
+        t.expect("F1 Help")
+        t.send("\x14")
+        expect_size(13, "Shell")
+        resize_window(12, 72)
+        expect_size(6, "Shell", 12, 72)
+        resize_window(30, 80)
+        expect_size(13, "Shell", 30, 80)
+
+        # The divider accepts release-only gestures, and clamps at either edge.
+        t.left("down", 8, 15)
+        t.left("up", 8, 1)
+        expect_size(24, "Shell", 30, 80)
+        t.send("\x07\x1b[19~")  # return to editor, F8
+        t.expect("line 1:1 (entry)")
+        t.send("\x1b[1;3B")
+        expect_size(23, "Editor", 30, 80)
+        t.send("\x1b[21~")  # F10 still steps in the debugger
+        t.expect("line 2:1 (step)")
+        t.left("down", 8, 5)
+        t.left("drag", 8, 30)
+        expect_size(1, "Editor", 30, 80)
+        t.left("up", 8, 30)
+        t.send("\x1b[24~")  # F12
+        t.expect("Debug stopped")
+        t.send("\x1b")
+        t.expect("F1 Help")
+        t.send("\x07\x03")  # interrupt the watcher in the shell
+        t.expect("flat-test$ ")
+        t.send("exit\r")
+        t.expect("Terminal closed")
+        t.send("\x14")
+        t.expect("Shell focused")
+        t.send(f"{shlex.quote(sys.executable)} {watcher.name}\r")
+        expect_size(1, "Shell", 30, 80)  # a new shell inherits the same preference
+        t.send("\x07\x11")
+        t.exited()
+
+
 def shell_application_session(binary, directory):
     # Run a terminal application with a raw tty, cursor query, alternate screen,
     # application arrows and bracketed paste. It then waits for a terminal hangup.
@@ -359,6 +552,106 @@ signal.pause()
         time.sleep(0.01)
 
 
+def terminal_selection_session(binary, directory):
+    path = directory / "capture.tee"
+    path.write_bytes(b"\r\n")
+    env = {**SHELL_ENV, "SSH_TTY": "/dev/pts/test", "NO_COLOR": "1"}
+    with Terminal(binary, directory, "--standard", env=env) as t:
+        t.expect("F1 Help")
+        t.send("\x14")
+        t.expect("Drag to copy")
+        t.send("i=1; while [ \"$i\" -le 21 ]; do printf 'row-%02d\\n' \"$i\"; i=$((i+1)); done\r")
+        t.expect("row-21")
+        t.expect("flat-test$ ")
+        t.wheel("up", 5, 14)
+        t.expect("3 rows back")
+        t.expect("row-10")
+        t.left("down", 1, 13)
+        t.left("drag", 6, 13)
+        t.left("up", 6, 13)
+        t.expect_clipboard("row-10")
+        t.expect("Terminal selection copied")
+
+        # Change the shell's display during a backwards drag. The copied text
+        # should come from the highlighted frame, including the whole wide glyph.
+        t.send("printf '\\033[2J\\033[H\\033[31m.%s.\\033[m\\n%s\\n' '한e\u0301' NEXT; "
+               "while [ ! -f reveal ]; do sleep 0.03; done; "
+               "printf '\\033[2J\\033[Hnew-%s\\n' frame\r")
+        t.expect(".한e\u0301.")
+        t.expect("Drag to copy")
+        t.left("down", 3, 14)
+        t.expect("Release to copy")
+        t.left("drag", 3, 13)
+        frame = t.expect("Release to copy")
+        assert "\x1b[7m한e\u0301.".encode() in frame
+        (directory / "reveal").touch()
+        frame = t.expect("Release to copy")
+        assert b"new-frame" not in frame
+        t.left("up", 3, 13)
+        selected = "한e\u0301.\nNEX"
+        t.expect_clipboard(selected)
+        t.expect("new-frame")
+        t.expect("Terminal selection copied")
+
+        # A click, resizing from the header, and an Esc-canceled text drag
+        # must all leave the previously captured text available.
+        t.left("down", 1, 13)
+        t.left("up", 1, 13)
+        assert b"\x1b]52;" not in t.expect("Drag to copy")
+        t.left("down", 1, 12)
+        t.left("up", 4, 13)
+        t.left("down", 1, 14)  # the first content row moved with the divider
+        assert b"\x1b]52;" not in t.expect("Release to copy")
+        t.left("drag", 4, 14)
+        t.expect("Release to copy")
+        t.send("\x1b")
+        assert b"\x1b]52;" not in t.expect("Drag to copy")
+        t.left("up", 4, 14)
+        t.send("\x14")
+        before = t.expect("F1 Help")
+        assert b"\x1b]52;" not in before
+        t.send("\x0f")
+        t.expect("Open: ")
+        t.paste(path.name)
+        t.send("\r")
+        t.expect("Opened capture.tee")
+        t.send("\x01\x16\x13")  # select all, paste internally, save
+        t.expect("Saved capture.tee")
+        t.send("\x11")
+        t.exited()
+    assert path.read_bytes() == selected.replace("\n", "\r\n").encode()
+
+
+def local_clipboard_session(binary, directory):
+    # Isolate the helper from both the test runner's GUI clipboard and SSH session.
+    helper_dir = directory / "clipboard-bin"
+    helper_dir.mkdir()
+    name = "pbcopy" if sys.platform == "darwin" else "wl-copy"
+    helper = helper_dir / name
+    helper.write_text("#!/bin/sh\n/bin/cat > clipboard.txt\n")
+    helper.chmod(0o755)
+    env = {**SHELL_ENV, "PATH": str(helper_dir), "WAYLAND_DISPLAY": "test-display",
+           "SSH_TTY": "", "SSH_CLIENT": "", "SSH_CONNECTION": ""}
+    with Terminal(binary, directory, env=env) as t:
+        t.expect("F1 Help")
+        t.send("\x14")
+        t.expect("Drag to copy")
+        t.send("printf '\\033[2J\\033[H%s-%s\\n' local '복사'\r")
+        t.expect("local-복사")
+        t.left("down", 1, 13)
+        t.left("up", 9, 13)  # terminals may send only press and release
+        before = t.expect("Terminal selection copied")
+        assert b"\x1b]52;" not in before
+        helper.write_text("#!/bin/sh\nexit 1\n")
+        t.left("down", 10, 13)
+        t.left("up", 7, 12)  # past the upper edge of the shell
+        t.expect_clipboard("복사")
+        t.expect("Terminal selection copied")
+        t.send("\x14\x11")
+        t.exited()
+    assert (directory / "clipboard.txt").read_text() == "local-복사"
+
+
 def wheel_session(binary, directory):
     path = directory / "wheel.tee"
     source = "".join(f'PRINT("row" + "{n:03}")\n' for n in range(1, 41)) + "return 99"
@@ -392,6 +685,73 @@ def wheel_session(binary, directory):
     assert path.read_text() == source
 
 
+def editor_mouse_session(binary, directory):
+    path = directory / "mouse.tee"
+    path.write_bytes("A\t한e\u0301Z\r\nbeta\r\ntail".encode())
+    with Terminal(binary, directory, "--standard", path.name) as t:
+        t.expect("F1 Help")
+        # Drag backwards across a CRLF, ending in the second screen cell of 한.
+        t.left("down", 6, 2)
+        t.left("drag", 9, 1)
+        assert "\x1b[7m한".encode() in t.expect("Ln 1  Col 5")
+        t.left("up", 9, 1)
+        t.send("\x03")
+        t.expect("Copied")
+        t.left("down", 60, 3)
+        t.left("up", 60, 3)
+        t.send("\x16\x13")
+        t.expect("Saved mouse.tee")
+        assert path.read_bytes() == "A\t한e\u0301Z\r\nbeta\r\ntail한e\u0301Z\r\nbe".encode()
+
+        # Start inside a tab, then extend to the caret before the combining cluster.
+        t.left("down", 6, 1)
+        t.left("up", 6, 1)
+        t.expect("Ln 1  Col 2")
+        t.left("down", 10, 1, modifiers=4)
+        t.left("up", 10, 1, modifiers=4)
+        t.expect("Ln 1  Col 7")
+        t.send("\x18")
+        t.expect("Cut")
+        t.left("down", 4, 2)
+        t.left("up", 8, 2)  # terminals may deliver only the release at the endpoint
+        t.paste("OK")
+        t.send("\x13")
+        t.expect("Saved mouse.tee")
+        t.send("\x11")
+        t.exited()
+    assert path.read_bytes() == "Ae\u0301Z\r\nOK\r\ntail한e\u0301Z\r\nbe".encode()
+
+
+def line_comment_session(binary, directory):
+    path = directory / "comments.tee"
+    original = 'n=7\r\n  broken = )\r\n\t// 설명\r\n\tBAD(\r\nreturn n'.encode()
+    commented = 'n=7\r\n  // broken = )\r\n\t// // 설명\r\n\t// BAD(\r\nreturn n'.encode()
+    path.write_bytes(original)
+    with Terminal(binary, directory, "--standard", path.name) as t:
+        t.expect("F1 Help")
+        t.left("down", 4, 5)  # beginning of the return line, excluded from the selection
+        t.left("drag", 6, 2)
+        t.left("up", 6, 2)
+        t.send("\x1f\x13")  # Ctrl+/ on a legacy terminal, then save
+        t.expect("Saved comments.tee")
+        assert path.read_bytes() == commented
+        t.send("\x0b")
+        t.expect("Syntax OK")
+        t.send("\x1b[47;5u\x13")  # Ctrl+/ via CSI-u, same selection
+        t.expect("Saved comments.tee")
+        assert path.read_bytes() == original
+
+        t.send("\x1a\x1b[18~")  # one undo restores all comments, then F7 runs
+        t.expect("Result: 7")
+        t.expect("Esc Edit")
+        t.send("\x1f\x1b")  # the execution pane owns the keyboard until Esc
+        t.expect("F1 Help")
+        t.send("\x13\x11")
+        t.expect("Saved comments.tee")
+        t.exited()
+    assert path.read_bytes() == commented
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/flatcode").resolve()
     with tempfile.TemporaryDirectory() as temp:
@@ -401,6 +761,12 @@ if __name__ == "__main__":
         debug_session(binary, Path(temp))
         stop_session(binary, Path(temp))
         shell_session(binary, Path(temp))
+        shell_focus_session(binary, Path(temp))
+        shell_resize_session(binary, Path(temp))
         shell_application_session(binary, Path(temp))
         wheel_session(binary, Path(temp))
-    print("Standard, vi, vi counts, run/debug, stop, shell, terminal application and wheel sessions passed.")
+        editor_mouse_session(binary, Path(temp))
+        line_comment_session(binary, Path(temp))
+        terminal_selection_session(binary, Path(temp))
+        local_clipboard_session(binary, Path(temp))
+    print("All 14 terminal sessions passed.")

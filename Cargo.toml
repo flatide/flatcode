@@ -6,7 +6,7 @@ rust-version = "1.97"
 description = "A full-screen terminal editor for ProperTee scripts"
 
 [dependencies]
-crossterm = "0.29"
+crossterm = { version = "0.29", features = ["osc52"] }
 propertee-cli = { path = "../propertee-rust/crates/propertee-cli" }
 propertee-core = { path = "../propertee-rust/crates/propertee-core" }
 unicode-segmentation = "1.13"

@@ -1,9 +1,16 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub const TAB_STOP: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LineComment {
+    Toggle,
+    Add,
+    Remove,
+}
 
 pub fn cell_width(grapheme: &str, column: usize) -> usize {
     if grapheme == "\t" {
@@ -123,6 +130,14 @@ impl Buffer {
         display_width(&self.text[self.start(self.row())..self.cursor])
     }
 
+    pub fn offset_at_column(&self, row: usize, column: usize) -> usize {
+        self.start(row) + byte_at_column(self.line(row), column)
+    }
+
+    pub fn selection_anchor(&self) -> usize {
+        self.anchor.unwrap_or(self.cursor)
+    }
+
     pub fn selection(&self) -> Option<Range<usize>> {
         self.anchor
             .filter(|&a| a != self.cursor)
@@ -131,6 +146,12 @@ impl Buffer {
 
     pub fn edit_range(&self) -> Range<usize> {
         self.selection().unwrap_or(self.cursor..self.cursor)
+    }
+
+    fn selected_rows(&self) -> RangeInclusive<usize> {
+        let range = self.edit_range();
+        // An endpoint at column zero of the following line excludes that line.
+        self.row_at(range.start)..=self.row_at(range.end.saturating_sub(1).max(range.start))
     }
 
     pub fn previous(&self, at: usize) -> usize {
@@ -167,11 +188,7 @@ impl Buffer {
 
     pub fn go(&mut self, at: usize, select: bool) {
         self.typing = false;
-        self.anchor = if select {
-            Some(self.anchor.unwrap_or(self.cursor))
-        } else {
-            None
-        };
+        self.anchor = select.then(|| self.selection_anchor());
         self.cursor = self.boundary(at);
         self.preferred_column = None;
     }
@@ -193,10 +210,7 @@ impl Buffer {
     pub fn vertical(&mut self, delta: isize, select: bool) {
         let column = self.preferred_column.unwrap_or_else(|| self.column());
         let row = self.row().saturating_add_signed(delta).min(self.rows() - 1);
-        self.go(
-            self.start(row) + byte_at_column(self.line(row), column),
-            select,
-        );
+        self.go(self.offset_at_column(row, column), select);
         self.preferred_column = Some(column);
     }
 
@@ -301,6 +315,7 @@ impl Buffer {
                     } else if byte >= range.end {
                         self.row_at(replacement_end + (byte - range.end))
                     } else if value.is_empty()
+                        && self.rows() < old_starts.len()
                         && old_starts.get(row + 1).copied().unwrap_or(old_len) <= range.end
                     {
                         return None; // the entire marked line was removed
@@ -356,13 +371,13 @@ impl Buffer {
 
     pub fn indent_lines(&mut self, outdent: bool) {
         let selected = self.edit_range();
-        let first = self.row_at(selected.start);
-        let last = self.row_at(selected.end.saturating_sub(1).max(selected.start));
-        let start = self.start(first);
+        let rows = self.selected_rows();
+        let start = self.start(*rows.start());
+        let last = *rows.end();
         let end = self.end(last);
         let mut value = String::new();
         let mut cursor = self.cursor;
-        for row in first..=last {
+        for row in rows {
             let line = self.line(row);
             if outdent {
                 let remove = if line.starts_with('\t') {
@@ -396,6 +411,60 @@ impl Buffer {
         self.replace(start..end, &value, cursor);
         if !selected.is_empty() {
             self.anchor = Some(if reverse { selection_end } else { start });
+        }
+    }
+
+    pub fn comment_lines(&mut self, action: LineComment) {
+        let rows = self.selected_rows();
+        let body = |row| self.line(row).trim_start_matches([' ', '\t']);
+        let remove = match action {
+            LineComment::Add => false,
+            LineComment::Remove => true,
+            LineComment::Toggle => rows
+                .clone()
+                .map(body)
+                .all(|s| s.is_empty() || s.starts_with("//")),
+        };
+        let prefix = if remove { "" } else { "// " };
+        let mut edits = rows
+            .filter_map(|row| {
+                let content = body(row);
+                if content.is_empty() || (action == LineComment::Add && content.starts_with("//")) {
+                    return None;
+                }
+                let removed = if remove {
+                    let rest = content.strip_prefix("//")?;
+                    2 + usize::from(rest.starts_with(' '))
+                } else {
+                    0
+                };
+                Some((self.end(row) - content.len(), removed))
+            })
+            .peekable();
+        let Some(&(start, _)) = edits.peek() else {
+            return;
+        };
+        let mut copied = start;
+        let mut replacement = String::new();
+        let mut cursor = self.cursor;
+        let mut anchor = self.selection_anchor();
+        let selected = anchor != cursor;
+        for (at, removed) in edits {
+            replacement.push_str(&self.text[copied..at]);
+            let marker = start + replacement.len();
+            replacement.push_str(prefix);
+            copied = at + removed;
+            // A selection edge at the insertion stays there. A lone caret follows its code.
+            for pos in [&mut anchor, &mut cursor] {
+                if *pos > marker || (*pos == marker && !selected) {
+                    *pos = marker + prefix.len() + pos.saturating_sub(marker + removed);
+                }
+            }
+        }
+        self.replace(start..copied, &replacement, cursor);
+        if selected {
+            let anchor = self.boundary(anchor);
+            self.anchor = (anchor != self.cursor).then_some(anchor);
         }
     }
 

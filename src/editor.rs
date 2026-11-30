@@ -1,8 +1,8 @@
-use crate::buffer::{Buffer, TAB_STOP};
+use crate::buffer::{Buffer, LineComment, TAB_STOP};
 use crate::execution::{self, Execution, Kind, Tab};
 use crate::file::ScriptFile;
 use crate::language::{self, Completion, Syntax};
-use crate::shell::Shell;
+use crate::shell::{self, Shell, ShellPane};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use propertee_core::interp::DebugCommand;
 use std::borrow::Cow;
@@ -104,6 +104,7 @@ pub enum Panel {
 enum Clipboard {
     Text(String),
     Lines { text: String, separator: String },
+    TerminalOutput(String),
 }
 
 #[derive(Default)]
@@ -167,6 +168,7 @@ pub struct Editor {
     clipboard: Clipboard,
     vi_prefix: ViPrefix,
     size: (u16, u16),
+    preferred_shell_rows: Option<usize>,
 }
 
 fn printable(key: KeyEvent) -> bool {
@@ -219,6 +221,7 @@ impl Editor {
             clipboard: Clipboard::Text(String::new()),
             vi_prefix: ViPrefix::default(),
             size: (80, 24),
+            preferred_shell_rows: None,
         }
     }
 
@@ -227,14 +230,34 @@ impl Editor {
             self.resize((width, height));
             return;
         }
-        if matches!(event, Event::Key(k) if k.kind != KeyEventKind::Release
-            && k.code == KeyCode::Char('t') && k.modifiers == KeyModifiers::CONTROL)
-            && matches!(self.panel, Panel::Editing | Panel::Execution(_))
-        {
-            self.toggle_shell();
-            return;
+        if let Event::Key(k) = event {
+            if k.kind != KeyEventKind::Release
+                && matches!(self.panel, Panel::Editing | Panel::Execution(_))
+            {
+                match (k.modifiers, k.code) {
+                    (KeyModifiers::CONTROL, KeyCode::Char('t')) => {
+                        self.toggle_shell();
+                        return;
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('g'))
+                        if self.visible_shell().is_some() =>
+                    {
+                        self.focus_shell(!self.shell_focused());
+                        return;
+                    }
+                    (KeyModifiers::ALT, KeyCode::Up | KeyCode::Down)
+                        if self.visible_shell().is_some() =>
+                    {
+                        let rows = self.shell_height(self.size.1);
+                        let delta = if k.code == KeyCode::Up { 1 } else { -1 };
+                        self.set_shell_height(rows.saturating_add_signed(delta));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
-        if let Some(shell) = self.shell.as_mut().filter(|s| s.visible) {
+        if let Some(shell) = self.shell.as_mut().filter(|s| s.pane == ShellPane::Focused) {
             match event {
                 Event::Key(k) if k.kind != KeyEventKind::Release => shell.key(k),
                 Event::Paste(s) => shell.paste(&s),
@@ -273,26 +296,107 @@ impl Editor {
     }
 
     pub fn visible_shell(&self) -> Option<&Shell> {
-        self.shell.as_ref().filter(|s| s.visible)
+        self.shell
+            .as_ref()
+            .filter(|s| s.pane != ShellPane::Hidden && !matches!(self.panel, Panel::Help))
+    }
+
+    pub fn shell_focused(&self) -> bool {
+        self.shell
+            .as_ref()
+            .is_some_and(|s| s.pane == ShellPane::Focused)
+    }
+
+    pub fn focus_shell(&mut self, focused: bool) {
+        let Some(shell) = &mut self.shell else { return };
+        let target = if focused {
+            ShellPane::Focused
+        } else {
+            ShellPane::Unfocused
+        };
+        if shell.pane != ShellPane::Hidden && shell.pane != target {
+            shell.pane = target;
+            self.reset_pending_input();
+        }
+    }
+
+    pub fn select_source(&mut self, anchor: usize, head: usize) {
+        self.focus_shell(false);
+        self.reset_pending_input();
+        self.found = None;
+        self.buffer.go(anchor, false);
+        if head != anchor {
+            self.buffer.go(head, true);
+        }
+        if self.mode == Mode::ViNormal {
+            self.buffer.clamp_vi();
+        }
+    }
+
+    pub fn copy_terminal_text(&mut self, text: String) {
+        self.clipboard = Clipboard::TerminalOutput(text);
+        self.message = "Terminal selection copied".into();
+    }
+
+    pub fn shell_height(&self, window_height: u16) -> usize {
+        shell::pane_height(
+            usize::from(window_height.saturating_sub(2)),
+            self.preferred_shell_rows,
+        )
+    }
+
+    pub fn preferred_shell_rows(&self) -> Option<usize> {
+        self.preferred_shell_rows
+    }
+
+    pub fn set_shell_height(&mut self, requested: usize) {
+        let body = usize::from(self.size.1.saturating_sub(2));
+        let rows = shell::pane_height(body, Some(requested));
+        if rows != self.shell_height(self.size.1) {
+            self.set_shell_preference(Some(rows));
+        }
+    }
+
+    pub fn set_shell_preference(&mut self, preferred: Option<usize>) {
+        if self.preferred_shell_rows != preferred {
+            self.preferred_shell_rows = preferred;
+            self.resize(self.size);
+        }
+    }
+
+    fn shell_content_size(&self) -> (u16, u16) {
+        (
+            self.size.0,
+            self.shell_height(self.size.1).saturating_sub(1) as u16,
+        )
     }
 
     pub fn resize(&mut self, size: (u16, u16)) {
         self.size = size;
+        let content_size = self.shell_content_size();
         if let Some(shell) = &mut self.shell {
-            if let Err(e) = shell.resize(size) {
+            if let Err(e) = shell.resize(content_size) {
                 self.shell = None;
                 self.message = format!("Terminal resize failed: {e}");
             }
         }
     }
 
-    fn toggle_shell(&mut self) {
+    fn reset_pending_input(&mut self) {
         self.completion = None;
         self.vi_prefix = ViPrefix::default();
         self.buffer.end_typing();
         self.message.clear();
+    }
+
+    fn toggle_shell(&mut self) {
+        self.reset_pending_input();
         if let Some(shell) = &mut self.shell {
-            shell.visible = !shell.visible;
+            shell.pane = if shell.pane == ShellPane::Hidden {
+                ShellPane::Focused
+            } else {
+                ShellPane::Hidden
+            };
             return;
         }
         let directory = self
@@ -302,17 +406,17 @@ impl Editor {
             .and_then(Path::parent)
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| Path::new("."));
-        match Shell::open(directory, self.size) {
+        match Shell::open(directory, self.shell_content_size()) {
             Ok(shell) => self.shell = Some(shell),
             Err(e) => self.message = format!("Could not open terminal: {e}"),
         }
     }
 
     pub fn poll_shell(&mut self) -> bool {
+        let visible = self.visible_shell().is_some();
         let Some(shell) = &mut self.shell else {
             return false;
         };
-        let visible = shell.visible;
         let notice = match shell.poll() {
             Ok((changed, None)) => return visible && changed,
             Ok((_, Some(status))) => format!("Terminal closed ({status})"),
@@ -432,11 +536,8 @@ impl Editor {
     }
 
     fn launch(&mut self, kind: Kind) {
-        self.buffer.end_typing();
-        self.completion = None;
+        self.reset_pending_input();
         self.found = None;
-        self.vi_prefix = ViPrefix::default();
-        self.message.clear();
         match Execution::start(
             kind,
             self.buffer.text(),
@@ -571,6 +672,8 @@ impl Editor {
             ("e", path) => self.request(Action::Open(path.into())),
             ("format", "") => self.format(),
             ("check", "") => self.check_syntax(),
+            ("comment", "") => self.buffer.comment_lines(LineComment::Add),
+            ("uncomment", "") => self.buffer.comment_lines(LineComment::Remove),
             ("terminal", "") => self.toggle_shell(),
             ("run", "") => self.launch(Kind::Run),
             ("debug", "") => self.launch(Kind::Debug),
@@ -671,7 +774,10 @@ impl Editor {
                 return;
             }
             Clipboard::Lines { text, .. } if line_put => Cow::Owned(format!("{eol}{text}")),
-            Clipboard::Text(s) | Clipboard::Lines { text: s, .. } => Cow::Borrowed(s.as_str()),
+            Clipboard::TerminalOutput(s) if eol != "\n" => Cow::Owned(s.replace('\n', eol)),
+            Clipboard::Text(s)
+            | Clipboard::TerminalOutput(s)
+            | Clipboard::Lines { text: s, .. } => Cow::Borrowed(s.as_str()),
         };
         if count > 1 && !value.is_empty() {
             let mut repeated = String::new();
@@ -692,7 +798,7 @@ impl Editor {
             b.replace(end..end, &value, end + eol.len());
         } else {
             let vi_text =
-                self.mode == Mode::ViNormal && matches!(self.clipboard, Clipboard::Text(_));
+                self.mode == Mode::ViNormal && !matches!(self.clipboard, Clipboard::Lines { .. });
             let range = if vi_text && b.selection().is_none() {
                 let at = b.next(b.cursor()).min(b.end(b.row()));
                 at..at
@@ -787,6 +893,8 @@ impl Editor {
                 KeyCode::Char('q') => self.request(Action::Quit),
                 KeyCode::Char('f') => self.prompt(PromptKind::Find, String::new()),
                 KeyCode::Char('k') => self.check_syntax(),
+                // Legacy terminals send Ctrl+/ as 0x1f, which crossterm decodes as Ctrl+7.
+                KeyCode::Char('/' | '_' | '7') => self.buffer.comment_lines(LineComment::Toggle),
                 KeyCode::Char('h') => self.prompt(PromptKind::ReplaceFind, String::new()),
                 KeyCode::Char('z') => self.buffer.undo(1),
                 KeyCode::Char('y' | 'r') => self.buffer.redo(1),
@@ -841,13 +949,6 @@ impl Editor {
             KeyCode::Left | KeyCode::Right if self.mode != Mode::ViNormal => {
                 b.horizontal(k.code == KeyCode::Right, shift)
             }
-            _ if self.mode == Mode::ViNormal => {}
-            KeyCode::Tab if shift => b.indent_lines(true),
-            KeyCode::Tab => self.complete(true),
-            KeyCode::BackTab => b.indent_lines(true),
-            KeyCode::Enter => language::insert_newline(b),
-            KeyCode::Backspace => b.delete(true),
-            KeyCode::Delete => b.delete(false),
             KeyCode::Esc => {
                 let mut at = b.cursor();
                 if self.mode == Mode::ViInsert {
@@ -856,6 +957,13 @@ impl Editor {
                 }
                 b.go(at, false);
             }
+            _ if self.mode == Mode::ViNormal => {}
+            KeyCode::Tab if shift => b.indent_lines(true),
+            KeyCode::Tab => self.complete(true),
+            KeyCode::BackTab => b.indent_lines(true),
+            KeyCode::Enter => language::insert_newline(b),
+            KeyCode::Backspace => b.delete(true),
+            KeyCode::Delete => b.delete(false),
             KeyCode::Char(c) if printable(k) => b.type_char(c),
             _ => {}
         }

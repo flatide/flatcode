@@ -1,4 +1,5 @@
 mod buffer;
+mod clipboard;
 mod editor;
 mod execution;
 mod file;
@@ -35,7 +36,11 @@ The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
 F1 help    F2 switch mode    F4 format    Tab complete    Ctrl+K check syntax
 F7 run     F8 debug / continue    F9 toggle breakpoint
-Ctrl+T open / hide terminal    Mouse wheel scrolls the pane under the pointer
+Ctrl+T open / hide terminal    Ctrl+G switch input between editor and terminal
+Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
+Mouse wheel scrolls the pane under the pointer
+In the editor, click to move the caret and drag or Shift+click to select
+Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O open    Ctrl+S save    Ctrl+F find    Ctrl+Q quit";
 
 enum Args {
@@ -145,7 +150,15 @@ fn run(mode: Mode, path: Option<PathBuf>) -> io::Result<()> {
             redraw = false;
             continue;
         }
-        redraw = view.handle(&mut editor, event::read()?, size);
+        redraw = match view.handle(&mut editor, event::read()?, size) {
+            screen::Update::None => false,
+            screen::Update::Redraw => true,
+            screen::Update::Copy(text) => {
+                clipboard::copy(&mut output, &text)?;
+                editor.copy_terminal_text(text);
+                true
+            }
+        };
     }
     Ok(())
 }
