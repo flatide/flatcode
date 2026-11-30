@@ -1,7 +1,12 @@
+mod format;
+mod lexer;
+
 use crate::buffer::Buffer;
 use crossterm::style::Color;
-use propertee_cli::{format, line_editor};
-use propertee_core::parser::{self, Piece, PieceKind};
+use lexer::{pieces, Piece, PieceKind, KEYWORDS};
+use propertee_core::builtin::Builtins;
+use propertee_core::interp::INTERPRETER_DISPATCHED_NAMES;
+use propertee_core::parser;
 use propertee_core::SyntaxError;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -19,7 +24,7 @@ pub fn script_source(source: &str) -> Cow<'_, str> {
         return Cow::Borrowed(source);
     }
     let mut snapshot = String::with_capacity(source.len());
-    for piece in parser::pieces(source) {
+    for piece in pieces(source) {
         let part = piece.text(source);
         if matches!(piece.kind, PieceKind::Whitespace | PieceKind::BlockComment) {
             let mut start = 0;
@@ -67,8 +72,11 @@ pub struct Completion {
 
 impl Syntax {
     pub fn new(source: &str) -> Self {
+        let mut builtins = Builtins::standard(Default::default()).names();
+        builtins.extend(INTERPRETER_DISPATCHED_NAMES.map(str::to_owned));
+        builtins.sort_unstable();
         let mut syntax = Self {
-            builtins: line_editor::builtin_names(),
+            builtins,
             tokens: Vec::new(),
         };
         syntax.refresh(source);
@@ -76,7 +84,7 @@ impl Syntax {
     }
 
     pub fn refresh(&mut self, source: &str) {
-        let mut pieces = parser::pieces(source);
+        let mut pieces: Vec<_> = pieces(source).collect();
         // The runtime reads an unfinished block comment as adjacent '/' and '*' tokens.
         // During editing it should already have comment color and suppress completions.
         if let Some(i) = pieces.windows(2).position(|pair| {
@@ -124,26 +132,24 @@ impl Syntax {
         {
             return None;
         }
-        // An offline file has no REPL scope. Supply its other identifier tokens as local names.
+        let prefix = &source[word.start..cursor];
         let names = self
             .tokens
             .iter()
             .filter(|t| t.piece.kind == PieceKind::Identifier && t.piece.start != word.start)
-            .map(|t| t.piece.text(source).to_owned())
-            .collect::<Vec<_>>();
-        let choices = line_editor::completions(
-            word.text(source),
-            cursor - word.start,
-            line_editor::Context::Repl,
-            &self.builtins,
-            &names,
-        )
-        .into_iter()
-        .map(|s| s.value)
-        .collect();
+            .map(|t| t.piece.text(source));
+        let mut choices: Vec<_> = KEYWORDS
+            .iter()
+            .copied()
+            .chain(self.builtins.iter().map(String::as_str))
+            .chain(names)
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        choices.sort_unstable();
+        choices.dedup();
         Some(Completion {
             range: word.start..word.end,
-            choices,
+            choices: choices.into_iter().map(str::to_owned).collect(),
             selected: 0,
         })
     }
@@ -153,18 +159,18 @@ pub fn insert_newline(buffer: &mut Buffer) {
     let mut range = buffer.edit_range();
     let source = buffer.text();
     let before = &source[..range.start];
-    let indent = format::next_line_indent(before).unwrap_or(0);
+    let indent = format::indentation(before);
     let mut value = String::new();
     let row = buffer.row_at(range.start);
     if range.is_empty() && range.start == buffer.end(row) {
         let line = buffer.line(row);
         let trimmed = line.trim_start_matches([' ', '\t']);
-        let first = parser::pieces(trimmed).first().map(|p| p.text(trimmed));
+        let first = pieces(trimmed).next().map(|p| p.text(trimmed));
         if matches!(
             first,
             Some("end" | "else" | "elseif" | "monitor" | ")" | "]" | "}")
         ) {
-            if let Some(width) = format::last_line_indent(before) {
+            if let Some(width) = indent.last {
                 value.push_str(&" ".repeat(width));
                 value.push_str(trimmed);
                 range.start = buffer.start(row);
@@ -172,7 +178,7 @@ pub fn insert_newline(buffer: &mut Buffer) {
         }
     }
     value.push_str(buffer.newline());
-    value.push_str(&" ".repeat(indent));
+    value.push_str(&" ".repeat(indent.next));
     let cursor = range.start + value.len();
     buffer.replace(range, &value, cursor);
 }

@@ -6,7 +6,7 @@ Linux 터미널에서 ProperTee 스크립트를 편집하는 풀스크린 에디
 
 x86-64 Linux에서는 `./dist/flatcode example.tee`로 정적 실행 파일을 실행하세요. Apple Silicon Mac에서는 `./dist/flatcode-macos-arm64 example.tee`를 사용하세요.
 
-소스에서 빌드하려면 Rust 1.97 이상과 같은 상위 디렉터리에 있는 `../propertee-rust` 작업 트리가 필요합니다. Flatcode는 `propertee-core`의 토큰 분석기·런타임·디버거와 `propertee-cli`의 편집 및 실행 모듈을 사용합니다. 다른 곳에서 빌드할 때는 `parser/pieces.rs`, `line_editor.rs`, `format.rs`가 포함된 작업 트리를 사용하세요.
+소스에서 빌드하려면 Rust 1.97 이상과 Flatcode 옆의 `../propertee-rust` 저장소가 필요합니다. Flatcode는 구문 강조·자동완성·포맷을 직접 처리합니다. 문법 검사와 실행·디버깅에는 `propertee-core`를 쓰고, 파일 모듈을 불러오고 실행 환경을 구성할 때는 `propertee-cli`를 사용합니다.
 
 ```sh
 cargo build --release --locked
@@ -14,7 +14,7 @@ cargo build --release --locked
 ./target/release/flatcode --vi example.tee
 ```
 
-경로를 생략하면 빈 문서로 시작합니다. 새 경로는 처음 저장할 때 파일로 생성됩니다. 기본 입력 방식은 일반 모드이며, REPL과 같이 `PROPERTEE2_EDIT_MODE=vi`를 설정할 수 있습니다. 실행 인자 `--standard` 또는 `--vi`가 환경 설정보다 우선합니다.
+경로를 생략하면 빈 문서로 시작합니다. 새 경로는 처음 저장할 때 파일로 생성됩니다. 기본 입력 방식은 일반 모드이며, 환경 변수 `PROPERTEE2_EDIT_MODE`를 `vi` 또는 `vim`으로 설정하면 vi 모드로 시작합니다. 실행 인자 `--standard` 또는 `--vi`가 환경 설정보다 우선합니다.
 
 x86-64 Linux용 배포 파일을 갱신하려면 다음 명령을 사용하세요.
 
@@ -77,7 +77,7 @@ Mac 기본 터미널에서 SSH 화면을 직접 복사하려면 `⌘R`로 마우
 
 키워드, 내장 함수, 숫자, 문자열, 주석을 구분해 표시합니다. `PRI` 뒤에서 `Tab`을 누르면 `PRINT`, `PRINTF`가 나타납니다. 후보가 하나면 즉시 적용되고, 여러 개면 방향키나 `Tab`으로 고른 뒤 `Enter`로 적용합니다. 현재 문서의 식별자도 후보에 포함됩니다.
 
-`Enter`는 ProperTee 블록 깊이에 맞게 들여씁니다. `F4`는 REPL과 같은 포매터를 사용하며, 닫히지 않은 문자열 등으로 포맷할 수 없으면 해당 위치를 표시합니다. 포맷 결과는 한 번에 실행 취소할 수 있습니다.
+`Enter`는 ProperTee 블록 깊이에 맞게 들여씁니다. `F4`는 들여쓰기와 토큰 사이의 공백을 정리합니다. 닫히지 않은 문자열이나 블록 주석이 있으면 해당 위치를 표시합니다. 포맷 결과는 한 번에 실행 취소할 수 있습니다.
 
 `Ctrl+K`를 누르면 저장이나 실행 없이 현재 버퍼의 문법을 검사합니다. vi 명령 모드에서는 `:check`도 사용할 수 있습니다. 문법이 맞으면 하단에 `Syntax OK`가 나타납니다. 오류가 있으면 커서가 첫 오류 위치로 이동하고 하단에 줄·열 번호와 원인이 표시됩니다.
 
@@ -121,7 +121,7 @@ Mac 기본 터미널에서 SSH 화면을 직접 복사하려면 `⌘R`로 마우
 
 ## 소스와 검증
 
-`src/buffer.rs`는 문서와 편집 이력, `src/editor.rs`는 키와 명령, `src/screen.rs`는 화면, `src/file.rs`는 저장을 담당합니다. 하단 터미널의 셸과 가상 터미널 처리는 `src/shell.rs`, ProperTee 편집 기능은 `src/language.rs`, 런타임과 디버거 연동은 `src/execution.rs`에 있습니다.
+`src/buffer.rs`는 문서와 편집 이력, `src/editor.rs`는 키와 명령, `src/screen.rs`는 화면, `src/file.rs`는 저장을 담당합니다. 하단 터미널의 셸과 가상 터미널 처리는 `src/shell.rs`, 구문 강조와 자동완성은 `src/language.rs`, 편집용 렉서와 포매터는 `src/language/`, 런타임과 디버거 연동은 `src/execution.rs`에 있습니다.
 
 ```sh
 cargo fmt --check

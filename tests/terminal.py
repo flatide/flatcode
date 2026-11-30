@@ -83,7 +83,7 @@ class Terminal:
 
 
 def standard_session(binary, directory):
-    with Terminal(binary, directory, "--standard", "standard.tee") as t:
+    with Terminal(binary, directory, "--standard", "standard.tee", env={"PROPERTEE2_EDIT_MODE": "vi"}) as t:
         setup = t.expect("F1 Help")
         assert b"\x1b[?1000h" in setup and b"\x1b[?1006h" in setup
         t.paste("if true then\r\nPRI")
@@ -119,7 +119,7 @@ def standard_session(binary, directory):
 def vi_session(binary, directory):
     path = directory / "vi.tee"
     path.write_bytes('first="한글"\r\nname=2'.encode())
-    with Terminal(binary, directory, "--vi", path.name) as t:
+    with Terminal(binary, directory, path.name, env={"PROPERTEE2_EDIT_MODE": " ViM "}) as t:
         t.expect("VI NORMAL")
         t.send("GA")
         t.expect("VI INSERT")

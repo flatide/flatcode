@@ -177,6 +177,39 @@ fn formatting_is_an_undoable_edit_and_partial_tokens_are_preserved() {
 }
 
 #[test]
+fn formatting_preserves_multiline_tokens_and_aligns_continuations_and_comments() {
+    let source =
+        "x=\n MAP(\n a,- n\n)\nliteral= \"한\r\n   \\\"끝\"\n/* raw\n  z */\nz=1        // hi\t\n";
+    let expected = "x =\n    MAP(\n        a, -n\n    )\nliteral = \"한\r\n   \\\"끝\"\n/* raw\n  z */\nz = 1      // hi\n";
+    let mut b = Buffer::new(source.into());
+    assert_eq!(format_buffer(&mut b), Ok(true));
+    assert_eq!(b.text(), expected);
+    assert_eq!(format_buffer(&mut b), Ok(false));
+
+    let mut open_comment = Buffer::new("x=1\r\n  /* still editing".into());
+    assert!(format_buffer(&mut open_comment)
+        .unwrap_err()
+        .contains("line 2, column 3"));
+    assert_eq!(open_comment.revision, 0);
+}
+
+#[test]
+fn formatting_monitor_and_member_access_keeps_the_same_parse() {
+    let source =
+        "  multi do\r\n  a=[\r\n - 1,[2..4]\r\n  ]\r\n monitor 10\r\n  ::x=f ( a.$k )\r\nend\r\n";
+    let expected = "multi do\r\n    a = [\r\n        -1, [2..4]\r\n    ]\r\nmonitor 10\r\n    ::x = f(a.$k)\r\nend\r\n";
+    let tree = |s: &str| {
+        let program = propertee_core::parser::parse(s, "<memory>").unwrap();
+        propertee_core::parser::dump::to_string_tree(&program)
+    };
+    let before = tree(source);
+    let mut b = Buffer::new(source.into());
+    assert_eq!(format_buffer(&mut b), Ok(true));
+    assert_eq!(b.text(), expected);
+    assert_eq!(tree(b.text()), before);
+}
+
+#[test]
 fn syntax_check_uses_unsaved_text_without_running_or_saving_it() {
     let dir = Scratch::new();
     let file = dir.path("script.tee");

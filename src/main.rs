@@ -20,7 +20,6 @@ use crossterm::terminal::{
 };
 use editor::{Editor, Mode};
 use file::ScriptFile;
-use propertee_cli::line_editor::KeyStyle;
 use std::ffi::OsString;
 use std::io::{self, BufWriter, IsTerminal};
 use std::path::PathBuf;
@@ -50,10 +49,11 @@ enum Args {
 }
 
 fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
-    let mut mode = if KeyStyle::from_env() == KeyStyle::Vi {
-        Mode::ViNormal
-    } else {
-        Mode::Standard
+    let mut mode = match std::env::var("PROPERTEE2_EDIT_MODE") {
+        Ok(style) if matches!(style.trim().to_ascii_lowercase().as_str(), "vi" | "vim") => {
+            Mode::ViNormal
+        }
+        _ => Mode::Standard,
     };
     let mut path = None;
     let mut options = true;
