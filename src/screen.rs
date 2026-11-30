@@ -2,10 +2,13 @@ use crate::buffer::{cell_width, display_width};
 use crate::editor::{Editor, Mode, Panel};
 use crate::execution::{pane_height, Execution, State, Tab};
 use crate::language::Completion;
+use crate::shell;
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
+use crossterm::event::{Event, KeyEventKind, MouseEvent, MouseEventKind};
 use crossterm::queue;
 use crossterm::style::{
-    Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
+    Attribute, Color, ContentStyle, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
+    SetStyle,
 };
 use crossterm::terminal::{Clear, ClearType};
 use std::io::{self, Write};
@@ -19,6 +22,8 @@ const HELP: &[&str] = &[
     "Ctrl+Q  Quit            F2  Standard / vi    F4  Format",
     "Ctrl+F  Find            F3 / Shift+F3  Next / previous match",
     "F5  Replace all (literal text)     Ctrl+K  Check syntax",
+    "Ctrl+T  Open / hide terminal     Shift+PgUp/PgDn  Terminal history",
+    "Mouse wheel / trackpad  Scroll the pane under the pointer",
     "F7  Run    F8  Debug / continue    F9  Toggle breakpoint    F12  Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
     "Run pane: Up/Down source, PgUp/PgDn scroll, Left/Right pan, Esc stop/back",
@@ -29,16 +34,28 @@ const HELP: &[&str] = &[
     "Ctrl+C/X/V  Copy / cut / paste locally     Ctrl+Z/Y  Undo / redo",
     "",
     "Vi normal",
-    "h j k l  Move    w b  Words    0 ^ $  Line    gg G  File",
+    "h j k l  Move   w b  Words   0 ^ $  Line   gg G  File   12G/12<Enter>  Line 12",
     "i a I A  Insert    o O  Open line    Esc  Return to normal",
-    "x dd  Delete    yy p  Copy / paste    u Ctrl+R  Undo / redo",
-    "/  Find    n N  Repeat    :w  :wq  :q  :q!  :e path  :format  :check",
+    "x dd  Delete   12dd  Delete 12 lines   yy p  Copy/paste   u Ctrl+R  Undo/redo",
+    "/  Find    n N  Repeat    :w  :wq  :q  :q!  :e path  :format  :check  :terminal",
 ];
 
 #[derive(Default)]
 pub struct View {
     top: usize,
     left: usize,
+    // A wheel gesture can leave the editing cursor outside the viewport.
+    cursor_when_scrolled: Option<usize>,
+}
+
+fn bottom_height(e: &Editor, body: usize) -> usize {
+    if e.visible_shell().is_some() {
+        shell::pane_height(body)
+    } else if matches!(e.panel, Panel::Execution(_)) {
+        pane_height(body)
+    } else {
+        0
+    }
 }
 
 // All externally supplied text (including paths and status messages) goes
@@ -121,6 +138,79 @@ fn completion_menu(
     Ok(())
 }
 
+fn shell_style(cell: &vt100::Cell, colors: bool) -> ContentStyle {
+    let mut style = ContentStyle::new();
+    if colors {
+        let color = |c| match c {
+            vt100::Color::Default => None,
+            vt100::Color::Idx(i) => Some(Color::AnsiValue(i)),
+            vt100::Color::Rgb(r, g, b) => Some(Color::Rgb { r, g, b }),
+        };
+        style.foreground_color = color(cell.fgcolor());
+        style.background_color = color(cell.bgcolor());
+    }
+    for (enabled, attr) in [
+        (cell.bold(), Attribute::Bold),
+        (cell.dim(), Attribute::Dim),
+        (cell.italic(), Attribute::Italic),
+        (cell.underline(), Attribute::Underlined),
+        (cell.inverse(), Attribute::Reverse),
+    ] {
+        if enabled {
+            style.attributes.set(attr);
+        }
+    }
+    style
+}
+
+fn draw_shell(
+    out: &mut impl Write,
+    screen: &vt100::Screen,
+    y: usize,
+    height: usize,
+    width: usize,
+    colors: bool,
+) -> io::Result<()> {
+    if height == 0 {
+        return Ok(());
+    }
+    clear_row(out, y)?;
+    queue!(out, SetAttribute(Attribute::Reverse))?;
+    let header = if screen.scrollback() == 0 {
+        "Terminal".to_owned()
+    } else {
+        format!("Terminal  ({} rows back)", screen.scrollback())
+    };
+    let used = text(out, &header, 0, width)?;
+    write!(out, "{:pad$}", "", pad = width - used)?;
+    // Paint only the emulated cells. A child can clear or move within its own
+    // screen without ever sending cursor, clipboard or title commands to ours.
+    for row in 0..height - 1 {
+        clear_row(out, y + 1 + row)?;
+        let mut style = ContentStyle::new();
+        for col in 0..width {
+            let Some(cell) = screen.cell(row as u16, col as u16) else {
+                break;
+            };
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let next = shell_style(cell, colors);
+            if next != style {
+                queue!(out, SetAttribute(Attribute::Reset), SetStyle(next))?;
+                style = next;
+            }
+            if cell.has_contents() {
+                let cells = if cell.is_wide() { 2 } else { 1 };
+                glyph(out, cell.contents(), cells, cells.min(width - col))?;
+            } else {
+                out.write_all(b" ")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn draw_execution(
     out: &mut impl Write,
     run: &Execution,
@@ -165,6 +255,59 @@ fn draw_execution(
 }
 
 impl View {
+    pub fn handle(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> bool {
+        if let Event::Mouse(mouse) = event {
+            return self.wheel(e, mouse, size);
+        }
+        let input = matches!(event, Event::Key(k) if k.kind != KeyEventKind::Release)
+            || matches!(event, Event::Paste(_));
+        let shell_focused = e.visible_shell().is_some();
+        e.handle(event, usize::from(size.1.saturating_sub(2).max(1)));
+        if input && (!shell_focused || e.visible_shell().is_none()) {
+            self.cursor_when_scrolled = None;
+        }
+        true
+    }
+
+    fn wheel(&mut self, e: &mut Editor, mouse: MouseEvent, size: (u16, u16)) -> bool {
+        let delta = match mouse.kind {
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            _ => return false,
+        };
+        let body = usize::from(size.1.saturating_sub(2));
+        let y = usize::from(mouse.row);
+        if mouse.column >= size.0
+            || y >= body
+            || !matches!(e.panel, Panel::Editing | Panel::Execution(_))
+        {
+            return false;
+        }
+        let pane = bottom_height(e, body);
+        let source = body - pane;
+        if y < source {
+            let last = e.buffer.rows().saturating_sub(source);
+            let top = self.top.saturating_add_signed(delta).min(last);
+            if self.top == top {
+                return false;
+            }
+            self.top = top;
+            self.cursor_when_scrolled = Some(e.buffer.cursor());
+        } else if y == source {
+            return false; // pane header
+        } else if let Some(shell) = e.shell.as_mut().filter(|s| s.visible) {
+            shell.wheel(
+                delta,
+                mouse.column,
+                (y - source - 1) as u16,
+                mouse.modifiers,
+            );
+        } else if let Panel::Execution(run) = &mut e.panel {
+            run.scroll_rows(delta, pane - 1);
+        }
+        true
+    }
+
     pub fn draw(
         &mut self,
         out: &mut impl Write,
@@ -181,7 +324,8 @@ impl View {
             Panel::Execution(run) => Some(&**run),
             _ => None,
         };
-        let pane = run.map_or(0, |_| pane_height(total_body));
+        let shell = e.visible_shell().map(|s| s.screen());
+        let pane = bottom_height(e, total_body);
         let body = total_body - pane;
         let position = run.and_then(Execution::entry_location);
         let b = &e.buffer;
@@ -195,11 +339,20 @@ impl View {
             .get(b.cursor() - b.start(row)..)
             .and_then(|tail| tail.graphemes(true).next())
             .map_or(1, |g| cell_width(g, col));
-        self.top = self.top.min(row).max((row + 1).saturating_sub(body.max(1)));
+        if self.cursor_when_scrolled == Some(b.cursor()) {
+            self.top = self.top.min(b.rows().saturating_sub(body));
+        } else {
+            self.cursor_when_scrolled = None;
+            self.top = self.top.min(row).max((row + 1).saturating_sub(body.max(1)));
+        }
         self.left = self
             .left
             .min(col)
             .max((col + caret_width.min(available)).saturating_sub(available));
+        let source_cursor = row
+            .checked_sub(self.top)
+            .filter(|y| *y < body)
+            .map(|y| (gutter + col - self.left, y));
         queue!(out, Hide)?;
         for y in 0..body {
             clear_row(out, y)?;
@@ -254,7 +407,9 @@ impl View {
             });
             self.code_line(out, e, line_row, available, colors, background)?;
         }
-        if let Some(run) = run {
+        if let Some(screen) = shell {
+            draw_shell(out, screen, body, pane, width, colors)?;
+        } else if let Some(run) = run {
             draw_execution(out, run, body, pane, width)?;
         }
         if height >= 2 {
@@ -284,26 +439,48 @@ impl View {
         }
         clear_row(out, height - 1)?;
         let mut caret = None;
-        match &e.panel {
-            Panel::Execution(run) => {
+        match (shell, &e.panel) {
+            (Some(screen), _) => {
+                text(
+                    out,
+                    "Ctrl+T Hide terminal   Wheel / Shift+PgUp/PgDn Scroll   exit Close shell",
+                    0,
+                    width,
+                )?;
+                if pane > 1 && screen.scrollback() == 0 && !screen.hide_cursor() {
+                    let (y, x) = screen.cursor_position();
+                    caret = Some((
+                        usize::from(x).min(width - 1),
+                        body + 1 + usize::from(y).min(pane - 2),
+                    ));
+                }
+            }
+            (None, Panel::Execution(run)) => {
                 let hint = match run.state {
                     State::Paused(_) => {
                         "s Into  n Over  o Out  c Continue  b Break  Tab Output/Vars  x Stop"
                     }
                     State::Running | State::Stopping => {
-                        "F12/x Stop   F9 Breakpoint   PgUp/PgDn Output"
+                        "F12/x Stop   F9 Breakpoint   Wheel/PgUp/PgDn Scroll"
                     }
-                    _ => "Esc Edit   F7 Run   F8 Debug   F9 Breakpoint   PgUp/PgDn Output",
+                    _ => "Esc Edit   F7 Run   F8 Debug   F9 Breakpoint   Wheel/PgUp/PgDn Scroll",
                 };
-                text(out, hint, 0, width)?;
-                if body > 0 {
-                    caret = Some((gutter + col - self.left, row - self.top));
-                }
+                text(
+                    out,
+                    if e.message.is_empty() {
+                        hint
+                    } else {
+                        &e.message
+                    },
+                    0,
+                    width,
+                )?;
+                caret = source_cursor;
             }
-            Panel::Help => {
+            (None, Panel::Help) => {
                 text(out, "Press any key to return", 0, width)?;
             }
-            Panel::Confirm(_) => {
+            (None, Panel::Confirm(_)) => {
                 text(
                     out,
                     "Unsaved changes. [S]ave  [D]iscard  [Esc] Cancel",
@@ -311,15 +488,14 @@ impl View {
                     width,
                 )?;
             }
-            Panel::Prompt(input) => {
+            (None, Panel::Prompt(input)) => {
                 let value = format!("{}{}", input.label(), input.value);
                 let x = display_width(input.label()) + display_width(&input.value[..input.cursor]);
                 let left = (x + 1).saturating_sub(width);
                 text(out, &value, left, width)?;
                 caret = Some((x - left, height - 1));
             }
-            Panel::Editing => {
-                let cursor = (gutter + col - self.left, row - self.top);
+            (None, Panel::Editing) => {
                 if let Some(c) = &e.completion {
                     let hint = format!(
                         "{}/{}  {}   Tab/Arrows choose   Enter accept   Esc cancel",
@@ -328,23 +504,25 @@ impl View {
                         c.choices[c.selected]
                     );
                     text(out, &hint, 0, width)?;
-                    completion_menu(out, c, cursor, width, body)?;
+                    if let Some(cursor) = source_cursor {
+                        completion_menu(out, c, cursor, width, body)?;
+                    }
                 } else {
                     let hint = if e.message.is_empty() {
-                        "F1 Help  ^S Save  F4 Format  ^K Check  F7 Run  F8 Debug  F9 Break  ^Q Quit"
+                        "F1 Help ^T Terminal ^S Save F4 Format ^K Check F7 Run F8 Debug F9 Break ^Q Quit"
                     } else {
                         &e.message
                     };
                     text(out, hint, 0, width)?;
                 }
-                if body > 0 {
-                    caret = Some(cursor);
-                }
+                caret = source_cursor;
             }
         }
         queue!(out, SetAttribute(Attribute::Reset))?;
         if let Some((x, y)) = caret {
-            let shape = if e.mode == Mode::ViNormal && matches!(e.panel, Panel::Editing) {
+            let shape = if shell.is_some()
+                || e.mode == Mode::ViNormal && matches!(e.panel, Panel::Editing)
+            {
                 SetCursorStyle::SteadyBlock
             } else {
                 SetCursorStyle::SteadyBar

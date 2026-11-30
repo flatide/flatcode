@@ -4,7 +4,7 @@ Linux 터미널에서 ProperTee 스크립트를 편집하는 풀스크린 에디
 
 ## 빌드와 실행
 
-x86-64 Linux에서는 저장소에 포함된 정적 실행 파일을 `./dist/flatcode example.tee`로 실행하세요.
+x86-64 Linux에서는 `./dist/flatcode example.tee`로 정적 실행 파일을 실행하세요. Apple Silicon Mac에서는 `./dist/flatcode-macos-arm64 example.tee`를 사용하세요.
 
 소스에서 빌드하려면 Rust 1.97 이상과 같은 상위 디렉터리에 있는 `../propertee-rust` 작업 트리가 필요합니다. Flatcode는 `propertee-core`의 토큰 분석기·런타임·디버거와 `propertee-cli`의 편집 및 실행 모듈을 사용합니다. 다른 곳에서 빌드할 때는 `parser/pieces.rs`, `line_editor.rs`, `format.rs`가 포함된 작업 트리를 사용하세요.
 
@@ -24,6 +24,8 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --l
 install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
 ```
 
+Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파일은 `install -m 755 target/release/flatcode dist/flatcode-macos-arm64`로 갱신하세요.
+
 ## 편집 키
 
 | 키 | 동작 |
@@ -31,6 +33,7 @@ install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
 | `F1`, `F2` | 키 도움말, 일반 모드와 vi 모드 전환 |
 | `Ctrl+O`, `Ctrl+S`, `F6`, `Ctrl+Q` | 열기, 저장, 다른 이름으로 저장, 종료 |
 | 방향키, `Home`, `End`, `PgUp`, `PgDn` | 커서 이동. `Shift`를 함께 누르면 범위 선택 |
+| 마우스 휠, 트랙패드 두 손가락 | 포인터가 놓인 소스, 터미널, 실행 출력 또는 디버거 변수 창을 위아래로 스크롤 |
 | `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | 선택 영역 복사·잘라내기·붙여넣기. 선택이 없으면 현재 줄을 복사하거나 잘라내기 |
 | `Ctrl+Z`, `Ctrl+Y` | 실행 취소, 다시 실행 |
 | `Ctrl+F`, `F3`, `Shift+F3` | 문자열 찾기, 다음 결과, 이전 결과 |
@@ -39,8 +42,19 @@ install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
 | `F4` 또는 `Alt+Shift+F` | 문서 전체 포맷 |
 | `Ctrl+K` | 편집 중인 스크립트의 문법 검사 |
 | `F7`, `F8`, `F9` | 스크립트 실행, 디버깅 시작·계속, 현재 줄 중단점 전환 |
+| `Ctrl+T` | 하단 터미널 열기·숨기기 |
 
 복사와 잘라내기는 편집기 내부 클립보드를 사용합니다. 운영체제 클립보드의 여러 줄 텍스트는 일반 모드 또는 vi 입력 모드에서 터미널의 붙여넣기 키로 입력하세요.
+
+소스를 스크롤해도 편집 커서와 선택 영역은 유지됩니다. 다시 입력하거나 방향키를 누르면 커서가 있는 줄이 보입니다. Mac 기본 터미널에서 스크롤 입력이 전달되지 않으면 보기 메뉴의 `Allow Mouse Reporting` 설정을 확인하세요. [Apple 터미널 사용 설명서](https://support.apple.com/guide/terminal/turn-on-mouse-reporting-trmlc69728a5/mac)
+
+## 하단 터미널
+
+편집하거나 디버깅하는 중에 `Ctrl+T`를 누르면 소스 아래에 터미널이 열립니다. vi 명령 모드에서는 `:terminal`도 사용할 수 있습니다. 처음 열 때는 현재 파일이 있는 디렉터리에서 시작합니다. 이름 없는 문서이거나 상위 디렉터리가 아직 없으면 Flatcode를 실행한 디렉터리에서 시작합니다. 셸은 `$SHELL`을 사용하며, 값이 비어 있으면 `/bin/sh`를 실행합니다.
+
+`pwd`, `ls`, `cd`로 파일을 탐색하세요. 방향키와 `Tab`은 셸에 전달되고, `Ctrl+C`는 셸에서 실행 중인 명령을 중단합니다. 터미널 위에서 마우스 휠이나 트랙패드로 최근 출력 1,000줄을 스크롤할 수 있습니다. 키보드에서는 `Shift+PgUp`과 `Shift+PgDn`을 사용하세요. `less`로 파일을 보는 중에는 같은 제스처로 파일 내용을 스크롤합니다.
+
+`Ctrl+T`를 다시 누르면 편집 화면이나 디버거로 돌아갑니다. 터미널을 숨겨도 셸의 작업 디렉터리와 실행 중인 명령은 유지됩니다. 셸을 끝내려면 프롬프트에서 `exit`를 입력하거나 빈 프롬프트에서 `Ctrl+D`를 누르세요.
 
 ## ProperTee 편집
 
@@ -64,7 +78,8 @@ install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
 | `Shift+F11` 또는 `o` | 현재 함수를 끝내고 호출자로 돌아가 정지 |
 | ↑·↓와 `F9` 또는 `b` | 소스에서 줄을 골라 실행 중에도 중단점 추가·해제 |
 | `Tab` | 일시정지 중 출력 창과 변수 창 전환 |
-| `PgUp`·`PgDn`, ←·→ | 아래쪽 창을 세로·가로로 스크롤 |
+| 휠, `PgUp`·`PgDn` | 출력 또는 변수 창을 위아래로 스크롤 |
+| ←·→ | 아래쪽 창을 가로로 스크롤 |
 | `F12`, `x`, `Ctrl+C` | 실행 중이거나 일시정지된 스크립트 중지 |
 | `Esc` | 실행 중에는 중지 요청, 종료 후에는 편집 화면 복귀 |
 
@@ -76,9 +91,20 @@ install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
 
 `h j k l`, `w b`, `0 ^ $`, `gg G`로 이동합니다. `i a I A`로 입력을 시작하고 `o O`로 아래·위에 줄을 엽니다. `Esc`는 명령 모드로 돌아갑니다. `x dd`로 삭제하고 `yy p`로 줄을 복사해 붙여넣습니다. `u`와 `Ctrl+R`은 실행 취소와 다시 실행, `/`와 `n N`은 찾기와 결과 이동입니다. `:w`, `:w 경로`, `:e 경로`, `:wq`, `:q`, `:q!`, `:format`을 지원합니다.
 
+명령 모드에서 숫자를 먼저 입력하면 이동 거리나 반복 횟수를 지정할 수 있습니다. 입력 중인 명령은 하단에 표시되며 `Esc`로 취소합니다.
+
+| 입력 | 동작 |
+| --- | --- |
+| `12dd`, `3yy` | 현재 줄부터 12줄 삭제 또는 3줄 복사. `p`로 블록 전체를 붙여넣고, `u` 한 번으로 삭제를 되돌립니다. |
+| `12G`, `12gg` 또는 `12` 입력 후 `Enter` | 12번째 줄로 이동합니다. 줄 번호가 문서 길이를 넘으면 마지막 줄로 이동합니다. |
+| `5j`, `2w`, `4x` | 다섯 줄 아래로 이동, 두 단어 앞으로 이동, 현재 줄에서 네 글자 삭제 |
+| `3p`, `2n`, `2u` | 세 번 붙여넣기, 다음 검색 결과로 두 번 이동, 편집 두 건 실행 취소 |
+
+`2d3d`는 두 횟수를 곱해 6줄을 삭제합니다. 단독 `0`은 줄의 처음으로 이동하고, `10j`의 `0`은 횟수에 포함됩니다.
+
 ## 소스와 검증
 
-`src/buffer.rs`는 문서와 편집 이력, `src/editor.rs`는 키와 명령, `src/screen.rs`는 화면, `src/file.rs`는 저장을 담당합니다. ProperTee 편집 기능은 `src/language.rs`, 런타임과 디버거 연동은 `src/execution.rs`에 있습니다.
+`src/buffer.rs`는 문서와 편집 이력, `src/editor.rs`는 키와 명령, `src/screen.rs`는 화면, `src/file.rs`는 저장을 담당합니다. 하단 터미널의 셸과 가상 터미널 처리는 `src/shell.rs`, ProperTee 편집 기능은 `src/language.rs`, 런타임과 디버거 연동은 `src/execution.rs`에 있습니다.
 
 ```sh
 cargo fmt --check
@@ -89,4 +115,4 @@ cargo build --locked
 python3 tests/terminal.py
 ```
 
-`cargo test`는 편집·저장 동작과 실제 런타임의 실행·디버깅을 검사합니다. 마지막 명령은 빌드된 실행 파일에 가상 터미널로 키를 보내 편집, 중단점, 단계 실행, 중지, 종료 후 터미널 설정을 확인합니다.
+`cargo test`는 편집·저장 동작과 실제 런타임의 실행·디버깅을 검사합니다. 마지막 명령은 빌드된 실행 파일에 가상 터미널로 키를 보내 편집과 디버깅, 셸 탐색과 명령 중단, 창 크기 변경, 종료 후 터미널 복원을 확인합니다.

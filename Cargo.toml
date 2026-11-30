@@ -11,3 +11,8 @@ propertee-cli = { path = "../propertee-rust/crates/propertee-cli" }
 propertee-core = { path = "../propertee-rust/crates/propertee-core" }
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
+vt100 = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process", "stdio", "termios"] }
+rustix-openpty = "0.2"

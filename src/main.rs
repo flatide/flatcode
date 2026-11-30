@@ -4,11 +4,14 @@ mod execution;
 mod file;
 mod language;
 mod screen;
+mod shell;
 #[cfg(test)]
 mod tests;
 
 use crossterm::cursor::{SetCursorStyle, Show};
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use crossterm::execute;
 use crossterm::style::{Attribute, SetAttribute};
 use crossterm::terminal::{
@@ -32,6 +35,7 @@ The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
 F1 help    F2 switch mode    F4 format    Tab complete    Ctrl+K check syntax
 F7 run     F8 debug / continue    F9 toggle breakpoint
+Ctrl+T open / hide terminal    Mouse wheel scrolls the pane under the pointer
 Ctrl+O open    Ctrl+S save    Ctrl+F find    Ctrl+Q quit";
 
 enum Args {
@@ -86,7 +90,8 @@ impl Terminal {
             io::stdout(),
             EnterAlternateScreen,
             DisableLineWrap,
-            EnableBracketedPaste
+            EnableBracketedPaste,
+            EnableMouseCapture
         )?;
         Ok(guard)
     }
@@ -99,6 +104,7 @@ impl Drop for Terminal {
             SetAttribute(Attribute::Reset),
             SetCursorStyle::DefaultUserShape,
             Show,
+            DisableMouseCapture,
             DisableBracketedPaste,
             EnableLineWrap,
             LeaveAlternateScreen
@@ -126,17 +132,20 @@ fn run(mode: Mode, path: Option<PathBuf>) -> io::Result<()> {
     let mut size = terminal::size()?;
     let mut redraw = true;
     while !editor.quit {
-        let update = editor.poll_execution();
+        let shell_update = editor.poll_shell();
+        let update = editor.poll_execution() || shell_update;
         if redraw || update {
             size = terminal::size()?;
+            editor.resize(size);
             view.draw(&mut output, &editor, size, colors)?;
         }
-        if editor.execution_active() && !event::poll(Duration::from_millis(30))? {
+        if (editor.execution_active() || editor.shell.is_some())
+            && !event::poll(Duration::from_millis(30))?
+        {
             redraw = false;
             continue;
         }
-        editor.handle(event::read()?, usize::from(size.1.saturating_sub(2).max(1)));
-        redraw = true;
+        redraw = view.handle(&mut editor, event::read()?, size);
     }
     Ok(())
 }

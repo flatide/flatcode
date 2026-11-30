@@ -225,7 +225,25 @@ impl Buffer {
         }
     }
 
-    pub fn word(&self, forward: bool) -> usize {
+    pub fn line_chars(&self, right: bool, count: usize) -> usize {
+        let row = self.row();
+        if right {
+            let end = self.end(row);
+            self.text[self.cursor..end]
+                .grapheme_indices(true)
+                .nth(count)
+                .map_or(end, |(i, _)| self.cursor + i)
+        } else {
+            let start = self.start(row);
+            self.text[start..self.cursor]
+                .grapheme_indices(true)
+                .rev()
+                .nth(count - 1)
+                .map_or(start, |(i, _)| start + i)
+        }
+    }
+
+    pub fn word(&self, forward: bool, count: usize) -> usize {
         let class = |g: &str| match g.chars().next() {
             Some(c) if c.is_whitespace() => 0,
             Some(c) if c.is_alphanumeric() || c == '_' => 1,
@@ -233,8 +251,12 @@ impl Buffer {
         };
         if forward {
             let mut iter = self.text[self.cursor..].grapheme_indices(true).peekable();
-            if let Some(&(_, first)) = iter.peek() {
-                while iter.next_if(|(_, g)| class(g) == class(first)).is_some() {}
+            for _ in 0..count {
+                let Some(&(_, first)) = iter.peek() else {
+                    break;
+                };
+                let group = class(first);
+                while iter.next_if(|(_, g)| class(g) == group).is_some() {}
                 while iter.next_if(|(_, g)| class(g) == 0).is_some() {}
             }
             iter.next()
@@ -244,12 +266,17 @@ impl Buffer {
                 .grapheme_indices(true)
                 .rev()
                 .peekable();
-            while iter.next_if(|(_, g)| class(g) == 0).is_some() {}
-            let Some((mut start, first)) = iter.next() else {
-                return 0;
-            };
-            while let Some((i, _)) = iter.next_if(|(_, g)| class(g) == class(first)) {
+            let mut start = self.cursor;
+            for _ in 0..count {
+                while iter.next_if(|(_, g)| class(g) == 0).is_some() {}
+                let Some((i, first)) = iter.next() else {
+                    return 0;
+                };
                 start = i;
+                let group = class(first);
+                while let Some((i, _)) = iter.next_if(|(_, g)| class(g) == group) {
+                    start = i;
+                }
             }
             start
         }
@@ -411,15 +438,17 @@ impl Buffer {
         self.replace(range, "", after);
     }
 
-    pub fn undo(&mut self) {
-        if let Some(c) = self.undo.pop_back() {
+    pub fn undo(&mut self, count: usize) {
+        for _ in 0..count {
+            let Some(c) = self.undo.pop_back() else { break };
             self.splice(c.start..c.start + c.inserted.len(), &c.removed, c.before);
             self.redo.push(c);
         }
     }
 
-    pub fn redo(&mut self) {
-        if let Some(c) = self.redo.pop() {
+    pub fn redo(&mut self, count: usize) {
+        for _ in 0..count {
+            let Some(c) = self.redo.pop() else { break };
             self.splice(c.start..c.start + c.removed.len(), &c.inserted, c.after);
             self.undo.push_back(c);
         }

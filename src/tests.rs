@@ -4,7 +4,7 @@ use crate::execution::{Execution, State, Tab};
 use crate::file::ScriptFile;
 use crate::language::{format_buffer, Syntax};
 use crate::screen::View;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use crossterm::style::Color;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,10 +85,10 @@ fn grapheme_edits_keep_crlf_and_preferred_screen_column() {
     assert_eq!(b.rows(), 2);
     b.delete(true);
     assert_eq!(b.text(), "한\te\u{301}x\r\n한\tworld");
-    b.undo();
-    b.undo();
+    b.undo(1);
+    b.undo(1);
     assert_eq!(b.text(), "한\te\u{301}👩‍💻\r\nx\r\n한\tworld");
-    b.redo();
+    b.redo(1);
     assert_eq!(b.row(), 0);
 }
 
@@ -157,7 +157,7 @@ fn formatting_is_an_undoable_edit_and_partial_tokens_are_preserved() {
     assert_eq!(b.text(), "if true then\r\n    PRINT(\"가  나\", 2)\r\nend");
     assert!(b.text()[b.cursor()..].starts_with('2'));
     assert_eq!(format_buffer(&mut b), Ok(false));
-    b.undo();
+    b.undo(1);
     assert_eq!(b.text(), s);
     let mut invalid = Buffer::new("PRINT(\"unfinished".into());
     assert!(format_buffer(&mut invalid)
@@ -274,6 +274,148 @@ fn vi_edits_whole_lines_including_an_unterminated_last_line() {
     assert_eq!(e.buffer.line(0), "first");
     key(&mut e, KeyCode::F(2));
     assert!(e.mode == Mode::Standard);
+}
+
+#[test]
+fn counted_vi_line_commands_jump_cut_and_restore_one_block() {
+    let lines: Vec<_> = (1..=45).map(|n| format!("line {n}")).collect();
+    let original = lines.join("\r\n");
+    let mut e = editor(&original, Mode::ViNormal);
+    typed(&mut e, "30G12d");
+    assert_eq!(e.buffer.row(), 29);
+    assert_eq!(e.message, "12d");
+    typed(&mut e, "d");
+    assert_eq!(e.buffer.rows(), 33);
+    assert_eq!(e.buffer.line(29), "line 42");
+    typed(&mut e, "u");
+    assert_eq!(e.buffer.text(), original);
+    ctrl(&mut e, 'r');
+    typed(&mut e, "29ggp");
+    assert_eq!(e.buffer.text(), original);
+    typed(&mut e, "gg2y3yG2p");
+    let block = lines[..6].join("\r\n");
+    assert_eq!(e.buffer.text(), format!("{original}\r\n{block}\r\n{block}"));
+    typed(&mut e, "u");
+    assert_eq!(e.buffer.text(), original);
+}
+
+#[test]
+fn vi_number_enter_jumps_like_number_g() {
+    let source = (1..=15)
+        .map(|n| format!("  line {n}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let mut e = editor(&source, Mode::ViNormal);
+    for (number, row) in [("12", 11), ("1", 0), ("999", 14)] {
+        typed(&mut e, number);
+        typed(&mut e, "G");
+        let expected = e.buffer.cursor();
+        typed(&mut e, "5Gll");
+        typed(&mut e, number);
+        key(&mut e, KeyCode::Enter);
+        assert_eq!(e.buffer.cursor(), expected);
+        assert_eq!(e.buffer.row(), row);
+    }
+    typed(&mut e, "5Gll");
+    let cursor = e.buffer.cursor();
+    for prefix in ["", "12d", "d12", "2y3", "12g"] {
+        typed(&mut e, prefix);
+        key(&mut e, KeyCode::Enter);
+        assert_eq!(e.buffer.cursor(), cursor);
+    }
+    typed(&mut e, "j");
+    assert_eq!(e.buffer.row(), 5);
+    assert_eq!(e.buffer.revision, 0);
+}
+
+#[test]
+fn counted_vi_line_edits_stop_at_eof_and_preserve_line_endings() {
+    for (original, shortened) in [
+        ("one\r\ntwo\nthree", "one"),
+        ("one\r\ntwo\nthree\r\n", "one\r\n"),
+    ] {
+        let mut e = editor(original, Mode::ViNormal);
+        typed(&mut e, "2Gd100d");
+        assert_eq!(e.buffer.text(), shortened);
+        assert_eq!(e.buffer.row(), 0);
+        typed(&mut e, "p");
+        assert_eq!(e.buffer.text(), original);
+        typed(&mut e, "2u");
+        assert_eq!(e.buffer.text(), original);
+        typed(&mut e, "gg999dd");
+        assert_eq!(e.buffer.text(), "");
+        typed(&mut e, "u");
+        assert_eq!(e.buffer.text(), original);
+    }
+}
+
+#[test]
+fn counted_vi_motions_and_character_edits_respect_graphemes() {
+    let original = "a한e\u{301}👩‍💻z\nsecond word\nthird";
+    let mut e = editor(original, Mode::ViNormal);
+    typed(&mut e, "3l");
+    assert_eq!(e.buffer.cursor(), original.find('👩').unwrap());
+    typed(&mut e, "2h2x");
+    assert_eq!(e.buffer.line(0), "a👩‍💻z");
+    typed(&mut e, "02p");
+    assert_eq!(e.buffer.line(0), "a한e\u{301}한e\u{301}👩‍💻z");
+    typed(&mut e, "2u");
+    assert_eq!(e.buffer.text(), original);
+    typed(&mut e, "2");
+    ctrl(&mut e, 'r');
+    assert_eq!(e.buffer.line(0), "a한e\u{301}한e\u{301}👩‍💻z");
+    typed(&mut e, "1G2$");
+    assert_eq!(e.buffer.cursor(), e.buffer.end(1) - 1);
+    typed(&mut e, "9999999999999999999999999999j");
+    assert_eq!(e.buffer.row(), 2);
+    typed(&mut e, "gg9999999999999999999999999999p");
+    assert!(e.message.contains("too large"));
+    typed(&mut e, "10l0");
+    assert_eq!(e.buffer.cursor(), 0);
+}
+
+#[test]
+fn vi_counts_reset_on_cancel_shortcuts_paste_and_mode_changes() {
+    let mut e = editor("one two three\nsecond\nthird", Mode::ViNormal);
+    typed(&mut e, "2w");
+    assert_eq!(e.buffer.cursor(), 8);
+    typed(&mut e, "2b");
+    assert_eq!(e.buffer.cursor(), 0);
+    typed(&mut e, "12d");
+    key(&mut e, KeyCode::Esc);
+    typed(&mut e, "dd");
+    assert_eq!(e.buffer.text(), "second\nthird");
+    typed(&mut e, "u5");
+    ctrl(&mut e, 'k');
+    typed(&mut e, "j");
+    assert_eq!(e.buffer.row(), 1);
+    typed(&mut e, "10");
+    paste(&mut e, "2dd");
+    assert!(e.message.is_empty());
+    typed(&mut e, "G");
+    assert_eq!(e.buffer.row(), 2);
+    typed(&mut e, "9");
+    key(&mut e, KeyCode::F(2));
+    typed(&mut e, "42");
+    key(&mut e, KeyCode::F(2));
+    typed(&mut e, "gg");
+    assert_eq!(e.buffer.row(), 0);
+    typed(&mut e, "i12");
+    key(&mut e, KeyCode::Esc);
+    assert!(e.buffer.text().starts_with("12one"));
+}
+
+#[test]
+fn counted_vi_search_wraps_in_both_directions() {
+    let mut e = editor("hit hit hit hit", Mode::ViNormal);
+    typed(&mut e, "/hit");
+    key(&mut e, KeyCode::Enter);
+    typed(&mut e, "3n");
+    assert_eq!(e.buffer.cursor(), 12);
+    typed(&mut e, "2N");
+    assert_eq!(e.buffer.cursor(), 4);
+    typed(&mut e, "1000000001n");
+    assert_eq!(e.buffer.cursor(), 8);
 }
 
 #[test]
@@ -470,6 +612,46 @@ fn run_executes_the_unsaved_buffer_in_a_fresh_engine() {
     key(&mut e, KeyCode::F(7));
     let run = wait_execution(&mut e, |r| !r.active());
     assert!(matches!(run.state, State::Failed(Some(_))));
+}
+
+#[test]
+fn wheel_scrolls_paused_variables_from_the_top() {
+    let mut script = (1..=20)
+        .map(|n| format!("v{n} = {n}\n"))
+        .collect::<String>();
+    script.push_str("debug\nreturn v20");
+    let mut e = editor(&script, Mode::Standard);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    key(&mut e, KeyCode::F(8));
+    let run = wait_execution(
+        &mut e,
+        |r| matches!(&r.state, State::Paused(p) if p.reason == "debug"),
+    );
+    assert!(run.tab == Tab::Variables);
+    assert!(run.rows() > 10);
+    let mut view = View::default();
+    let size = (64, 14);
+    let cursor = e.buffer.cursor();
+    for (kind, expected) in [
+        (MouseEventKind::ScrollUp, 0),
+        (MouseEventKind::ScrollDown, 3),
+        (MouseEventKind::ScrollDown, 6),
+        (MouseEventKind::ScrollUp, 3),
+    ] {
+        view.handle(
+            &mut e,
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 8,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            }),
+            size,
+        );
+        assert!(matches!(&e.panel, Panel::Execution(run) if run.first_row(5) == expected));
+        assert_eq!(e.buffer.cursor(), cursor);
+    }
 }
 
 #[test]

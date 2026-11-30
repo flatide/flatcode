@@ -461,6 +461,19 @@ impl Execution {
         }
     }
 
+    pub fn scroll_rows(&mut self, delta: isize, visible: usize) {
+        let last = self.rows().saturating_sub(visible);
+        let offset = match self.tab {
+            Tab::Output => -delta,
+            Tab::Variables => delta,
+        };
+        self.scroll = self
+            .scroll
+            .min(last)
+            .saturating_add_signed(offset)
+            .min(last);
+    }
+
     pub fn pan_right(&mut self, count: usize) {
         let first = self.first_row(count);
         let width = (first..first + count)
