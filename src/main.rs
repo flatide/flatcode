@@ -1,0 +1,147 @@
+mod buffer;
+mod editor;
+mod file;
+mod language;
+mod screen;
+#[cfg(test)]
+mod tests;
+
+use crossterm::cursor::{SetCursorStyle, Show};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::execute;
+use crossterm::style::{Attribute, SetAttribute};
+use crossterm::terminal::{
+    self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use editor::{Editor, Mode};
+use file::ScriptFile;
+use propertee_cli::line_editor::KeyStyle;
+use std::ffi::OsString;
+use std::io::{self, BufWriter, IsTerminal};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const HELP: &str = "flatcode — full-screen ProperTee editor
+Usage: flatcode [--vi | --standard] [--] [FILE]
+
+Open a UTF-8 script, or start an untitled buffer. A new path is created on save.
+Use --vi to start in vi normal mode, or --standard for direct text entry.
+The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
+
+F1 help    F2 switch mode    F4 format    Tab complete
+Ctrl+O open    Ctrl+S save    Ctrl+F find    Ctrl+Q quit";
+
+enum Args {
+    Edit(Mode, Option<PathBuf>),
+    Help,
+    Version,
+}
+
+fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
+    let mut mode = if KeyStyle::from_env() == KeyStyle::Vi {
+        Mode::ViNormal
+    } else {
+        Mode::Standard
+    };
+    let mut path = None;
+    let mut options = true;
+    for arg in values {
+        if options {
+            match arg.to_str() {
+                Some("--") => {
+                    options = false;
+                    continue;
+                }
+                Some("--vi") => {
+                    mode = Mode::ViNormal;
+                    continue;
+                }
+                Some("--standard") => {
+                    mode = Mode::Standard;
+                    continue;
+                }
+                Some("--help" | "-h") => return Ok(Args::Help),
+                Some("--version" | "-V") => return Ok(Args::Version),
+                Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}")),
+                _ => {}
+            }
+        }
+        if path.replace(PathBuf::from(arg)).is_some() {
+            return Err("expected a single file path".into());
+        }
+    }
+    Ok(Args::Edit(mode, path))
+}
+
+struct Terminal;
+
+impl Terminal {
+    fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let guard = Self;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            DisableLineWrap,
+            EnableBracketedPaste
+        )?;
+        Ok(guard)
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            SetAttribute(Attribute::Reset),
+            SetCursorStyle::DefaultUserShape,
+            Show,
+            DisableBracketedPaste,
+            EnableLineWrap,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+fn run(mode: Mode, path: Option<PathBuf>) -> io::Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other(
+            "interactive editing requires a terminal on stdin and stdout",
+        ));
+    }
+    let file = match path {
+        Some(p) => ScriptFile::open(p.clone())
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?,
+        None => ScriptFile::default(),
+    };
+    let mut editor = Editor::new(file, mode);
+    let _terminal = Terminal::enter()?;
+    let mut output = BufWriter::new(io::stdout().lock());
+    let mut view = screen::View::default();
+    let colors = std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty());
+    while !editor.quit {
+        let size = terminal::size()?;
+        view.draw(&mut output, &editor, size, colors)?;
+        editor.handle(event::read()?, usize::from(size.1.saturating_sub(2).max(1)));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match args(std::env::args_os().skip(1)) {
+        Ok(Args::Help) => println!("{HELP}"),
+        Ok(Args::Version) => println!("flatcode {}", env!("CARGO_PKG_VERSION")),
+        Ok(Args::Edit(mode, path)) => {
+            if let Err(e) = run(mode, path) {
+                eprintln!("flatcode: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        Err(e) => {
+            eprintln!("flatcode: {e}\n{HELP}");
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}

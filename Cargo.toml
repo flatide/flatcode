@@ -1,0 +1,13 @@
+[package]
+name = "flatcode"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+description = "A full-screen terminal editor for ProperTee scripts"
+
+[dependencies]
+crossterm = "0.29"
+propertee-cli = { path = "../propertee-rust/crates/propertee-cli" }
+propertee-core = { path = "../propertee-rust/crates/propertee-core" }
+unicode-segmentation = "1.13"
+unicode-width = "0.2"

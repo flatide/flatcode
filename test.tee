@@ -1,0 +1,11 @@
+function test() do
+    PRINT("hello")
+end
+
+test()
+
+PRINT("done")
+a = {
+    "key1":
+        "123", "key2": 123
+}

@@ -1,0 +1,372 @@
+use std::collections::VecDeque;
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+pub const TAB_STOP: usize = 4;
+
+pub fn cell_width(grapheme: &str, column: usize) -> usize {
+    if grapheme == "\t" {
+        TAB_STOP - column % TAB_STOP
+    } else if grapheme.chars().any(char::is_control) {
+        1
+    } else {
+        grapheme.width().max(1)
+    }
+}
+
+pub fn display_width(s: &str) -> usize {
+    s.graphemes(true).fold(0, |col, g| col + cell_width(g, col))
+}
+
+fn byte_at_column(line: &str, goal: usize) -> usize {
+    let mut col = 0;
+    for (byte, g) in line.grapheme_indices(true) {
+        col += cell_width(g, col);
+        if col > goal {
+            return byte;
+        }
+    }
+    line.len()
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let bytes = text.as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        if c == b'\n' || (c == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+struct Change {
+    start: usize,
+    removed: String,
+    inserted: String,
+    before: usize,
+    after: usize,
+}
+
+pub struct Buffer {
+    text: String,
+    starts: Vec<usize>,
+    cursor: usize,
+    anchor: Option<usize>,
+    preferred_column: Option<usize>,
+    undo: VecDeque<Change>,
+    redo: Vec<Change>,
+    typing: bool,
+    pub revision: u64,
+}
+
+impl Buffer {
+    pub fn new(text: String) -> Self {
+        Self {
+            starts: line_starts(&text),
+            text,
+            cursor: 0,
+            anchor: None,
+            preferred_column: None,
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            typing: false,
+            revision: 0,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn rows(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn row_at(&self, byte: usize) -> usize {
+        self.starts.partition_point(|&start| start <= byte) - 1
+    }
+
+    pub fn row(&self) -> usize {
+        self.row_at(self.cursor)
+    }
+
+    pub fn start(&self, row: usize) -> usize {
+        self.starts[row]
+    }
+
+    pub fn line(&self, row: usize) -> &str {
+        let end = self.starts.get(row + 1).copied().unwrap_or(self.text.len());
+        self.text[self.start(row)..end].trim_end_matches(['\n', '\r'])
+    }
+
+    pub fn end(&self, row: usize) -> usize {
+        self.start(row) + self.line(row).len()
+    }
+
+    pub fn newline(&self) -> &str {
+        if self.rows() == 1 {
+            return "\n";
+        }
+        let row = self.row().min(self.rows() - 2);
+        &self.text[self.end(row)..self.start(row + 1)]
+    }
+
+    pub fn column(&self) -> usize {
+        display_width(&self.text[self.start(self.row())..self.cursor])
+    }
+
+    pub fn selection(&self) -> Option<Range<usize>> {
+        self.anchor
+            .filter(|&a| a != self.cursor)
+            .map(|a| a.min(self.cursor)..a.max(self.cursor))
+    }
+
+    pub fn edit_range(&self) -> Range<usize> {
+        self.selection().unwrap_or(self.cursor..self.cursor)
+    }
+
+    pub fn previous(&self, at: usize) -> usize {
+        at - self.text[..at]
+            .graphemes(true)
+            .next_back()
+            .map_or(0, str::len)
+    }
+
+    pub fn next(&self, at: usize) -> usize {
+        at + self.text[at..].graphemes(true).next().map_or(0, str::len)
+    }
+
+    // Insertions can join neighboring characters into one grapheme (or CR and LF).
+    // Keep both the stored caret and the on-screen caret on a grapheme boundary.
+    fn boundary(&self, at: usize) -> usize {
+        let at = self.text.ceil_char_boundary(at.min(self.text.len()));
+        let row = self.row_at(at);
+        let start = self.start(row);
+        let line = self.line(row);
+        let local = at - start;
+        if local > line.len() {
+            return self.start(row + 1);
+        }
+        if local == 0 || local == line.len() || line.is_ascii() {
+            return at;
+        }
+        start
+            + line
+                .grapheme_indices(true)
+                .find(|(i, _)| *i >= local)
+                .map_or(line.len(), |(i, _)| i)
+    }
+
+    pub fn go(&mut self, at: usize, select: bool) {
+        self.typing = false;
+        self.anchor = if select {
+            Some(self.anchor.unwrap_or(self.cursor))
+        } else {
+            None
+        };
+        self.cursor = self.boundary(at);
+        self.preferred_column = None;
+    }
+
+    pub fn vertical(&mut self, delta: isize, select: bool) {
+        let column = self.preferred_column.unwrap_or_else(|| self.column());
+        let row = self.row().saturating_add_signed(delta).min(self.rows() - 1);
+        self.go(
+            self.start(row) + byte_at_column(self.line(row), column),
+            select,
+        );
+        self.preferred_column = Some(column);
+    }
+
+    pub fn horizontal(&mut self, right: bool, select: bool) {
+        let at = match self.selection() {
+            Some(range) if !select => {
+                if right {
+                    range.end
+                } else {
+                    range.start
+                }
+            }
+            _ if right => self.next(self.cursor),
+            _ => self.previous(self.cursor),
+        };
+        self.go(at, select);
+    }
+
+    pub fn clamp_vi(&mut self) {
+        let row = self.row();
+        if self.cursor == self.end(row)
+            && self.cursor > self.start(row)
+            && self.selection().is_none()
+        {
+            self.cursor = self.previous(self.cursor);
+        }
+    }
+
+    pub fn word(&self, forward: bool) -> usize {
+        let class = |g: &str| match g.chars().next() {
+            Some(c) if c.is_whitespace() => 0,
+            Some(c) if c.is_alphanumeric() || c == '_' => 1,
+            _ => 2,
+        };
+        if forward {
+            let mut iter = self.text[self.cursor..].grapheme_indices(true).peekable();
+            if let Some(&(_, first)) = iter.peek() {
+                while iter.next_if(|(_, g)| class(g) == class(first)).is_some() {}
+                while iter.next_if(|(_, g)| class(g) == 0).is_some() {}
+            }
+            iter.next()
+                .map_or(self.text.len(), |(i, _)| self.cursor + i)
+        } else {
+            let mut iter = self.text[..self.cursor]
+                .grapheme_indices(true)
+                .rev()
+                .peekable();
+            while iter.next_if(|(_, g)| class(g) == 0).is_some() {}
+            let Some((mut start, first)) = iter.next() else {
+                return 0;
+            };
+            while let Some((i, _)) = iter.next_if(|(_, g)| class(g) == class(first)) {
+                start = i;
+            }
+            start
+        }
+    }
+
+    fn splice(&mut self, range: Range<usize>, value: &str, cursor: usize) {
+        self.text.replace_range(range, value);
+        self.starts = line_starts(&self.text);
+        self.go(cursor, false);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn replace(&mut self, range: Range<usize>, value: &str, cursor: usize) {
+        if &self.text[range.clone()] == value {
+            self.go(cursor, false);
+            return;
+        }
+        let change = Change {
+            start: range.start,
+            removed: self.text[range.clone()].to_owned(),
+            inserted: value.to_owned(),
+            before: self.cursor,
+            after: cursor,
+        };
+        self.splice(range, value, cursor);
+        self.redo.clear();
+        if self.undo.len() == 1000 {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(change);
+    }
+
+    pub fn insert(&mut self, value: &str) {
+        let range = self.edit_range();
+        let after = range.start + value.len();
+        self.replace(range, value, after);
+    }
+
+    pub fn indent_lines(&mut self, outdent: bool) {
+        let selected = self.edit_range();
+        let first = self.row_at(selected.start);
+        let last = self.row_at(selected.end.saturating_sub(1).max(selected.start));
+        let start = self.start(first);
+        let end = self.end(last);
+        let mut value = String::new();
+        let mut cursor = self.cursor;
+        for row in first..=last {
+            let line = self.line(row);
+            if outdent {
+                let remove = if line.starts_with('\t') {
+                    1
+                } else {
+                    line.bytes()
+                        .take(TAB_STOP)
+                        .take_while(|&b| b == b' ')
+                        .count()
+                };
+                value.push_str(&line[remove..]);
+                if selected.is_empty() {
+                    cursor = cursor.saturating_sub(remove).max(start);
+                }
+            } else {
+                value.push_str("    ");
+                value.push_str(line);
+                if selected.is_empty() {
+                    cursor += TAB_STOP;
+                }
+            }
+            if row < last {
+                value.push_str(&self.text[self.end(row)..self.start(row + 1)]);
+            }
+        }
+        let selection_end = start + value.len() + selected.end.saturating_sub(end);
+        let reverse = self.cursor == selected.start;
+        if !selected.is_empty() {
+            cursor = if reverse { start } else { selection_end };
+        }
+        self.replace(start..end, &value, cursor);
+        if !selected.is_empty() {
+            self.anchor = Some(if reverse { selection_end } else { start });
+        }
+    }
+
+    pub fn end_typing(&mut self) {
+        self.typing = false;
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        let range = self.edit_range();
+        let mut bytes = [0; 4];
+        let value = c.encode_utf8(&mut bytes);
+        let after = range.start + value.len();
+        let append = self.typing
+            && range.is_empty()
+            && self
+                .undo
+                .back()
+                .is_some_and(|last| last.start + last.inserted.len() == range.start);
+        let revision = self.revision;
+        if append {
+            self.splice(range, value, after);
+            let last = self.undo.back_mut().expect("the typing edit is in history");
+            last.inserted.push(c);
+            last.after = after;
+        } else {
+            self.replace(range, value, after);
+        }
+        self.typing = self.revision != revision;
+    }
+
+    pub fn delete(&mut self, backward: bool) {
+        let range = self.selection().unwrap_or_else(|| {
+            if backward {
+                self.previous(self.cursor)..self.cursor
+            } else {
+                self.cursor..self.next(self.cursor)
+            }
+        });
+        let after = range.start;
+        self.replace(range, "", after);
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(c) = self.undo.pop_back() {
+            self.splice(c.start..c.start + c.inserted.len(), &c.removed, c.before);
+            self.redo.push(c);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(c) = self.redo.pop() {
+            self.splice(c.start..c.start + c.removed.len(), &c.inserted, c.after);
+            self.undo.push_back(c);
+        }
+    }
+}
