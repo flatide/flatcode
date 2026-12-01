@@ -33,7 +33,8 @@ Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파
 
 | 키 | 동작 |
 | --- | --- |
-| `F1`, `F2` | 키 도움말, 일반 모드와 vi 모드 전환 |
+| `Alt+?` 또는 `F1` | Flatcode 키 도움말 열기. `Esc`로 편집 화면에 복귀 |
+| `F2` | 일반 모드와 vi 모드 전환 |
 | `Ctrl+O`, `Ctrl+N` | 파일 브라우저 열기, 이름 없는 새 탭 만들기 |
 | `Alt+←`·`Alt+→`, 탭 클릭 | 이전·다음 탭으로 이동하거나 클릭한 탭 선택 |
 | `Ctrl+D` | 현재 파일과 다른 파일을 좌우로 비교 |
@@ -56,6 +57,10 @@ Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파
 | `Ctrl+G` | 터미널을 열어 둔 채 편집기와 셸 사이에서 입력 포커스 전환 |
 | 터미널 제목줄 드래그, `Alt+↑`·`Alt+↓` | 하단 셸의 높이 조절 |
 
+ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Alt+?`를 누르세요. 한글·미국식 키보드에서는 `Alt+Shift+/`입니다. vi 명령 모드에서는 `:help` 후 `Enter`도 사용할 수 있습니다.
+
+`F1`을 Flatcode에 전달하려면 ETX의 MATE 터미널에서 `gsettings set org.mate.terminal.keybindings help disabled`를 실행하세요. 이 설정은 현재 사용자의 MATE 터미널 창에 적용됩니다. 기본 단축키는 `gsettings reset org.mate.terminal.keybindings help`로 복원할 수 있습니다. [MATE 터미널 단축키 정의](https://github.com/mate-desktop/mate-terminal/blob/master/src/org.mate.terminal.gschema.xml.in#L467-L471)
+
 `Ctrl+O`를 누르면 현재 파일이 있는 폴더가 열립니다. 이름 없는 문서에서는 작업 디렉터리에서 시작합니다. `↑`·`↓` 또는 휠로 항목을 고르고 `Enter`를 누르세요. 항목을 클릭해도 폴더에 들어가거나 파일을 엽니다. 경로 입력란이 비어 있을 때 `←` 또는 `Backspace`를 누르면 상위 폴더로 갑니다. `Esc`는 편집기로 돌아갑니다.
 
 여러 파일을 한꺼번에 열려면 파일마다 `Tab` 또는 `Ctrl`+클릭으로 표시한 뒤 `Enter`를 누르세요. 경로는 하단 `Open:` 입력란에 직접 입력하거나 붙여넣을 수 있습니다. 상대 경로는 화면에 표시된 폴더를 기준으로 합니다. vi 명령 모드에서는 `:e`로도 브라우저를 엽니다.
@@ -69,6 +74,10 @@ Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파
 `Ctrl+W` 또는 vi의 `:q`는 현재 탭을 닫습니다. 마지막 탭을 닫으면 편집기를 종료합니다. `Ctrl+Q`로 전체를 종료할 때는 수정된 탭마다 저장·버리기·취소를 선택합니다.
 
 소스에서 드래그하고 놓거나 선택 영역에서 `Ctrl+C`를 누르면 코드가 시스템 클립보드와 편집기 클립보드에 일반 텍스트로 복사됩니다. 복사할 때 탭과 줄바꿈을 보존하고 색상·커서 이동 등의 터미널 제어 코드를 제거합니다. 드래그 중 `Esc`를 누르면 취소됩니다. 편집기에서는 `Ctrl+V` 또는 vi 명령 모드의 `p`로 붙여넣으세요. 다른 앱에서 복사한 텍스트는 일반 모드 또는 vi 입력 모드에서 터미널의 붙여넣기 키로 입력하세요.
+
+**ETX·X11에서 붙여넣기** — Flatcode를 실행하는 호스트에 `xclip` 또는 `xsel`이 있고 `DISPLAY`가 ETX 세션의 X 서버를 가리키면 SSH 접속 중에도 시스템 `CLIPBOARD`에 복사합니다. 드래그 후 상태줄에 `Copied (X11 clipboard)`가 뜨면 터미널에서 우클릭 → **붙여넣기**를 사용하세요. GNOME 터미널의 단축키는 `Ctrl+Shift+V`입니다. 같은 세션의 다른 셸에서 `xclip -selection clipboard -out` 또는 `xsel --clipboard --output`으로 복사된 내용을 확인할 수 있습니다. [GNOME 터미널 붙여넣기](https://help.gnome.org/gnome-terminal/txt-copy-paste.html)
+
+상태줄에 `OSC 52`가 표시되면 Flatcode가 터미널에 클립보드 쓰기를 요청한 것입니다. 이 경우 터미널에서 OSC 52 쓰기를 허용해야 다른 앱에도 붙여넣을 수 있습니다. X11 복사를 사용하려면 같은 셸에서 `echo "$DISPLAY"`와 `command -v xclip || command -v xsel`을 확인하세요.
 
 코드를 잠시 비활성화하려면 범위를 선택하고 `Ctrl+/`를 누르세요. 들여쓰기 뒤에 `// `를 붙이고 빈 줄은 건너뜁니다. 이미 모든 줄이 주석이면 한 겹을 벗깁니다. 코드와 설명 주석이 섞인 범위에서도 같은 키를 두 번 누르면 원문으로 돌아옵니다. vi 명령 모드에서는 `:comment`로 코드 줄에만 주석을 추가하고 `:uncomment`로 주석을 한 겹 해제할 수 있습니다.
 
@@ -102,7 +111,7 @@ Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파
 
 **출력 복사** — 하단 터미널에서 마우스 왼쪽 버튼으로 글자를 드래그하고 놓으면 선택한 텍스트가 복사됩니다. 드래그 중에는 `Esc`로 취소할 수 있습니다. 여러 줄이나 스크롤해 둔 이전 출력도 선택할 수 있습니다. 화면 너비 때문에 꺾인 줄은 붙이고 실제 줄바꿈은 유지합니다.
 
-Mac에서는 다른 앱에 `⌘V`로 붙여넣을 수 있습니다. Linux 데스크톱에서는 Wayland의 `wl-copy` 또는 X11의 `xclip`·`xsel`을 사용합니다. SSH 접속이거나 로컬 클립보드 도구를 쓸 수 없으면 터미널의 OSC 52 클립보드 쓰기 권한이 필요합니다. 편집기에 포커스를 둔 채 터미널 출력을 드래그하면 바로 `Ctrl+V` 또는 vi 명령 모드의 `p`로 붙여넣을 수 있습니다.
+터미널과 `Output` 창에서 드래그한 텍스트도 소스와 같은 클립보드에 복사됩니다. 로컬 Mac에서는 다른 앱에 `⌘V`로 붙여넣을 수 있고, Wayland 세션에서는 `wl-copy`를 사용합니다. 편집기에 포커스를 두고 `Ctrl+V` 또는 vi 명령 모드의 `p`를 누르면 편집기 클립보드에서 붙여넣습니다.
 
 Mac 기본 터미널에서 SSH 화면을 직접 복사하려면 `⌘R`로 마우스 리포팅을 잠시 끄고 드래그한 뒤 `⌘C`를 누르세요. 다시 `⌘R`을 누르면 Flatcode가 휠과 드래그 입력을 받습니다. [Apple 터미널 키보드 단축키](https://support.apple.com/guide/terminal/trmlshtcts/mac)
 
@@ -185,3 +194,5 @@ python3 tests/terminal.py
 ```
 
 `cargo test`는 편집·저장 동작과 실제 런타임의 실행·디버깅을 검사합니다. 마지막 명령은 빌드된 실행 파일에 가상 터미널로 키를 보내 편집과 디버깅, 셸 탐색과 명령 중단, 창 크기 변경, 종료 후 터미널 복원을 확인합니다.
+
+Linux에서 `xvfb-run -a python3 -B tests/terminal.py ./dist/flatcode --x11`을 실행하면 전용 X 서버에서 드래그 복사를 검사합니다. 별도의 `xclip` 또는 `xsel` 프로세스가 에디터 실행 중과 종료 후에 각각 `CLIPBOARD`를 읽습니다.

@@ -7,6 +7,7 @@ from pathlib import Path
 import pty
 import select
 import shlex
+import shutil
 import signal
 import struct
 import subprocess
@@ -25,8 +26,9 @@ class Terminal:
         self.process = subprocess.Popen(
             [binary, *args], cwd=directory, stdin=self.slave, stdout=self.slave,
             stderr=self.slave, start_new_session=True,
-            # Capture clipboard writes on the PTY unless a test supplies a native helper.
+            # Keep copies off the runner's real desktop unless a test supplies a display.
             env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "", "SSH_TTY": "/dev/pts/test",
+                 "DISPLAY": "", "WAYLAND_DISPLAY": "", "XDG_SESSION_TYPE": "",
                  **(env or {})},
         )
 
@@ -116,6 +118,34 @@ def standard_session(binary, directory):
         t.send("\x11")
         t.exited()
     assert (directory / "standard.tee").read_bytes() == 'if true then\n    PRINT("한글")\nend\n'.encode()
+
+
+def help_shortcut_session(binary, directory):
+    path = directory / "help.tee"
+    with Terminal(binary, directory, "--standard", path.name) as t:
+        t.expect("Alt+? or F1 Help")
+        t.send("?")
+        t.expect("Ln 1  Col 2")
+        for keys in ("\x1b?", "\x1bOP"):  # legacy Alt+? and F1
+            t.send(keys)
+            t.expect("Flatcode keys")
+            t.expect("Press any key to return")
+            t.send("\x1b")
+            t.expect("Alt+? or F1 Help")
+        t.send("\x13\x1bOQ")  # save and switch to vi
+        t.expect("VI NORMAL")
+        t.send("?")
+        t.expect("Find backward: ")
+        t.send("\x1b")
+        t.expect("Alt+? or F1 Help")
+        for keys in ("\x1b[47;4u", ":help\r"):  # CSI-u Alt+Shift+/ and the vi command
+            t.send(keys)
+            t.expect("Flatcode keys")
+            t.send("\x1b")
+            t.expect("Alt+? or F1 Help")
+        t.send("\x11")
+        t.exited()
+    assert path.read_text() == "?"
 
 
 def vi_session(binary, directory):
@@ -1062,6 +1092,78 @@ def local_clipboard_session(binary, directory):
     assert (directory / "clipboard.txt").read_text() == "local-복사"
 
 
+def forwarded_x11_clipboard_session(binary, directory):
+    helpers = directory / "x11-bin"
+    helpers.mkdir()
+    for name in ("xclip", "xsel", "wl-copy", "pbcopy"):
+        tool = helpers / name
+        tool.write_text('#!/bin/sh\nprintf "%s\\n" "${0##*/}" "$DISPLAY" "$@" > called\n'
+                        '/bin/cat > selection\n')
+        tool.chmod(0o755)
+    display = "localhost:10.0"
+    env = {"PATH": str(helpers), "DISPLAY": display, "WAYLAND_DISPLAY": "some-other-session",
+           "SSH_CONNECTION": "192.0.2.1 45678 192.0.2.2 22"}
+    path = directory / "forwarded.tee"
+    path.write_bytes("첫째\r\n\t\x1b[31m둘째\x1b[0m".encode())
+    expected = "첫째\r\n\t둘째"
+    selection = directory / "selection"
+    selection.write_text("previous clipboard contents")
+    with Terminal(binary, directory, "--standard", path.name, env=env) as t:
+        t.expect("F1 Help")
+        t.left("down", 4, 1)
+        t.left("drag", 52, 2)
+        t.left("up", 52, 2)
+        for tool, args in (("xclip", ["-selection", "clipboard", "-in"]),
+                           ("xsel", ["--clipboard", "--input"])):
+            before = t.expect("Copied (X11 clipboard)")
+            assert b"\x1b]52;" not in before
+            assert (directory / "called").read_text().splitlines() == [tool, display, *args]
+            assert selection.read_bytes() == expected.encode()
+            (helpers / tool).write_text("#!/bin/sh\nexit 1\n")
+            t.send("\x03")  # retry with the next backend
+        t.expect_clipboard(expected)
+        t.expect("OSC 52 fallback")
+        t.send("\x01\x16\x13")  # the editor register still contains the same plain text
+        t.expect("Saved")
+        t.send("\x11")
+        t.exited()
+    assert path.read_bytes() == expected.encode()
+
+
+def x11_clipboard_roundtrip(binary, directory):
+    """Run on a disposable X display, e.g. under xvfb-run -a."""
+    display = os.environ.get("DISPLAY")
+    if not display:
+        raise SystemExit("Run the X11 clipboard test under xvfb-run -a")
+    if shutil.which("xclip"):
+        selection = ["xclip", "-selection", "clipboard"]
+        read, write = [*selection, "-out"], [*selection, "-in"]
+    elif shutil.which("xsel"):
+        read, write = ["xsel", "--clipboard", "--output"], ["xsel", "--clipboard", "--input"]
+    else:
+        raise SystemExit("The X11 clipboard test needs xclip or xsel")
+    subprocess.run(write, input=b"previous clipboard contents", stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, check=True, timeout=5)
+    path = directory / "x11.tee"
+    path.write_bytes("ETX 복사\r\n\t\x1b[31mred\x1b[0m".encode())
+    expected = "ETX 복사\r\n\tred".encode()
+    with Terminal(binary, directory, "--standard", path.name, env={"DISPLAY": display}) as t:
+        t.expect("F1 Help")
+        t.left("down", 4, 1)
+        t.left("drag", 40, 2)
+        t.left("up", 40, 2)
+        t.expect("Copied (X11 clipboard)")
+        copied = subprocess.check_output(read, timeout=5)
+        assert copied == expected
+        t.send("\x01")
+        t.paste(copied.decode())  # bracketed paste from the outer terminal
+        t.send("\x13\x11")
+        t.expect("Saved")
+        t.exited()
+    assert path.read_bytes() == expected
+    assert subprocess.check_output(read, timeout=5) == expected
+
+
 def wheel_session(binary, directory):
     path = directory / "wheel.tee"
     source = "".join(f'PRINT("row" + "{n:03}")\n' for n in range(1, 41)) + "return 99"
@@ -1175,7 +1277,12 @@ def line_comment_session(binary, directory):
 if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/flatcode").resolve()
     with tempfile.TemporaryDirectory() as temp:
+        if sys.argv[2:] == ["--x11"]:
+            x11_clipboard_roundtrip(binary, Path(temp))
+            print("X11 clipboard round trip passed.")
+            sys.exit(0)
         standard_session(binary, Path(temp))
+        help_shortcut_session(binary, Path(temp))
         file_browser_session(binary, Path(temp))
         file_tabs_session(binary, Path(temp))
         current_file_split_session(binary, Path(temp))
@@ -1199,4 +1306,5 @@ if __name__ == "__main__":
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
-    print("All 24 terminal sessions passed.")
+        forwarded_x11_clipboard_session(binary, Path(temp))
+    print("All 26 terminal sessions passed.")

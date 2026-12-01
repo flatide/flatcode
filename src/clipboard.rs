@@ -74,32 +74,38 @@ fn copy_with(program: &str, args: &[&str], text: &str) -> bool {
     child.wait().is_ok_and(|s| s.success()) && written
 }
 
-pub fn copy(out: &mut impl Write, text: &str) -> io::Result<()> {
+pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
     let has_env = |name| env::var_os(name).is_some_and(|v| !v.is_empty());
     let ssh = ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
         .into_iter()
         .any(has_env);
+    let x11 = has_env("DISPLAY");
     if !ssh {
         #[cfg(target_os = "macos")]
         if copy_with("pbcopy", &[], text) {
-            return Ok(());
+            return Ok(" (macOS clipboard)");
         }
         #[cfg(target_os = "linux")]
+        if has_env("WAYLAND_DISPLAY")
+            && !(x11 && env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11"))
+            && copy_with("wl-copy", &["--type", "text/plain;charset=utf-8"], text)
         {
-            if has_env("WAYLAND_DISPLAY")
-                && copy_with("wl-copy", &["--type", "text/plain;charset=utf-8"], text)
-            {
-                return Ok(());
-            }
-            if has_env("DISPLAY")
-                && (copy_with("xclip", &["-selection", "clipboard", "-in"], text)
-                    || copy_with("xsel", &["--clipboard", "--input"], text))
-            {
-                return Ok(());
-            }
+            return Ok(" (Wayland clipboard)");
         }
     }
-    queue!(out, CopyToClipboard::to_clipboard_from(text))
+    // ETX and SSH can supply a working X display even when SSH_TTY is set.
+    if x11
+        && (copy_with("xclip", &["-selection", "clipboard", "-in"], text)
+            || copy_with("xsel", &["--clipboard", "--input"], text))
+    {
+        return Ok(" (X11 clipboard)");
+    }
+    queue!(out, CopyToClipboard::to_clipboard_from(text))?;
+    Ok(if x11 {
+        " (OSC 52 fallback, check DISPLAY and xclip/xsel)"
+    } else {
+        " (terminal OSC 52)"
+    })
 }
 
 #[cfg(test)]

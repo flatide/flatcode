@@ -34,7 +34,8 @@ Open UTF-8 scripts in separate tabs, or start an untitled buffer. A new path is 
 Use --vi to start in vi normal mode, or --standard for direct text entry.
 The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
-F1 help    F2 switch mode    F4 format    Tab complete    Ctrl+K check syntax
+Alt+? or F1 help (:help in vi mode)    F2 switch mode    F4 format
+Tab complete    Ctrl+K check syntax
 F7 run     F8 debug / continue    F9 toggle breakpoint
 Ctrl+T open / hide terminal    Ctrl+G switch input between editor and terminal
 Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
@@ -191,7 +192,8 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
             }
         };
         if let Some(text) = editor.take_system_copy() {
-            clipboard::copy(&mut output, text)?;
+            let destination = clipboard::copy(&mut output, text)?;
+            editor.message.push_str(destination);
         }
     }
     Ok(())

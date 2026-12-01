@@ -1091,10 +1091,16 @@ impl Editor {
             }
             return;
         }
+        // Terminals can report Alt+? as the character itself or as Alt+Shift+/.
+        let alt_help = k.modifiers.difference(KeyModifiers::SHIFT) == KeyModifiers::ALT
+            && (k.code == KeyCode::Char('?') || shift && k.code == KeyCode::Char('/'));
+        if k.code == KeyCode::F(1) || alt_help {
+            self.panel = Panel::Help;
+            return;
+        }
         let doc = &mut self.tabs[self.active];
         let b = &mut doc.buffer;
         match k.code {
-            KeyCode::F(1) => self.panel = Panel::Help,
             KeyCode::F(2) => {
                 doc.mode = if doc.mode == Mode::Standard {
                     Mode::ViNormal

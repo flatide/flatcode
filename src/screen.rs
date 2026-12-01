@@ -21,7 +21,7 @@ use output::OutputSelection;
 use source::{SourceLayout, SourcePane};
 
 const HELP: &[&str] = &[
-    "Flatcode keys",
+    "Flatcode keys    Alt+? or F1    Vi command  :help",
     "Ctrl+O Browse files (Tab marks files)   Ctrl+S Save   F6 Save as   Ctrl+Q Quit",
     "Alt+Left/Right Tabs   Ctrl+N New   Ctrl+W Close   F2 Standard / vi   F4 Format",
     "Ctrl+F Find   F3/Shift+F3 Next/prev match   Ctrl+\\ Split   Ctrl+L Switch pane",
@@ -1040,9 +1040,9 @@ impl View {
                     let hint = if !e.message.is_empty() {
                         &e.message
                     } else if b.split_side().is_some() {
-                        "Ctrl+L Switch pane   Ctrl+\\ Close split   Ctrl+S Save   F1 Help"
+                        "Alt+? or F1 Help   Ctrl+L Switch pane   Ctrl+\\ Close split   Ctrl+S Save"
                     } else {
-                        "F1 Help ^T Terminal ^S Save F4 Format ^K Check F7 Run F8 Debug F9 Break ^Q Quit"
+                        "Alt+? or F1 Help ^T Shell ^S Save F4 Fmt ^K Check F7 Run F8 Debug F9 Brk ^Q Quit"
                     };
                     text(out, hint, 0, width)?;
                 }
