@@ -317,9 +317,15 @@ impl Editor {
             }
             return;
         }
+        // A visual or mouse selection uses the same plain-text copy as Ctrl+C.
+        if op == Operator::Yank && self.buffer.selection().as_ref() == Some(&range) {
+            self.copy_source_range(range.clone());
+        } else {
+            self.clipboard = Clipboard::Text(self.buffer.text()[range.clone()].into());
+            self.clipboard_pending = false;
+        }
         let doc = &mut self.tabs[self.active];
         let b = &mut doc.buffer;
-        self.clipboard = Clipboard::Text(b.text()[range.clone()].into());
         if op == Operator::Yank {
             if doc.mode == Mode::ViVisual {
                 b.go(range.start, false);

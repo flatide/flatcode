@@ -186,11 +186,13 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
             screen::Update::None => false,
             screen::Update::Redraw => true,
             screen::Update::Copy { text, pane } => {
-                clipboard::copy(&mut output, &text)?;
                 editor.copy_output_text(text, pane);
                 true
             }
         };
+        if let Some(text) = editor.take_system_copy() {
+            clipboard::copy(&mut output, text)?;
+        }
     }
     Ok(())
 }

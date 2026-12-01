@@ -25,7 +25,9 @@ class Terminal:
         self.process = subprocess.Popen(
             [binary, *args], cwd=directory, stdin=self.slave, stdout=self.slave,
             stderr=self.slave, start_new_session=True,
-            env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "", **(env or {})},
+            # Capture clipboard writes on the PTY unless a test supplies a native helper.
+            env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "", "SSH_TTY": "/dev/pts/test",
+                 **(env or {})},
         )
 
     def resize(self, rows, cols):
@@ -425,6 +427,15 @@ def debug_session(binary, directory):
         t.expect("Result: 8")
         t.send("\x1b[19~")  # F8
         t.expect("line 1:1 (entry)")
+        t.left("down", 4, 1)
+        t.left("drag", 7, 1)
+        t.send("\x03")  # copy the source during a drag at a breakpoint
+        t.expect_clipboard("x=4")
+        t.expect("Debug paused | Variables")
+        t.left("up", 7, 1)
+        t.send("\x03")  # the source selection is still active after release
+        t.expect_clipboard("x=4")
+        t.expect("Debug paused | Variables")
         t.left("down", 7, 6)
         t.left("up", 7, 6)
         t.expect("Ln 6  Col 4")
@@ -574,6 +585,49 @@ def stop_session(binary, directory):
 
 
 SHELL_ENV = {"SHELL": "/bin/sh", "ENV": "/dev/null", "PS1": "flat-test$ "}
+
+
+def debug_shell_focus_session(binary, directory):
+    script = directory / "debug-shell-focus.tee"
+    script.write_text('value=42\nPRINT("waiting-" + "for-shell")\n'
+                      'loop FILE_EXISTS("debug-shell-ready") == false infinite do\n'
+                      '    SLEEP(10)\nend\ndebug\nreturn value')
+    with Terminal(binary, directory, "--standard", script.name, env=SHELL_ENV) as t:
+        def shell_frame():
+            # Only examine the repaint that contains the focused shell title.
+            return t.expect("Shell focused").rsplit(b"\x1b[?25l", 1)[-1]
+
+        t.expect("F1 Help")
+        t.send("\x1b[19~")  # F8
+        t.expect("line 1:1 (entry)")
+        t.send("n")
+        t.expect("line 2:1 (step)")
+        t.send("\x14")  # open the terminal while inspecting variables
+        frame = shell_frame()
+        assert b"Debug paused | Variables" in frame and b"value = 42" in frame
+
+        t.send("\x07c")  # focus the debugger and continue
+        t.expect("waiting-for-shell")
+        t.expect("Editor focused")
+        t.left("down", 5, 13)
+        t.left("up", 5, 13)
+        frame = shell_frame()
+        assert b"Debug running | Output" in frame and b"waiting-for-shell" in frame
+        t.send("touch debug-shell-ready\r")
+        t.expect("Debug paused | Variables")
+        frame = t.expect("Shell focused")
+        assert b"line 6:1 (debug)" in frame and b"value = 42" in frame
+
+        t.send("\x07\t")  # choose Output, then return keyboard focus to the shell
+        t.expect("Debug paused | Output")
+        t.expect("Editor focused")
+        t.send("\x07")
+        frame = shell_frame()
+        assert b"Debug paused | Output" in frame and b"waiting-for-shell" in frame
+        t.send("\x07c")
+        t.expect("Debug session finished")
+        t.send("\x11")
+        t.exited()
 
 
 def shell_session(binary, directory):
@@ -975,8 +1029,21 @@ def local_clipboard_session(binary, directory):
     helper.chmod(0o755)
     env = {**SHELL_ENV, "PATH": str(helper_dir), "WAYLAND_DISPLAY": "test-display",
            "SSH_TTY": "", "SSH_CLIENT": "", "SSH_CONNECTION": ""}
-    with Terminal(binary, directory, env=env) as t:
-        t.expect("F1 Help")
+    source = directory / "plain-copy.tee"
+    label = 'PRINT("한e\u0301")\r\n\t// '
+    literal = r'// \x1b[32m'
+    source.write_bytes((label + "\x1b[31mred\x1b[0m "
+                        "\x1b]8;;https://example.invalid\x1b\\link\x1b]8;;\x1b\\\r\n" + literal).encode())
+    expected = (label + "red link\r\n" + literal).encode()
+    with Terminal(binary, directory, "--vi", "--split", source.name, env=env) as t:
+        assert b"\x1b[38;" in t.expect("F1 Help")  # syntax colors are enabled
+        t.left("down", 52, 1)  # first source cell in the right split
+        t.left("up", 90, 3)
+        t.expect("Copied")
+        assert (directory / "clipboard.txt").read_bytes() == expected
+        t.send("p\x13")  # replace the still-selected source with the editor's copy
+        t.expect(f"Saved {source.name}")
+        assert source.read_bytes() == expected
         t.send("\x14")
         t.expect("Drag to copy")
         t.send("printf '\\033[2J\\033[H%s-%s\\n' local '복사'\r")
@@ -1038,12 +1105,22 @@ def editor_mouse_session(binary, directory):
         t.left("drag", 9, 1)
         assert "\x1b[7m한".encode() in t.expect("Ln 1  Col 5")
         t.left("up", 9, 1)
-        t.send("\x03")
+        selected = "한e\u0301Z\r\nbe"
+        t.expect_clipboard(selected)
         t.expect("Copied")
+        t.send("\x03")
+        t.expect_clipboard(selected)
+        t.expect("Copied")
+        t.left("down", 4, 3)
+        t.left("drag", 6, 3)
+        assert b"\x1b]52;" not in t.expect("Ln 3  Col 3")
+        t.send("\x1b")
+        assert b"\x1b]52;" not in t.expect("Ln 3  Col 1")
+        t.left("up", 6, 3)
         t.left("down", 60, 3)
         t.left("up", 60, 3)
         t.send("\x16\x13")
-        t.expect("Saved mouse.tee")
+        assert b"\x1b]52;" not in t.expect("Saved mouse.tee")
         assert path.read_bytes() == "A\t한e\u0301Z\r\nbeta\r\ntail한e\u0301Z\r\nbe".encode()
 
         # Start inside a tab, then extend to the caret before the combining cluster.
@@ -1113,6 +1190,7 @@ if __name__ == "__main__":
         debug_output_selection_session(binary, Path(temp))
         stop_session(binary, Path(temp))
         shell_session(binary, Path(temp))
+        debug_shell_focus_session(binary, Path(temp))
         shell_focus_session(binary, Path(temp))
         shell_resize_session(binary, Path(temp))
         shell_application_session(binary, Path(temp))
@@ -1121,4 +1199,4 @@ if __name__ == "__main__":
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
-    print("All 23 terminal sessions passed.")
+    print("All 24 terminal sessions passed.")

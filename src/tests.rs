@@ -598,6 +598,17 @@ fn interrupting_a_reedline_operator_drops_its_argument_and_preserves_editor_shor
 }
 
 #[test]
+fn visual_yank_of_mouse_selection_publishes_plain_source_once() {
+    let source = "(\x1b[31m한\x1b[0m)";
+    let mut e = editor(source, Mode::ViNormal);
+    e.select_source(source.len() - 1, 1);
+    typed(&mut e, "vy");
+    assert_eq!(e.take_system_copy(), Some("한"));
+    assert_eq!(e.take_system_copy(), None);
+    assert_eq!(e.buffer.text(), source);
+}
+
+#[test]
 fn visual_mode_extends_mouse_selections_and_replaces_text_across_mixed_line_endings() {
     let source = "a한\r\nbc\rd";
     let mut e = editor(source, Mode::ViNormal);

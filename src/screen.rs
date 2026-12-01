@@ -35,8 +35,8 @@ const HELP: &[&str] = &[
     "Run pane: Up/Down source, PgUp/PgDn scroll, Left/Right pan, Esc stop/back",
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
-    "Click  Move caret    Drag / Shift+movement  Select    Shift+click  Extend",
-    "Ctrl+A  All (input mode)   Ctrl+C/X/V  Copy/cut/paste locally   Ctrl+Z/Y  Undo/redo",
+    "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
+    "Ctrl+A  All (input mode)   Ctrl+C/X/V  Copy/cut/paste   Ctrl+Z/Y  Undo/redo",
     "Vi: v  Visual selection   Move to extend   y d c  Copy/delete/change   Esc  Cancel",
     "dw cw yw  Delete/change/copy word   ciw  Change inner word   f<char>  Find on line",
     "h j k l  Move   w b  Words   0 ^ $  Line   gg G  File   12G/12<Enter>  Line 12",
@@ -132,7 +132,7 @@ impl PaneLayout {
         let body = e.body_rows(height);
         let terminal_rows = e.visible_shell().map_or(0, |_| e.shell_height(height));
         let editor_rows = body - terminal_rows;
-        let execution_rows = if e.visible_execution().is_some() && !e.shell_focused() {
+        let execution_rows = if e.visible_execution().is_some() {
             pane_height(editor_rows)
         } else {
             0
@@ -599,6 +599,12 @@ impl View {
                     {
                         return selection.copy().unwrap_or(Update::Redraw);
                     }
+                    (KeyCode::Char('c'), MouseDrag::Source { .. })
+                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        e.copy_source_selection();
+                        return Update::Redraw;
+                    }
                     _ => {}
                 }
             }
@@ -709,6 +715,9 @@ impl View {
                             );
                             e.select_source(*anchor, at);
                             *last_cell = pointer;
+                        }
+                        if released {
+                            e.copy_source_selection();
                         }
                     }
                     MouseDrag::Divider {

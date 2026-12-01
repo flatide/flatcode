@@ -144,6 +144,7 @@ pub struct Editor {
     pub shell: Option<Shell>,
     pub quit: bool,
     clipboard: Clipboard,
+    clipboard_pending: bool,
     size: (u16, u16),
     preferred_shell_rows: Option<usize>,
 }
@@ -439,6 +440,7 @@ impl Editor {
             shell: None,
             quit: false,
             clipboard: Clipboard::Text(String::new()),
+            clipboard_pending: false,
             size: (80, 24),
             preferred_shell_rows: None,
         }
@@ -604,7 +606,32 @@ impl Editor {
 
     pub fn copy_output_text(&mut self, text: String, pane: &str) {
         self.clipboard = Clipboard::Output(text);
+        self.clipboard_pending = true;
         self.message = format!("{pane} selection copied");
+    }
+
+    pub fn take_system_copy(&mut self) -> Option<&str> {
+        if !mem::take(&mut self.clipboard_pending) {
+            return None;
+        }
+        match &self.clipboard {
+            Clipboard::Text(text) | Clipboard::Output(text) => Some(text),
+            Clipboard::Lines { .. } => None,
+        }
+    }
+
+    fn copy_source_range(&mut self, range: Range<usize>) {
+        self.clipboard = Clipboard::Text(crate::clipboard::source_text(self.buffer.text(), range));
+        self.clipboard_pending = true;
+    }
+
+    pub fn copy_source_selection(&mut self) -> bool {
+        let Some(range) = self.buffer.selection() else {
+            return false;
+        };
+        self.copy_source_range(range);
+        self.message = "Copied".into();
+        true
     }
 
     pub fn shell_height(&self, window_height: u16) -> usize {
@@ -829,17 +856,14 @@ impl Editor {
     }
 
     fn copy(&mut self, cut: bool, count: usize) {
-        let doc = &mut self.tabs[self.active];
-        let b = &mut doc.buffer;
-        if let Some(range) = b.selection() {
-            self.clipboard = Clipboard::Text(b.text()[range.clone()].to_owned());
+        if self.copy_source_selection() {
             if cut {
-                b.delete(false)
+                self.buffer.delete(false);
+                self.message = "Cut".into();
             }
         } else {
-            let row = b.row();
             self.copy_lines(
-                row,
+                self.buffer.row(),
                 count,
                 if cut {
                     Operator::Delete
@@ -848,7 +872,6 @@ impl Editor {
                 },
             );
         }
-        self.message = if cut { "Cut" } else { "Copied" }.into();
     }
 
     fn copy_lines(&mut self, row: usize, count: usize, op: Operator) {
@@ -868,6 +891,7 @@ impl Editor {
         } else {
             b.newline()
         };
+        self.clipboard_pending = false;
         self.clipboard = Clipboard::Lines {
             text: b.text()[start..b.end(last)].to_owned(),
             separator: separator.to_owned(),
@@ -1002,6 +1026,13 @@ impl Editor {
                 return;
             }
             Panel::Editing => {
+                if ctrl
+                    && k.code == KeyCode::Char('c')
+                    && self.execution.is_some()
+                    && self.copy_source_selection()
+                {
+                    return;
+                }
                 if let Some(run) = self.execution.take() {
                     return self.execution_key(run, k, page);
                 }

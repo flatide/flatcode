@@ -141,6 +141,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "vt100",
+ "vte 0.15.0",
 ]
 
 [[package]]
