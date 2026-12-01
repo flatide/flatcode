@@ -15,7 +15,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 mod diff;
+mod output;
 mod source;
+use output::OutputSelection;
 use source::{SourceLayout, SourcePane};
 
 const HELP: &[&str] = &[
@@ -26,7 +28,7 @@ const HELP: &[&str] = &[
     "F5  Replace all    Ctrl+K  Check syntax    Ctrl+D  Compare files side by side",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
-    "Wheel / trackpad  Scroll pane under pointer    Left-drag in terminal  Copy text",
+    "Wheel / trackpad  Scroll pane under pointer    Drag in Output or terminal  Copy",
     "Drag terminal title or Alt+Up/Down  Resize terminal",
     "F7  Run    F8  Debug / continue    F9  Toggle breakpoint    F12  Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
@@ -51,7 +53,7 @@ pub struct View {
 pub enum Update {
     None,
     Redraw,
-    Copy(String),
+    Copy { text: String, pane: &'static str },
 }
 
 // (row, column) sorts in reading order, including for a backwards drag.
@@ -63,6 +65,7 @@ enum MouseDrag {
         last_cell: CellPosition,
     },
     Terminal(Box<TerminalSelection>),
+    Output(OutputSelection),
     Divider {
         start_row: usize,
         previous_height: Option<usize>,
@@ -157,9 +160,20 @@ fn glyph(out: &mut impl Write, g: &str, size: usize, visible: usize) -> io::Resu
 }
 
 fn text(out: &mut impl Write, s: &str, left: usize, width: usize) -> io::Result<usize> {
+    highlighted_text(out, s, left, width, 0..0)
+}
+
+fn highlighted_text(
+    out: &mut impl Write,
+    s: &str,
+    left: usize,
+    width: usize,
+    selected: Range<usize>,
+) -> io::Result<usize> {
     let mut col = 0;
     let right = left + width;
-    for g in s.graphemes(true) {
+    let mut reversed = false;
+    for (byte, g) in s.grapheme_indices(true) {
         if col >= right {
             break;
         }
@@ -167,9 +181,29 @@ fn text(out: &mut impl Write, s: &str, left: usize, width: usize) -> io::Result<
         let next = col + size;
         let visible = next.min(right).saturating_sub(col.max(left));
         if visible > 0 {
+            let active = selected.contains(&byte);
+            if active != reversed {
+                let style = if active {
+                    Attribute::Reverse
+                } else {
+                    Attribute::NoReverse
+                };
+                queue!(out, SetAttribute(style))?;
+                reversed = active;
+            }
             glyph(out, g, size, visible)?
         }
         col = next;
+    }
+    // A selected line break occupies one cell, including on an empty line.
+    if selected.contains(&s.len()) && (left..right).contains(&col) {
+        queue!(out, SetAttribute(Attribute::Reverse))?;
+        out.write_all(b" ")?;
+        col += 1;
+        reversed = true;
+    }
+    if reversed {
+        queue!(out, SetAttribute(Attribute::NoReverse))?;
     }
     Ok(col.saturating_sub(left).min(width))
 }
@@ -409,20 +443,17 @@ fn draw_shell(
 fn draw_execution(
     out: &mut impl Write,
     run: &Execution,
-    y: usize,
-    height: usize,
+    selection: Option<&OutputSelection>,
+    pane: &Range<usize>,
     width: usize,
 ) -> io::Result<()> {
-    if height == 0 {
+    if pane.is_empty() {
         return Ok(());
     }
-    clear_row(out, y)?;
+    clear_row(out, pane.start)?;
     queue!(out, SetAttribute(Attribute::Reverse))?;
-    let name = if run.tab == Tab::Output {
-        "Output"
-    } else {
-        "Variables"
-    };
+    let output = selection.is_some() || run.tab == Tab::Output;
+    let name = if output { "Output" } else { "Variables" };
     let mut header = format!("{} {} | {name}", run.kind.name(), run.state.label());
     if let State::Paused(p) = &run.state {
         header.push_str(&format!(
@@ -436,13 +467,18 @@ fn draw_execution(
             header.push_str(&format!(" | {}", p.at.source));
         }
     }
+    if output {
+        header.push_str("   Drag to copy");
+    }
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
-    let count = height - 1;
-    let first = run.first_row(count);
-    for i in 0..count {
-        clear_row(out, y + 1 + i)?;
-        if let Some(line) = run.row(first + i) {
+    let rows = pane.start + 1..pane.end;
+    let first = run.first_row(rows.len());
+    for (i, y) in rows.enumerate() {
+        clear_row(out, y)?;
+        if let Some(selection) = selection {
+            selection.draw_row(out, i)?;
+        } else if let Some(line) = run.row(first + i) {
             text(out, line, run.left, width)?;
         }
     }
@@ -520,6 +556,15 @@ impl View {
                 MouseEventKind::ScrollDown => 3,
                 _ => return self.mouse_button(e, mouse, size.0, &panes),
             };
+            if let Some(MouseDrag::Output(selection)) = &mut self.drag {
+                if !selection.scroll((mouse.row, mouse.column), delta) {
+                    return Update::None;
+                }
+                if let Some(run) = e.execution.as_mut().filter(|r| r.tab == Tab::Output) {
+                    run.scroll_rows(delta, panes.execution.len() - 1);
+                }
+                return Update::Redraw;
+            }
             let selecting_source = matches!(self.drag, Some(MouseDrag::Source { .. }));
             if selecting_source && usize::from(mouse.row) >= panes.execution.start {
                 return Update::None;
@@ -535,18 +580,26 @@ impl View {
             || matches!(event, Event::Paste(_));
         let shell_focused = e.shell_focused();
         if input || matches!(event, Event::Resize(..) | Event::FocusLost) {
-            if let Some(drag) = self.drag.take() {
-                if matches!(event, Event::Key(k) if k.code == KeyCode::Esc) {
-                    match drag {
-                        MouseDrag::Source { anchor, .. } => e.select_source(anchor, anchor),
-                        MouseDrag::Divider {
-                            previous_height, ..
-                        } => {
-                            e.set_shell_preference(previous_height);
+            if let (Some(drag), Event::Key(key)) = (self.drag.take(), &event) {
+                match (key.code, drag) {
+                    (KeyCode::Esc, drag) => {
+                        match drag {
+                            MouseDrag::Source { anchor, .. } => e.select_source(anchor, anchor),
+                            MouseDrag::Divider {
+                                previous_height, ..
+                            } => {
+                                e.set_shell_preference(previous_height);
+                            }
+                            MouseDrag::Terminal(_) | MouseDrag::Output(_) => {}
                         }
-                        MouseDrag::Terminal(_) => {}
+                        return Update::Redraw;
                     }
-                    return Update::Redraw;
+                    (KeyCode::Char('c'), MouseDrag::Output(selection))
+                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        return selection.copy().unwrap_or(Update::Redraw);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -611,8 +664,15 @@ impl View {
                     });
                     return Update::Redraw;
                 }
-                if !terminal.contains(&row) {
-                    return Update::None;
+                if panes.execution.contains(&row) {
+                    let Some(selection) = e.visible_execution().and_then(|run| {
+                        OutputSelection::begin(run, &panes.execution, width, pointer)
+                    }) else {
+                        return Update::None;
+                    };
+                    self.drag = Some(MouseDrag::Output(selection));
+                    e.message.clear();
+                    return Update::Redraw;
                 }
                 if row == terminal.start {
                     self.drag = Some(MouseDrag::Divider {
@@ -677,8 +737,17 @@ impl View {
                         {
                             e.focus_shell(true);
                         } else if let Some(text) = selection.text(terminal_cell) {
-                            return Update::Copy(text);
+                            return Update::Copy {
+                                text,
+                                pane: "Terminal",
+                            };
                         }
+                    }
+                    MouseDrag::Output(selection) => {
+                        if released {
+                            return selection.release(pointer);
+                        }
+                        selection.extend(pointer);
                     }
                 }
                 if !released {
@@ -775,6 +844,9 @@ impl View {
         let run = e.visible_execution();
         let live_shell = e.visible_shell().map(|s| s.screen());
         let stale_drag = match &self.drag {
+            Some(MouseDrag::Output(selection)) => {
+                run.is_none() || !selection.fits(&panes.execution, size.0)
+            }
             Some(MouseDrag::Terminal(selection)) => {
                 live_shell.is_none_or(|screen| selection.screen.size() != screen.size())
             }
@@ -786,6 +858,10 @@ impl View {
         }
         let selection = match &self.drag {
             Some(MouseDrag::Terminal(s)) => Some(s.as_ref()),
+            _ => None,
+        };
+        let output_selection = match &self.drag {
+            Some(MouseDrag::Output(s)) => Some(s),
             _ => None,
         };
         let shell = selection.map(|s| &s.screen).or(live_shell);
@@ -810,13 +886,7 @@ impl View {
             panes.source.draw_row(out, e, y, run, colors)?;
         }
         if let Some(run) = run {
-            draw_execution(
-                out,
-                run,
-                panes.execution.start,
-                panes.execution.len(),
-                width,
-            )?;
+            draw_execution(out, run, output_selection, &panes.execution, width)?;
         }
         if let Some(screen) = shell {
             let selected = selection.and_then(|s| s.head.map(|head| s.range(head)));
@@ -879,17 +949,14 @@ impl View {
         }
         clear_row(out, height - 1)?;
         let mut caret = None;
-        match (
-            shell.filter(|_| shell_focused || selection.is_some()),
-            &e.panel,
-            run,
-        ) {
+        match (shell.filter(|_| shell_focused), &e.panel, run) {
+            _ if output_selection.is_some() || selection.is_some() => {
+                text(out, "Release to copy   Esc Cancel", 0, width)?;
+            }
             (Some(screen), _, _) => {
                 text(
                     out,
-                    if selection.is_some() {
-                        "Release to copy   Esc Cancel"
-                    } else if !e.message.is_empty() {
+                    if !e.message.is_empty() {
                         &e.message
                     } else {
                         "Ctrl+T Hide terminal   Drag to copy   Wheel / Shift+PgUp/PgDn Scroll   exit Close shell"
@@ -897,11 +964,7 @@ impl View {
                     0,
                     width,
                 )?;
-                if selection.is_none()
-                    && panes.terminal.len() > 1
-                    && screen.scrollback() == 0
-                    && !screen.hide_cursor()
-                {
+                if panes.terminal.len() > 1 && screen.scrollback() == 0 && !screen.hide_cursor() {
                     let (y, x) = screen.cursor_position();
                     caret = Some((
                         usize::from(x).min(width - 1),

@@ -312,7 +312,8 @@ pub struct Execution {
     pub kind: Kind,
     pub entry: String,
     pub state: State,
-    pub output: VecDeque<String>,
+    // A mouse selection can keep this history while the worker appends new lines.
+    pub output: Arc<VecDeque<String>>,
     pub tab: Tab,
     pub scroll: usize, // output counts from the bottom, variables from the top
     pub left: usize,
@@ -354,7 +355,7 @@ impl Execution {
             kind,
             entry,
             state: State::Running,
-            output: VecDeque::new(),
+            output: Arc::default(),
             tab: Tab::Output,
             scroll: 0,
             left: 0,
@@ -413,12 +414,13 @@ impl Execution {
     }
 
     fn line(&mut self, line: String) {
-        if self.output.len() == OUTPUT_LINES {
-            self.output.pop_front();
+        let output = Arc::make_mut(&mut self.output);
+        if output.len() == OUTPUT_LINES {
+            output.pop_front();
         }
-        self.output.push_back(line);
+        output.push_back(line);
         if self.tab == Tab::Output && self.scroll > 0 {
-            self.scroll = (self.scroll + 1).min(self.output.len() - 1);
+            self.scroll = (self.scroll + 1).min(output.len() - 1);
         }
     }
 

@@ -185,9 +185,9 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
         redraw = match view.handle(&mut editor, event::read()?, size) {
             screen::Update::None => false,
             screen::Update::Redraw => true,
-            screen::Update::Copy(text) => {
+            screen::Update::Copy { text, pane } => {
                 clipboard::copy(&mut output, &text)?;
-                editor.copy_terminal_text(text);
+                editor.copy_output_text(text, pane);
                 true
             }
         };

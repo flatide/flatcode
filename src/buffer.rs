@@ -30,15 +30,15 @@ pub fn display_width(s: &str) -> usize {
     s.graphemes(true).fold(0, |col, g| col + cell_width(g, col))
 }
 
-fn byte_at_column(line: &str, goal: usize) -> usize {
+pub fn grapheme_at_column(line: &str, goal: usize) -> Range<usize> {
     let mut col = 0;
     for (byte, g) in line.grapheme_indices(true) {
         col += cell_width(g, col);
         if col > goal {
-            return byte;
+            return byte..byte + g.len();
         }
     }
-    line.len()
+    line.len()..line.len()
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -148,7 +148,7 @@ impl Buffer {
     }
 
     pub fn offset_at_column(&self, row: usize, column: usize) -> usize {
-        self.start(row) + byte_at_column(self.line(row), column)
+        self.start(row) + grapheme_at_column(self.line(row), column).start
     }
 
     pub fn selection_anchor(&self) -> usize {

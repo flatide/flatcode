@@ -457,6 +457,99 @@ def debug_session(binary, directory):
     assert path.read_bytes() == original
 
 
+def output_selection_session(binary, directory):
+    path = directory / "copy-output.tee"
+    lines = ["01234567.한e\u0301\tZ", "", "01234567END", *(f"more-{n:02}" for n in range(1, 15))]
+    script = [f'PRINT("{line}")' for line in lines] + ["return 73"]
+    path.write_bytes("\r\n".join(script).encode())
+    with Terminal(binary, directory, "--standard", path.name, env={"SSH_TTY": "test", "NO_COLOR": "1"}) as t:
+        t.expect("F1 Help")
+        t.send("\x1b[18~")
+        t.expect("Run finished | Output")
+        t.expect("Result: 73")
+        t.send("\x1b[H\x1b[C")  # top of the history, pan eight columns right
+        t.expect(".한e\u0301    Z")
+        t.left("down", 2, 15)
+        t.expect("Release to copy")
+        t.left("drag", 3, 13)  # trailing cell of 한, backwards across an empty row
+        frame = t.expect("Release to copy")
+        assert "\x1b[7m한e\u0301    Z".encode() in frame
+        t.left("up", 3, 13)
+        t.expect_clipboard("한e\u0301\tZ\n\n01234567EN")
+        t.expect("Output selection copied")
+
+        t.left("down", 6, 13)
+        t.left("up", 7, 13)  # release-only motion within an expanded tab
+        t.expect_clipboard("\t")
+        t.expect("Output selection copied")
+        t.send("\x1b[D")
+        t.expect("Esc Edit")
+        t.left("down", 1, 13)
+        t.expect("Release to copy")
+        t.wheel("down", 7, 22)
+        t.expect("Release to copy")
+        t.left("up", 7, 22)
+        selected = "\n".join(lines[:13])
+        t.expect_clipboard(selected)
+        t.expect("Output selection copied")
+
+        t.left("down", 1, 12)  # header
+        t.left("up", 6, 13)
+        t.left("down", 1, 13)
+        t.left("up", 1, 13)  # plain click
+        assert b"\x1b]52;" not in t.expect("Esc Edit")
+        t.send("\x1b")
+        t.expect("F1 Help")
+        t.send("\x01\x16\x13")  # paste the same selection into a CRLF document
+        t.expect(f"Saved {path.name}")
+        t.send("\x11")
+        t.exited()
+    assert path.read_bytes() == selected.replace("\n", "\r\n").encode()
+
+
+def debug_output_selection_session(binary, directory):
+    path = directory / "live-output.tee"
+    path.write_text('PRINT("old-" + "frame")\nloop FILE_EXISTS("advance-output") == false infinite do\n'
+                    '    SLEEP(10)\nend\nloop i in [1..1010] infinite do\n    PRINT(i)\nend\ndebug\nreturn 0')
+    with Terminal(binary, directory, "--vi", path.name, env={"SSH_TTY": "test"}) as t:
+        t.expect("VI NORMAL")
+        t.send("\x1b[19~")
+        t.expect("line 1:1 (entry)")
+        t.send("c")
+        t.expect("old-frame")
+        t.left("down", 1, 13)
+        t.left("drag", 9, 13)
+        t.expect("\x1b[7mold-frame")
+        (directory / "advance-output").touch()  # evict the selected line and hit a debug statement
+        t.expect("Debug paused | Output")
+        assert b"\x1b[7mold-frame" in t.expect("Release to copy")
+        t.left("up", 9, 13)
+        t.expect_clipboard("old-frame")
+        t.expect("Debug paused | Variables")
+        t.expect("Output selection copied")
+
+        t.send("\t")
+        t.expect("Debug paused | Output")
+        t.expect("s Into")
+        t.left("down", 1, 22)
+        t.left("drag", 4, 22)
+        t.expect("\x1b[7m1010")
+        t.send("\x1b")
+        assert b"\x1b]52;" not in t.expect("s Into")  # cancel just the capture
+        t.left("up", 4, 22)
+        t.left("down", 1, 22)
+        t.left("drag", 4, 22)
+        t.send("\x03")
+        t.expect_clipboard("1010")
+        t.expect("Debug paused | Output")
+        t.expect("Output selection copied")
+        t.left("up", 4, 22)
+        t.send("\x03")  # Ctrl+C without a selection still stops debugging
+        t.expect("Debug stopped | Output")
+        t.send("\x11")
+        t.exited()
+
+
 def stop_session(binary, directory):
     with Terminal(binary, directory, "--vi") as t:
         t.expect("VI NORMAL")
@@ -1016,6 +1109,8 @@ if __name__ == "__main__":
         vi_count_session(binary, Path(temp))
         vi_visual_session(binary, Path(temp))
         debug_session(binary, Path(temp))
+        output_selection_session(binary, Path(temp))
+        debug_output_selection_session(binary, Path(temp))
         stop_session(binary, Path(temp))
         shell_session(binary, Path(temp))
         shell_focus_session(binary, Path(temp))
@@ -1026,4 +1121,4 @@ if __name__ == "__main__":
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
-    print("All 21 terminal sessions passed.")
+    print("All 23 terminal sessions passed.")

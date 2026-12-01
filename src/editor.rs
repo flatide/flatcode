@@ -119,7 +119,7 @@ pub enum Panel {
 enum Clipboard {
     Text(String),
     Lines { text: String, separator: String },
-    TerminalOutput(String),
+    Output(String),
 }
 
 pub struct Document {
@@ -602,9 +602,9 @@ impl Editor {
         }
     }
 
-    pub fn copy_terminal_text(&mut self, text: String) {
-        self.clipboard = Clipboard::TerminalOutput(text);
-        self.message = "Terminal selection copied".into();
+    pub fn copy_output_text(&mut self, text: String, pane: &str) {
+        self.clipboard = Clipboard::Output(text);
+        self.message = format!("{pane} selection copied");
     }
 
     pub fn shell_height(&self, window_height: u16) -> usize {
@@ -914,10 +914,10 @@ impl Editor {
                 Cow::Owned(format!("{text}{eol}"))
             }
             Clipboard::Lines { text, .. } if line_put => Cow::Owned(format!("{eol}{text}")),
-            Clipboard::TerminalOutput(s) if eol != "\n" => Cow::Owned(s.replace('\n', eol)),
-            Clipboard::Text(s)
-            | Clipboard::TerminalOutput(s)
-            | Clipboard::Lines { text: s, .. } => Cow::Borrowed(s.as_str()),
+            Clipboard::Output(s) if eol != "\n" => Cow::Owned(s.replace('\n', eol)),
+            Clipboard::Text(s) | Clipboard::Output(s) | Clipboard::Lines { text: s, .. } => {
+                Cow::Borrowed(s.as_str())
+            }
         };
         if count > 1 && !value.is_empty() {
             let mut repeated = String::new();
