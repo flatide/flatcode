@@ -11,11 +11,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod vi;
+use vi::{Operator, ViInput};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Standard,
     ViNormal,
     ViInsert,
+    ViVisual,
 }
 
 impl Mode {
@@ -24,7 +28,12 @@ impl Mode {
             Self::Standard => "EDIT",
             Self::ViNormal => "VI NORMAL",
             Self::ViInsert => "VI INSERT",
+            Self::ViVisual => "VI VISUAL",
         }
+    }
+
+    pub fn vi_command(self) -> bool {
+        matches!(self, Self::ViNormal | Self::ViVisual)
     }
 }
 
@@ -36,7 +45,7 @@ pub enum Action {
 pub enum PromptKind {
     Open,
     SaveAs(Option<Action>),
-    Find,
+    Find { forward: bool },
     ReplaceFind,
     ReplaceWith(String),
     Command,
@@ -53,7 +62,8 @@ impl Input {
         match self.kind {
             PromptKind::Open => "Open: ",
             PromptKind::SaveAs(_) => "Save as: ",
-            PromptKind::Find => "Find: ",
+            PromptKind::Find { forward: true } => "Find: ",
+            PromptKind::Find { forward: false } => "Find backward: ",
             PromptKind::ReplaceFind => "Replace all - find: ",
             PromptKind::ReplaceWith(_) => "Replace all - with: ",
             PromptKind::Command => ":",
@@ -107,52 +117,6 @@ enum Clipboard {
     TerminalOutput(String),
 }
 
-#[derive(Default)]
-struct ViPrefix {
-    digits: usize,
-    // The operator and the count entered before it. Zero means no count.
-    operator: Option<(char, usize)>,
-}
-
-impl ViPrefix {
-    fn push(&mut self, c: char) -> bool {
-        if c.is_ascii_digit()
-            && (c != '0' || self.digits > 0)
-            && !matches!(self.operator, Some(('g', _)))
-        {
-            self.digits = self
-                .digits
-                .saturating_mul(10)
-                .saturating_add(c as usize - '0' as usize);
-        } else if self.operator.is_none() && matches!(c, 'd' | 'y' | 'g') {
-            self.operator = Some((c, mem::take(&mut self.digits)));
-        } else {
-            return false;
-        }
-        true
-    }
-
-    fn count(&self) -> Option<usize> {
-        let before = self.operator.map_or(0, |(_, n)| n);
-        (self.digits != 0 || before != 0).then(|| self.digits.max(1).saturating_mul(before.max(1)))
-    }
-}
-
-impl std::fmt::Display for ViPrefix {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some((operator, before)) = self.operator {
-            if before > 0 {
-                write!(f, "{before}")?;
-            }
-            write!(f, "{operator}")?;
-        }
-        if self.digits > 0 {
-            write!(f, "{}", self.digits)?;
-        }
-        Ok(())
-    }
-}
-
 pub struct Editor {
     pub buffer: Buffer,
     pub file: ScriptFile,
@@ -165,8 +129,9 @@ pub struct Editor {
     pub found: Option<Range<usize>>,
     pub quit: bool,
     search: String,
+    search_forward: bool,
     clipboard: Clipboard,
-    vi_prefix: ViPrefix,
+    vi: ViInput,
     size: (u16, u16),
     preferred_shell_rows: Option<usize>,
 }
@@ -205,7 +170,10 @@ fn wrapped_match(
 
 impl Editor {
     pub fn new(file: ScriptFile, mode: Mode) -> Self {
-        let buffer = Buffer::new(file.original.clone().unwrap_or_default());
+        let mut buffer = Buffer::new(file.original.clone().unwrap_or_default());
+        if mode == Mode::ViVisual {
+            buffer.begin_visual();
+        }
         Self {
             syntax: Syntax::new(buffer.text()),
             buffer,
@@ -218,8 +186,9 @@ impl Editor {
             found: None,
             quit: false,
             search: String::new(),
+            search_forward: true,
             clipboard: Clipboard::Text(String::new()),
-            vi_prefix: ViPrefix::default(),
+            vi: ViInput::new(mode),
             size: (80, 24),
             preferred_shell_rows: None,
         }
@@ -270,10 +239,10 @@ impl Editor {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k, page),
             Event::Paste(text) => {
                 self.buffer.end_typing();
-                self.vi_prefix = ViPrefix::default();
+                self.vi.reset(self.mode);
                 self.completion = None;
                 match &mut self.panel {
-                    Panel::Editing if self.mode == Mode::ViNormal => self.message.clear(),
+                    Panel::Editing if self.mode.vi_command() => self.message.clear(),
                     Panel::Prompt(input) => input.insert(&text),
                     Panel::Editing => {
                         self.message.clear();
@@ -322,6 +291,7 @@ impl Editor {
 
     pub fn select_source(&mut self, anchor: usize, head: usize) {
         self.focus_shell(false);
+        self.finish_visual(false);
         self.reset_pending_input();
         self.found = None;
         self.buffer.go(anchor, false);
@@ -384,7 +354,7 @@ impl Editor {
 
     fn reset_pending_input(&mut self) {
         self.completion = None;
-        self.vi_prefix = ViPrefix::default();
+        self.vi.reset(self.mode);
         self.buffer.end_typing();
         self.message.clear();
     }
@@ -451,6 +421,8 @@ impl Editor {
             Action::Open(path) => match ScriptFile::open(path.clone()) {
                 Ok(file) => {
                     self.buffer = Buffer::new(file.original.clone().unwrap_or_default());
+                    self.finish_visual(false);
+                    self.vi = ViInput::new(self.mode);
                     self.syntax.refresh(self.buffer.text());
                     self.file = file;
                     self.found = None;
@@ -479,7 +451,7 @@ impl Editor {
 
     fn search(&mut self, forward: bool, include_cursor: bool, count: usize) {
         if self.search.is_empty() {
-            self.prompt(PromptKind::Find, String::new());
+            self.prompt(PromptKind::Find { forward }, String::new());
             return;
         }
         let b = &self.buffer;
@@ -503,7 +475,9 @@ impl Editor {
             let matches = source.rmatch_indices(pattern).map(|(at, _)| at);
             wrapped_match(
                 count,
-                matches.clone().skip_while(|&at| at >= b.cursor()),
+                matches
+                    .clone()
+                    .skip_while(|&at| at > b.cursor() || (!include_cursor && at == b.cursor())),
                 matches,
             )
         };
@@ -625,11 +599,12 @@ impl Editor {
 
     fn submit(&mut self, input: Input) {
         match input.kind {
-            PromptKind::Find => {
+            PromptKind::Find { forward } => {
                 if !input.value.is_empty() {
                     self.search = input.value
                 }
-                self.search(true, true, 1);
+                self.search_forward = forward;
+                self.search(forward, true, 1);
             }
             PromptKind::Command => self.command(input.value.trim()),
             PromptKind::ReplaceFind => {
@@ -723,43 +698,63 @@ impl Editor {
             }
         } else {
             let row = b.row();
-            let tail = b.rows() - 1;
-            // From a real line, the empty row after a final EOL is a terminator.
-            let limit = if row < tail && b.start(tail) == b.text().len() {
-                tail - 1
-            } else {
-                tail
-            };
-            let last = row.saturating_add(count - 1).min(limit);
-            let start = b.start(row);
-            let separator = if row > 0 {
-                &b.text()[b.end(row - 1)..start]
-            } else {
-                b.newline()
-            };
-            self.clipboard = Clipboard::Lines {
-                text: b.text()[start..b.end(last)].to_owned(),
-                separator: separator.to_owned(),
-            };
-            if cut {
-                let range = if last + 1 < b.rows() {
-                    start..b.start(last + 1)
+            self.copy_lines(
+                row,
+                count,
+                if cut {
+                    Operator::Delete
                 } else {
-                    b.previous(start)..b.text().len()
-                };
-                let cursor =
-                    if self.mode == Mode::ViNormal && row > 0 && range.end == b.text().len() {
-                        b.start(row - 1)
-                    } else {
-                        range.start
-                    };
-                b.replace(range, "", cursor);
-            }
+                    Operator::Yank
+                },
+            );
         }
         self.message = if cut { "Cut" } else { "Copied" }.into();
     }
 
-    fn paste_clipboard(&mut self, count: usize) {
+    fn copy_lines(&mut self, row: usize, count: usize, op: Operator) {
+        let b = &mut self.buffer;
+        let tail = b.rows() - 1;
+        // From a real line, the empty row after a final EOL is a terminator.
+        let limit = if row < tail && b.start(tail) == b.text().len() {
+            tail - 1
+        } else {
+            tail
+        };
+        let last = row.saturating_add(count - 1).min(limit);
+        let start = b.start(row);
+        let separator = if row > 0 {
+            &b.text()[b.end(row - 1)..start]
+        } else {
+            b.newline()
+        };
+        self.clipboard = Clipboard::Lines {
+            text: b.text()[start..b.end(last)].to_owned(),
+            separator: separator.to_owned(),
+        };
+        if op == Operator::Change {
+            b.replace(start..b.end(last), "", start);
+        } else if op == Operator::Delete {
+            let range = if last + 1 < b.rows() {
+                start..b.start(last + 1)
+            } else {
+                b.previous(start)..b.text().len()
+            };
+            let cursor = if self.mode == Mode::ViNormal && row > 0 && range.end == b.text().len() {
+                b.start(row - 1)
+            } else {
+                range.start
+            };
+            b.replace(range, "", cursor);
+        }
+        self.message = if op == Operator::Yank {
+            "Copied"
+        } else {
+            "Cut"
+        }
+        .into();
+    }
+
+    fn paste_clipboard(&mut self, count: usize, before: bool) {
         let b = &mut self.buffer;
         let line_put = matches!(self.clipboard, Clipboard::Lines { .. }) && b.selection().is_none();
         let eol = match &self.clipboard {
@@ -772,6 +767,9 @@ impl Editor {
             Clipboard::Text(s) if s.is_empty() => {
                 self.message = "Clipboard is empty".into();
                 return;
+            }
+            Clipboard::Lines { text, .. } if line_put && before => {
+                Cow::Owned(format!("{text}{eol}"))
             }
             Clipboard::Lines { text, .. } if line_put => Cow::Owned(format!("{eol}{text}")),
             Clipboard::TerminalOutput(s) if eol != "\n" => Cow::Owned(s.replace('\n', eol)),
@@ -794,12 +792,17 @@ impl Editor {
             value = Cow::Owned(repeated);
         }
         if line_put {
-            let end = b.end(b.row());
-            b.replace(end..end, &value, end + eol.len());
+            let at = if before {
+                b.start(b.row())
+            } else {
+                b.end(b.row())
+            };
+            let caret = if before { at } else { at + eol.len() };
+            b.replace(at..at, &value, caret);
         } else {
             let vi_text =
                 self.mode == Mode::ViNormal && !matches!(self.clipboard, Clipboard::Lines { .. });
-            let range = if vi_text && b.selection().is_none() {
+            let range = if vi_text && !before && b.selection().is_none() {
                 let at = b.next(b.cursor()).min(b.end(b.row()));
                 at..at
             } else {
@@ -816,7 +819,7 @@ impl Editor {
     fn key(&mut self, k: KeyEvent, page: usize) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
-        if !printable(k) || self.mode == Mode::ViNormal {
+        if !printable(k) || self.mode.vi_command() {
             self.buffer.end_typing();
         }
         match mem::replace(&mut self.panel, Panel::Editing) {
@@ -863,35 +866,17 @@ impl Editor {
                 _ => {}
             }
         }
-        if self.mode == Mode::ViNormal {
-            let command = match k.code {
-                KeyCode::Char(c) if printable(k) => Some(c),
-                KeyCode::Char('r') if k.modifiers == KeyModifiers::CONTROL => Some('\x12'),
-                KeyCode::Enter
-                    if k.modifiers.is_empty()
-                        && self.vi_prefix.operator.is_none()
-                        && self.vi_prefix.digits > 0 =>
-                {
-                    Some('G')
-                }
-                KeyCode::Left if !ctrl => Some('h'),
-                KeyCode::Right if !ctrl => Some('l'),
-                KeyCode::Up if k.modifiers.is_empty() => Some('k'),
-                KeyCode::Down if k.modifiers.is_empty() => Some('j'),
-                _ => None,
-            };
-            if let Some(c) = command {
-                self.vi_key(c);
-                return;
-            }
-            self.vi_prefix = ViPrefix::default();
+        if self.mode != Mode::Standard && self.vi_key(k, page) {
+            return;
         }
         if ctrl {
             match k.code {
                 KeyCode::Char('s') => self.save(None, None),
                 KeyCode::Char('o') => self.prompt(PromptKind::Open, String::new()),
                 KeyCode::Char('q') => self.request(Action::Quit),
-                KeyCode::Char('f') => self.prompt(PromptKind::Find, String::new()),
+                KeyCode::Char('f') => {
+                    self.prompt(PromptKind::Find { forward: true }, String::new())
+                }
                 KeyCode::Char('k') => self.check_syntax(),
                 // Legacy terminals send Ctrl+/ as 0x1f, which crossterm decodes as Ctrl+7.
                 KeyCode::Char('/' | '_' | '7') => self.buffer.comment_lines(LineComment::Toggle),
@@ -900,7 +885,7 @@ impl Editor {
                 KeyCode::Char('y' | 'r') => self.buffer.redo(1),
                 KeyCode::Char('c') => self.copy(false, 1),
                 KeyCode::Char('x') => self.copy(true, 1),
-                KeyCode::Char('v') => self.paste_clipboard(1),
+                KeyCode::Char('v') => self.paste_clipboard(1, false),
                 KeyCode::Char('a') if self.mode != Mode::ViNormal => {
                     self.buffer.go(0, false);
                     self.buffer.go(self.buffer.text().len(), true);
@@ -925,6 +910,7 @@ impl Editor {
                 } else {
                     Mode::Standard
                 };
+                self.vi.reset(self.mode);
                 b.go(b.cursor(), false);
             }
             KeyCode::F(3) => self.search(!shift, false, 1),
@@ -949,14 +935,7 @@ impl Editor {
             KeyCode::Left | KeyCode::Right if self.mode != Mode::ViNormal => {
                 b.horizontal(k.code == KeyCode::Right, shift)
             }
-            KeyCode::Esc => {
-                let mut at = b.cursor();
-                if self.mode == Mode::ViInsert {
-                    self.mode = Mode::ViNormal;
-                    at = b.previous(at).max(b.start(b.row()));
-                }
-                b.go(at, false);
-            }
+            KeyCode::Esc => b.go(b.cursor(), false),
             _ if self.mode == Mode::ViNormal => {}
             KeyCode::Tab if shift => b.indent_lines(true),
             KeyCode::Tab => self.complete(true),
@@ -965,74 +944,6 @@ impl Editor {
             KeyCode::Backspace => b.delete(true),
             KeyCode::Delete => b.delete(false),
             KeyCode::Char(c) if printable(k) => b.type_char(c),
-            _ => {}
-        }
-    }
-
-    fn vi_key(&mut self, c: char) {
-        if self.vi_prefix.push(c) {
-            self.message = self.vi_prefix.to_string();
-            return;
-        }
-        let prefix = mem::take(&mut self.vi_prefix);
-        if prefix.operator.is_some_and(|(op, _)| op != c) {
-            return;
-        }
-        let count = prefix.count();
-        let times = count.unwrap_or(1);
-        let b = &mut self.buffer;
-        let row = b.row();
-        match c {
-            'h' | 'l' => b.go(b.line_chars(c == 'l', times), false),
-            'j' | 'k' => {
-                let lines = times.min(b.rows()) as isize;
-                b.vertical(if c == 'j' { lines } else { -lines }, false);
-            }
-            'w' | 'b' => b.go(b.word(c == 'w', times), false),
-            '0' => b.go(b.start(row), false),
-            '^' => b.go(b.end(row) - b.line(row).trim_start().len(), false),
-            '$' => b.go(
-                b.end(row.saturating_add(times - 1).min(b.rows() - 1)),
-                false,
-            ),
-            'G' | 'g' => {
-                let line = count.unwrap_or(if c == 'G' { b.rows() } else { 1 });
-                b.go(b.start(line.min(b.rows()) - 1), false);
-            }
-            'd' | 'y' => self.copy(c == 'd', times),
-            'x' if b.selection().is_some() => self.copy(true, 1),
-            'x' if b.cursor() < b.end(row) => {
-                let start = b.cursor();
-                let end = b.line_chars(true, times);
-                self.clipboard = Clipboard::Text(b.text()[start..end].to_owned());
-                b.replace(start..end, "", start);
-            }
-            'p' => self.paste_clipboard(times),
-            'u' => b.undo(times),
-            '\x12' => b.redo(times), // Ctrl+R
-            'i' | 'a' | 'I' | 'A' | 'o' | 'O' => {
-                self.mode = Mode::ViInsert;
-                match c {
-                    'a' => b.go(b.next(b.cursor()).min(b.end(row)), false),
-                    'I' => b.go(b.end(row) - b.line(row).trim_start().len(), false),
-                    'A' => b.go(b.end(row), false),
-                    'o' => {
-                        b.go(b.end(row), false);
-                        language::insert_newline(b);
-                    }
-                    'O' => {
-                        let at = b.start(row);
-                        let indent = &b.line(row)[..b.line(row).len()
-                            - b.line(row).trim_start_matches([' ', '\t']).len()];
-                        let value = format!("{indent}{}", b.newline());
-                        b.replace(at..at, &value, at + indent.len());
-                    }
-                    _ => b.go(b.cursor(), false),
-                }
-            }
-            ':' => self.prompt(PromptKind::Command, String::new()),
-            '/' => self.prompt(PromptKind::Find, String::new()),
-            'n' | 'N' => self.search(c == 'n', false, times),
             _ => {}
         }
     }

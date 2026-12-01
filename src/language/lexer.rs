@@ -27,7 +27,8 @@ pub(super) const KEYWORDS: &[&str] = &[
     "debug",
     "import",
     "as",
-    "on",
+    "onerror",
+    "onstop",
     "otherwise",
 ];
 

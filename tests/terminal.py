@@ -162,6 +162,33 @@ def vi_count_session(binary, directory):
     assert path.read_bytes() == b"\r\n".join(lines[:29] + lines[41:])
 
 
+def vi_visual_session(binary, directory):
+    path = directory / "vi-visual.tee"
+    path.write_bytes(b"value=12\r\nreturn value")
+    with Terminal(binary, directory, "--vi", path.name) as t:
+        t.expect("VI NORMAL")
+        t.send("dw")
+        t.expect("Cut")
+        t.send("uf1v")
+        t.expect("VI VISUAL")
+        t.send("lc")
+        t.expect("VI INSERT")
+        t.send("7")
+        t.send("\x1b")
+        t.expect("VI NORMAL")
+        t.send("\x1b[18~")
+        t.expect("Result: 7")
+        t.send("\x1b[19~")
+        t.expect("line 1:1 (entry)")
+        t.send("c")
+        t.expect("Debug session finished")
+        t.send("\x1b")
+        t.expect("F1 Help")
+        t.send(":wq\r")
+        t.exited()
+    assert path.read_bytes() == b"value=7\r\nreturn value"
+
+
 def debug_session(binary, directory):
     path = directory / "debug.tee"
     original = b'return 99\n'
@@ -436,7 +463,8 @@ while True:
         t.send("\x1b")
         expect_size(10, "Shell")
         t.left("up", 8, 9)
-        resize_window(30, 80)
+        # Exercise a resize without a separate SIGWINCH after the idle mouse release.
+        t.resize(30, 80)
         expect_size(13, "Shell", 30, 80)  # Esc restored automatic half-height
         resize_window(24, 96)
         expect_size(10, "Shell")
@@ -758,6 +786,7 @@ if __name__ == "__main__":
         standard_session(binary, Path(temp))
         vi_session(binary, Path(temp))
         vi_count_session(binary, Path(temp))
+        vi_visual_session(binary, Path(temp))
         debug_session(binary, Path(temp))
         stop_session(binary, Path(temp))
         shell_session(binary, Path(temp))
@@ -769,4 +798,4 @@ if __name__ == "__main__":
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
-    print("All 14 terminal sessions passed.")
+    print("All 15 terminal sessions passed.")

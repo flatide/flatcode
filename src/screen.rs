@@ -1,5 +1,5 @@
 use crate::buffer::{cell_width, display_width, Buffer};
-use crate::editor::{Editor, Mode, Panel};
+use crate::editor::{Editor, Panel};
 use crate::execution::{pane_height, Execution, State, Tab};
 use crate::language::Completion;
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
@@ -34,8 +34,8 @@ const HELP: &[&str] = &[
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Click  Move caret    Drag / Shift+movement  Select    Shift+click  Extend",
     "Ctrl+A  All (input mode)   Ctrl+C/X/V  Copy/cut/paste locally   Ctrl+Z/Y  Undo/redo",
-    "",
-    "Vi normal",
+    "Vi: v  Visual selection   Move to extend   y d c  Copy/delete/change   Esc  Cancel",
+    "dw cw yw  Delete/change/copy word   ciw  Change inner word   f<char>  Find on line",
     "h j k l  Move   w b  Words   0 ^ $  Line   gg G  File   12G/12<Enter>  Line 12",
     "i a I A  Insert    o O  Open line    Esc  Return to normal",
     "x dd  Delete   12dd  Delete 12 lines   yy p  Copy/paste   u Ctrl+R  Undo/redo",
@@ -853,12 +853,12 @@ impl View {
         }
         queue!(out, SetAttribute(Attribute::Reset))?;
         if let Some((x, y)) = caret {
-            let shape =
-                if shell_focused || e.mode == Mode::ViNormal && matches!(e.panel, Panel::Editing) {
-                    SetCursorStyle::SteadyBlock
-                } else {
-                    SetCursorStyle::SteadyBar
-                };
+            let shape = if shell_focused || e.mode.vi_command() && matches!(e.panel, Panel::Editing)
+            {
+                SetCursorStyle::SteadyBlock
+            } else {
+                SetCursorStyle::SteadyBar
+            };
             queue!(out, MoveTo(x as u16, y as u16), shape, Show)?;
         }
         out.flush()

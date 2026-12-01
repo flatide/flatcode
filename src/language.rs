@@ -7,7 +7,6 @@ use lexer::{pieces, Piece, PieceKind, KEYWORDS};
 use propertee_core::builtin::Builtins;
 use propertee_core::interp::INTERPRETER_DISPATCHED_NAMES;
 use propertee_core::parser;
-use propertee_core::SyntaxError;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -50,8 +49,26 @@ pub fn script_source(source: &str) -> Cow<'_, str> {
     Cow::Owned(snapshot)
 }
 
-pub fn check_syntax(source: &str) -> Result<(), SyntaxError> {
-    parser::parse(&script_source(source), "<memory>").map(drop)
+pub struct Diagnostic {
+    pub line: i32,
+    pub col: i32,
+    pub message: String,
+}
+
+pub fn check_syntax(source: &str) -> Result<(), Diagnostic> {
+    let program = parser::parse(&script_source(source), "<memory>").map_err(|e| Diagnostic {
+        line: e.line,
+        col: e.col,
+        message: e.message,
+    })?;
+    if let Some(e) = parser::load_checks::first_violation(&program) {
+        return Err(Diagnostic {
+            line: e.line,
+            col: e.col,
+            message: format!("load error at {}:{} - {}", e.line, e.column(), e.message),
+        });
+    }
+    Ok(())
 }
 
 pub struct Token {

@@ -7,8 +7,9 @@ description = "A full-screen terminal editor for ProperTee scripts"
 
 [dependencies]
 crossterm = { version = "0.29", features = ["osc52"] }
-propertee-cli = { path = "../propertee-rust/crates/propertee-cli" }
-propertee-core = { path = "../propertee-rust/crates/propertee-core" }
+propertee-cli = { version = "0.5.1", path = "../propertee-rust/crates/propertee-cli" }
+propertee-core = { version = "0.5.1", path = "../propertee-rust/crates/propertee-core" }
+reedline = "0.53"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 vt100 = "0.18"

@@ -134,13 +134,15 @@ fn run(mode: Mode, path: Option<PathBuf>) -> io::Result<()> {
     let mut output = BufWriter::new(io::stdout().lock());
     let mut view = screen::View::default();
     let colors = std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty());
-    let mut size = terminal::size()?;
+    let mut size = (0, 0);
     let mut redraw = true;
     while !editor.quit {
         let shell_update = editor.poll_shell();
         let update = editor.poll_execution() || shell_update;
-        if redraw || update {
-            size = terminal::size()?;
+        // A mouse release can arrive in the same poll as a resize notification.
+        let current_size = terminal::size()?;
+        if redraw || update || current_size != size {
+            size = current_size;
             editor.resize(size);
             view.draw(&mut output, &editor, size, colors)?;
         }
@@ -166,7 +168,12 @@ fn run(mode: Mode, path: Option<PathBuf>) -> io::Result<()> {
 fn main() -> ExitCode {
     match args(std::env::args_os().skip(1)) {
         Ok(Args::Help) => println!("{HELP}"),
-        Ok(Args::Version) => println!("flatcode {}", env!("CARGO_PKG_VERSION")),
+        Ok(Args::Version) => println!(
+            "flatcode {}\nProperTee Rust {} (spec {})",
+            env!("CARGO_PKG_VERSION"),
+            propertee_core::VERSION,
+            propertee_core::SPEC_VERSION
+        ),
         Ok(Args::Edit(mode, path)) => {
             if let Err(e) = run(mode, path) {
                 eprintln!("flatcode: {e}");

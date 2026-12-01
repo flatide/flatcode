@@ -144,6 +144,28 @@ fn lexer_colors_and_completion_follow_multiline_context() {
 }
 
 #[test]
+fn handler_keywords_and_thread_builtins_are_highlighted_and_completed() {
+    let source = "onerror onstop on error stop STOP_THREAD KILL_THREAD";
+    let colors: Vec<_> = Syntax::new(source)
+        .tokens
+        .iter()
+        .filter(|t| t.piece.text(source) != " ")
+        .map(|t| t.color)
+        .collect();
+    use Color::{Cyan, Magenta, Reset};
+    assert_eq!(colors, [Magenta, Magenta, Reset, Reset, Reset, Cyan, Cyan]);
+
+    for (prefix, expected) in [
+        ("on", &["onerror", "onstop"][..]),
+        ("STOP_", &["STOP_THREAD"][..]),
+        ("KILL_", &["KILL_THREAD"][..]),
+    ] {
+        let choices = Syntax::new(prefix).complete(prefix, prefix.len()).unwrap();
+        assert_eq!(choices.choices, expected);
+    }
+}
+
+#[test]
 fn accepting_completion_replaces_the_whole_token_and_undo_restores_it() {
     let mut e = editor("PRIold()", Mode::Standard);
     e.buffer.go(3, false);
@@ -207,6 +229,36 @@ fn formatting_monitor_and_member_access_keeps_the_same_parse() {
     assert_eq!(format_buffer(&mut b), Ok(true));
     assert_eq!(b.text(), expected);
     assert_eq!(tree(b.text()), before);
+}
+
+#[test]
+fn format_and_check_follow_the_runtimes_handler_rules() {
+    let source = "onerror error do\nPRINT(error.message)\nend\nfunction on() do\nonstop stop do\nreturn stop.message\nend\nend\non ()";
+    let expected = "onerror error do\n    PRINT(error.message)\nend\nfunction on() do\n    onstop stop do\n        return stop.message\n    end\nend\non()";
+    let mut e = editor(source, Mode::Standard);
+    key(&mut e, KeyCode::F(4));
+    assert_eq!(e.buffer.text(), expected);
+    ctrl(&mut e, 'k');
+    assert_eq!(e.message, "Syntax OK");
+
+    for old in ["on error do\nend", "function f() do\non stop do\nend\nend"] {
+        let mut e = editor(old, Mode::Standard);
+        ctrl(&mut e, 'k');
+        assert!(e.message.starts_with("syntax error at "), "{}", e.message);
+    }
+    for (source, handler, reason) in [
+        ("x=1\nonerror do\nend", "onerror", "right after the imports"),
+        (
+            "function f() do\r    onstop do\r    end\r    return 0\rend",
+            "onstop",
+            "at the end of a function",
+        ),
+    ] {
+        let mut e = editor(source, Mode::Standard);
+        ctrl(&mut e, 'k');
+        assert!(e.message.contains(reason), "{}", e.message);
+        assert_eq!(e.buffer.cursor(), source.find(handler).unwrap());
+    }
 }
 
 #[test]
@@ -446,6 +498,120 @@ fn vi_counts_reset_on_cancel_shortcuts_paste_and_mode_changes() {
     typed(&mut e, "i12");
     key(&mut e, KeyCode::Esc);
     assert!(e.buffer.text().starts_with("12one"));
+}
+
+#[test]
+fn reedline_word_operators_use_one_document_edit_and_the_shared_register() {
+    let original = "한글 two three\r\nfour five";
+    let mut e = editor(original, Mode::ViNormal);
+    typed(&mut e, "d2w");
+    assert_eq!(e.buffer.text(), "three\r\nfour five");
+    typed(&mut e, "P");
+    assert_eq!(e.buffer.text(), original);
+    typed(&mut e, "2u");
+    assert_eq!(e.buffer.text(), original);
+    typed(&mut e, "wcw둘");
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.buffer.text(), "한글 둘 three\r\nfour five");
+    typed(&mut e, "u");
+    assert_eq!(e.buffer.text(), original);
+    typed(&mut e, "ggywep");
+    assert_eq!(e.buffer.text(), "한글한글  two three\r\nfour five");
+}
+
+#[test]
+fn reedline_text_objects_and_character_search_accept_literal_arguments() {
+    let mut e = editor("run((old), \"abc\") 9 / 9", Mode::ViNormal);
+    typed(&mut e, "foci(new");
+    assert_eq!(e.mode.label(), "VI INSERT");
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.buffer.text(), "run((new), \"abc\") 9 / 9");
+    typed(&mut e, "uf\"di\"");
+    assert_eq!(e.buffer.text(), "run((old), \"\") 9 / 9");
+    typed(&mut e, "02f9");
+    assert_eq!(e.buffer.cursor(), e.buffer.text().rfind('9').unwrap());
+    typed(&mut e, "F/r:");
+    assert_eq!(e.buffer.text(), "run((old), \"\") 9 : 9");
+
+    let mut e = editor("x = a1b1c1", Mode::ViNormal);
+    typed(&mut e, "cwkey");
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.buffer.text(), "key = a1b1c1");
+    typed(&mut e, "t1;");
+    assert_eq!(e.buffer.cursor(), e.buffer.text().find('b').unwrap());
+    typed(&mut e, ";,");
+    assert_eq!(e.buffer.cursor(), e.buffer.text().find('b').unwrap());
+
+    let mut e = editor("call() + x", Mode::ViNormal);
+    typed(&mut e, "ci[");
+    assert_eq!(e.mode.label(), "VI NORMAL");
+    typed(&mut e, "ci(42");
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.buffer.text(), "call(42) + x");
+}
+
+#[test]
+fn visual_edits_use_inclusive_graphemes_in_either_direction_and_keep_breakpoints() {
+    let source = "a한e\u{301}z\r\nnext\r\nlast";
+    let mut e = editor(source, Mode::ViNormal);
+    e.buffer.breakpoints.insert(3);
+    typed(&mut e, "2lvh");
+    assert_eq!(e.mode.label(), "VI VISUAL");
+    let range = e.buffer.selection().unwrap();
+    assert_eq!(&source[range], "한e\u{301}");
+    typed(&mut e, "y");
+    assert_eq!(e.mode.label(), "VI NORMAL");
+    assert_eq!(e.buffer.cursor(), 1);
+    typed(&mut e, "P");
+    assert_eq!(e.buffer.line(0), "a한e\u{301}한e\u{301}z");
+    typed(&mut e, "uggvjld");
+    assert_eq!(e.buffer.text(), "xt\r\nlast");
+    assert!(e.buffer.breakpoints.contains(&2));
+    typed(&mut e, "u");
+    assert_eq!(e.buffer.text(), source);
+    assert!(e.buffer.breakpoints.contains(&3));
+    typed(&mut e, "ggv");
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.line(0), "// a한e\u{301}z");
+    assert_eq!(e.mode.label(), "VI NORMAL");
+}
+
+#[test]
+fn interrupting_a_reedline_operator_drops_its_argument_and_preserves_editor_shortcuts() {
+    let mut e = editor("one two\r\nthree four", Mode::ViNormal);
+    typed(&mut e, "d2f");
+    ctrl(&mut e, 'k');
+    typed(&mut e, "w");
+    assert_eq!(e.buffer.cursor(), 4);
+    typed(&mut e, "vld");
+    assert_eq!(e.buffer.line(0), "one o");
+    typed(&mut e, "u2d");
+    e.select_source(0, 0);
+    typed(&mut e, "w");
+    assert_eq!(e.buffer.cursor(), 4);
+    typed(&mut e, "v");
+    key(&mut e, KeyCode::Esc);
+    assert!(e.buffer.selection().is_none());
+    typed(&mut e, "G?one");
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.buffer.cursor(), 0);
+}
+
+#[test]
+fn visual_mode_extends_mouse_selections_and_replaces_text_across_mixed_line_endings() {
+    let source = "a한\r\nbc\rd";
+    let mut e = editor(source, Mode::ViNormal);
+    let last = source.find('d').unwrap();
+    for (anchor, head) in [(1, last), (last, 1)] {
+        e.select_source(anchor, head);
+        typed(&mut e, "v");
+        assert_eq!(e.buffer.selection(), Some(1..last));
+        typed(&mut e, "rX");
+        assert_eq!(e.buffer.text(), "aX\r\nXX\rd");
+        assert_eq!(e.mode.label(), "VI NORMAL");
+        typed(&mut e, "u");
+        assert_eq!(e.buffer.text(), source);
+    }
 }
 
 #[test]
@@ -931,7 +1097,7 @@ fn syntax_and_runtime_errors_focus_the_entry_line_and_handled_errors_print_once(
         ("x=1\ny = )", 2),
         ("x=1\nFAIL(\"oops\")", 2),
         (
-            "on error do\n    PRINT(\"handled\")\nend\nFAIL(\"oops\")",
+            "onerror failure do\n    PRINT(\"handled at\", failure.line)\nend\nFAIL(\"oops\")",
             4,
         ),
     ] {
@@ -944,11 +1110,94 @@ fn syntax_and_runtime_errors_focus_the_entry_line_and_handled_errors_print_once(
             run.output
         );
         assert_eq!(run.entry_location().unwrap().line, line);
-        if bad.starts_with("on error") {
+        if bad.starts_with("onerror") {
             assert_eq!(run.output.iter().filter(|s| s.contains("oops")).count(), 1);
-            assert!(run.output.iter().any(|s| s == "handled"));
+            assert!(run.output.iter().any(|s| s == "handled at 4"));
         }
         assert_eq!(e.buffer.row() + 1, line as usize);
+    }
+}
+
+#[test]
+fn run_and_debug_expose_the_stop_reason_and_skip_cleanup_for_killed_threads() {
+    let source = r#"function work(key) do
+    if key == "a" then
+        STOP_THREAD([key], "requested")
+    else
+        KILL_THREAD(key, "forced")
+    end
+    onstop why do
+        debug
+        return "cleanup " + why.message
+    end
+end
+multi jobs do
+    thread a: work("a")
+    thread b: work("b")
+end
+PRINT(jobs.a.status, jobs.a.value, jobs.b.status, jobs.b.value)"#;
+    let mut e = editor(source, Mode::Standard);
+    for start in [KeyCode::F(7), KeyCode::F(8)] {
+        key(&mut e, start);
+        if start == KeyCode::F(8) {
+            wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+            key(&mut e, KeyCode::F(8));
+            let run = wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+            assert!(matches!(&run.state, State::Paused(p) if p.reason == "debug"
+                && p.at.line == 8 && p.thread == "work"
+                && p.inspector.iter().any(|s| s.contains("why = ") && s.contains("requested"))));
+            key(&mut e, KeyCode::F(8));
+        }
+        let run = wait_execution(&mut e, |r| !r.active());
+        assert!(matches!(run.state, State::Finished), "{:?}", run.output);
+        assert!(run
+            .output
+            .iter()
+            .any(|s| s == "stopped cleanup requested stopped forced"));
+        key(&mut e, KeyCode::Esc);
+    }
+}
+
+#[test]
+fn run_and_debug_honor_self_stops_at_thread_and_handler_returns() {
+    let source = r#"function work(key) do
+    return STOP_THREAD(key, "first")
+    onstop why do
+        if key == "b" then
+            return [KILL_THREAD(key, "second"), 5]
+        end
+        return "handled " + why.message
+    end
+end
+multi jobs do
+    thread a: work("a")
+    thread b: work("b")
+    thread c: STOP_THREAD("c", "direct")
+end
+loop key, job in jobs do
+    PRINT(key, job.status, job.ok, job.value)
+end"#;
+    for start in [KeyCode::F(7), KeyCode::F(8)] {
+        let mut e = editor(source, Mode::Standard);
+        key(&mut e, start);
+        if start == KeyCode::F(8) {
+            wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+            key(&mut e, KeyCode::F(8));
+        }
+        let run = wait_execution(&mut e, |r| !r.active());
+        assert!(matches!(run.state, State::Finished), "{:?}", run.output);
+        assert_eq!(
+            run.output
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "a stopped false handled first",
+                "b stopped false first",
+                "c stopped false direct"
+            ]
+        );
     }
 }
 

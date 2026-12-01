@@ -3,6 +3,8 @@ use std::ops::{Range, RangeInclusive};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+mod vi;
+
 pub const TAB_STOP: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,11 +58,18 @@ struct Change {
     after: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Anchor {
+    at: usize,
+    // Visual mode selects the grapheme under each endpoint.
+    inclusive: bool,
+}
+
 pub struct Buffer {
     text: String,
     starts: Vec<usize>,
     cursor: usize,
-    anchor: Option<usize>,
+    anchor: Option<Anchor>,
     preferred_column: Option<usize>,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
@@ -135,13 +144,15 @@ impl Buffer {
     }
 
     pub fn selection_anchor(&self) -> usize {
-        self.anchor.unwrap_or(self.cursor)
+        self.anchor.map_or(self.cursor, |a| a.at)
     }
 
     pub fn selection(&self) -> Option<Range<usize>> {
-        self.anchor
-            .filter(|&a| a != self.cursor)
-            .map(|a| a.min(self.cursor)..a.max(self.cursor))
+        let a = self.anchor?;
+        let start = a.at.min(self.cursor);
+        let last = a.at.max(self.cursor);
+        let end = if a.inclusive { self.next(last) } else { last };
+        (start < end).then_some(start..end)
     }
 
     pub fn edit_range(&self) -> Range<usize> {
@@ -188,7 +199,12 @@ impl Buffer {
 
     pub fn go(&mut self, at: usize, select: bool) {
         self.typing = false;
-        self.anchor = select.then(|| self.selection_anchor());
+        self.anchor = select.then(|| {
+            self.anchor.unwrap_or(Anchor {
+                at: self.cursor,
+                inclusive: false,
+            })
+        });
         self.cursor = self.boundary(at);
         self.preferred_column = None;
     }
@@ -233,7 +249,7 @@ impl Buffer {
         let row = self.row();
         if self.cursor == self.end(row)
             && self.cursor > self.start(row)
-            && self.selection().is_none()
+            && (self.anchor.is_some_and(|a| a.inclusive) || self.selection().is_none())
         {
             self.cursor = self.previous(self.cursor);
         }
@@ -258,11 +274,11 @@ impl Buffer {
     }
 
     pub fn word(&self, forward: bool, count: usize) -> usize {
-        let class = |g: &str| match g.chars().next() {
-            Some(c) if c.is_whitespace() => 0,
-            Some(c) if c.is_alphanumeric() || c == '_' => 1,
-            _ => 2,
-        };
+        self.word_start(forward, count, false)
+    }
+
+    fn word_start(&self, forward: bool, count: usize, big: bool) -> usize {
+        let class = |g: &str| vi::word_class(g, big);
         if forward {
             let mut iter = self.text[self.cursor..].grapheme_indices(true).peekable();
             for _ in 0..count {
@@ -410,7 +426,10 @@ impl Buffer {
         }
         self.replace(start..end, &value, cursor);
         if !selected.is_empty() {
-            self.anchor = Some(if reverse { selection_end } else { start });
+            self.anchor = Some(Anchor {
+                at: if reverse { selection_end } else { start },
+                inclusive: false,
+            });
         }
     }
 
@@ -464,12 +483,20 @@ impl Buffer {
         self.replace(start..copied, &replacement, cursor);
         if selected {
             let anchor = self.boundary(anchor);
-            self.anchor = (anchor != self.cursor).then_some(anchor);
+            self.anchor = (anchor != self.cursor).then_some(Anchor {
+                at: anchor,
+                inclusive: false,
+            });
         }
     }
 
     pub fn end_typing(&mut self) {
         self.typing = false;
+    }
+
+    // Continue a vi change (e.g. cw) in the same undo record as its replacement text.
+    pub fn continue_typing(&mut self) {
+        self.typing = true;
     }
 
     pub fn type_char(&mut self, c: char) {
@@ -479,15 +506,15 @@ impl Buffer {
         let after = range.start + value.len();
         let append = self.typing
             && range.is_empty()
-            && self
-                .undo
-                .back()
-                .is_some_and(|last| last.start + last.inserted.len() == range.start);
+            && self.undo.back().is_some_and(|last| {
+                (last.start..=last.start + last.inserted.len()).contains(&range.start)
+            });
         let revision = self.revision;
         if append {
+            let at = range.start;
             self.splice(range, value, after);
             let last = self.undo.back_mut().expect("the typing edit is in history");
-            last.inserted.push(c);
+            last.inserted.insert(at - last.start, c);
             last.after = after;
         } else {
             self.replace(range, value, after);
