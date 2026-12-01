@@ -1,4 +1,5 @@
-use crate::buffer::{Buffer, LineComment, TAB_STOP};
+use crate::buffer::{Buffer, LineComment, Side, TAB_STOP};
+use crate::diff::Diff;
 use crate::execution::{self, Execution, Kind, Tab};
 use crate::file::ScriptFile;
 use crate::language::{self, Completion, Syntax};
@@ -7,11 +8,15 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use propertee_core::interp::DebugCommand;
 use std::borrow::Cow;
 use std::mem;
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod browser;
+mod compare;
+mod tabs;
 mod vi;
+pub use browser::{BrowserPurpose, FileBrowser};
 use vi::{Operator, ViInput};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,12 +43,11 @@ impl Mode {
 }
 
 pub enum Action {
-    Open(PathBuf),
-    Quit,
+    Close,
+    Quit(Vec<usize>),
 }
 
 pub enum PromptKind {
-    Open,
     SaveAs(Option<Action>),
     Find { forward: bool },
     ReplaceFind,
@@ -51,16 +55,9 @@ pub enum PromptKind {
     Command,
 }
 
-pub struct Input {
-    pub kind: PromptKind,
-    pub value: String,
-    pub cursor: usize,
-}
-
-impl Input {
+impl PromptKind {
     pub fn label(&self) -> &'static str {
-        match self.kind {
-            PromptKind::Open => "Open: ",
+        match self {
             PromptKind::SaveAs(_) => "Save as: ",
             PromptKind::Find { forward: true } => "Find: ",
             PromptKind::Find { forward: false } => "Find backward: ",
@@ -69,7 +66,15 @@ impl Input {
             PromptKind::Command => ":",
         }
     }
+}
 
+#[derive(Default)]
+pub struct Input {
+    pub value: String,
+    pub cursor: usize,
+}
+
+impl Input {
     fn insert(&mut self, value: &str) {
         let value: String = value.chars().filter(|c| !c.is_control()).collect();
         self.value.insert_str(self.cursor, &value);
@@ -106,9 +111,9 @@ impl Input {
 pub enum Panel {
     Editing,
     Help,
-    Prompt(Input),
+    Browser(FileBrowser),
+    Prompt(PromptKind, Input),
     Confirm(Action),
-    Execution(Box<Execution>),
 }
 
 enum Clipboard {
@@ -117,23 +122,45 @@ enum Clipboard {
     TerminalOutput(String),
 }
 
-pub struct Editor {
+pub struct Document {
     pub buffer: Buffer,
     pub file: ScriptFile,
     pub syntax: Syntax,
     pub mode: Mode,
     pub panel: Panel,
-    pub shell: Option<Shell>,
+    pub execution: Option<Box<Execution>>,
     pub completion: Option<Completion>,
     pub message: String,
     pub found: Option<Range<usize>>,
-    pub quit: bool,
     search: String,
     search_forward: bool,
-    clipboard: Clipboard,
     vi: ViInput,
+}
+
+pub struct Editor {
+    tabs: Vec<Document>,
+    active: usize,
+    pub diff: Option<Diff>,
+    pub shell: Option<Shell>,
+    pub quit: bool,
+    clipboard: Clipboard,
     size: (u16, u16),
     preferred_shell_rows: Option<usize>,
+}
+
+// Editing operations and the screen address the document in the active tab.
+impl Deref for Editor {
+    type Target = Document;
+
+    fn deref(&self) -> &Document {
+        &self.tabs[self.active]
+    }
+}
+
+impl DerefMut for Editor {
+    fn deref_mut(&mut self) -> &mut Document {
+        &mut self.tabs[self.active]
+    }
 }
 
 fn printable(key: KeyEvent) -> bool {
@@ -168,8 +195,8 @@ fn wrapped_match(
     }
 }
 
-impl Editor {
-    pub fn new(file: ScriptFile, mode: Mode) -> Self {
+impl Document {
+    fn new(file: ScriptFile, mode: Mode) -> Self {
         let mut buffer = Buffer::new(file.original.clone().unwrap_or_default());
         if mode == Mode::ViVisual {
             buffer.begin_visual();
@@ -180,176 +207,24 @@ impl Editor {
             file,
             mode,
             panel: Panel::Editing,
-            shell: None,
+            execution: None,
             completion: None,
             message: String::new(),
             found: None,
-            quit: false,
             search: String::new(),
             search_forward: true,
-            clipboard: Clipboard::Text(String::new()),
             vi: ViInput::new(mode),
-            size: (80, 24),
-            preferred_shell_rows: None,
         }
     }
 
-    pub fn handle(&mut self, event: Event, page: usize) {
-        if let Event::Resize(width, height) = event {
-            self.resize((width, height));
-            return;
-        }
-        if let Event::Key(k) = event {
-            if k.kind != KeyEventKind::Release
-                && matches!(self.panel, Panel::Editing | Panel::Execution(_))
-            {
-                match (k.modifiers, k.code) {
-                    (KeyModifiers::CONTROL, KeyCode::Char('t')) => {
-                        self.toggle_shell();
-                        return;
-                    }
-                    (KeyModifiers::CONTROL, KeyCode::Char('g'))
-                        if self.visible_shell().is_some() =>
-                    {
-                        self.focus_shell(!self.shell_focused());
-                        return;
-                    }
-                    (KeyModifiers::ALT, KeyCode::Up | KeyCode::Down)
-                        if self.visible_shell().is_some() =>
-                    {
-                        let rows = self.shell_height(self.size.1);
-                        let delta = if k.code == KeyCode::Up { 1 } else { -1 };
-                        self.set_shell_height(rows.saturating_add_signed(delta));
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some(shell) = self.shell.as_mut().filter(|s| s.pane == ShellPane::Focused) {
-            match event {
-                Event::Key(k) if k.kind != KeyEventKind::Release => shell.key(k),
-                Event::Paste(s) => shell.paste(&s),
-                _ => {}
-            }
-            return;
-        }
-        let revision = self.buffer.revision;
-        match event {
-            Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k, page),
-            Event::Paste(text) => {
-                self.buffer.end_typing();
-                self.vi.reset(self.mode);
-                self.completion = None;
-                match &mut self.panel {
-                    Panel::Editing if self.mode.vi_command() => self.message.clear(),
-                    Panel::Prompt(input) => input.insert(&text),
-                    Panel::Editing => {
-                        self.message.clear();
-                        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                        self.buffer
-                            .insert(&text.replace('\n', self.buffer.newline()));
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        if self.buffer.revision != revision {
-            self.syntax.refresh(self.buffer.text());
-            self.found = None;
-        }
-        if self.mode == Mode::ViNormal {
-            self.buffer.clamp_vi();
-        }
+    pub fn dirty(&self) -> bool {
+        self.file.dirty(self.buffer.text())
     }
 
-    pub fn visible_shell(&self) -> Option<&Shell> {
-        self.shell
-            .as_ref()
-            .filter(|s| s.pane != ShellPane::Hidden && !matches!(self.panel, Panel::Help))
-    }
-
-    pub fn shell_focused(&self) -> bool {
-        self.shell
-            .as_ref()
-            .is_some_and(|s| s.pane == ShellPane::Focused)
-    }
-
-    pub fn focus_shell(&mut self, focused: bool) {
-        let Some(shell) = &mut self.shell else { return };
-        let target = if focused {
-            ShellPane::Focused
-        } else {
-            ShellPane::Unfocused
-        };
-        if shell.pane != ShellPane::Hidden && shell.pane != target {
-            shell.pane = target;
-            self.reset_pending_input();
-        }
-    }
-
-    pub fn select_source(&mut self, anchor: usize, head: usize) {
-        self.focus_shell(false);
-        self.finish_visual(false);
-        self.reset_pending_input();
-        self.found = None;
-        self.buffer.go(anchor, false);
-        if head != anchor {
-            self.buffer.go(head, true);
-        }
-        if self.mode == Mode::ViNormal {
-            self.buffer.clamp_vi();
-        }
-    }
-
-    pub fn copy_terminal_text(&mut self, text: String) {
-        self.clipboard = Clipboard::TerminalOutput(text);
-        self.message = "Terminal selection copied".into();
-    }
-
-    pub fn shell_height(&self, window_height: u16) -> usize {
-        shell::pane_height(
-            usize::from(window_height.saturating_sub(2)),
-            self.preferred_shell_rows,
-        )
-    }
-
-    pub fn preferred_shell_rows(&self) -> Option<usize> {
-        self.preferred_shell_rows
-    }
-
-    pub fn set_shell_height(&mut self, requested: usize) {
-        let body = usize::from(self.size.1.saturating_sub(2));
-        let rows = shell::pane_height(body, Some(requested));
-        if rows != self.shell_height(self.size.1) {
-            self.set_shell_preference(Some(rows));
-        }
-    }
-
-    pub fn set_shell_preference(&mut self, preferred: Option<usize>) {
-        if self.preferred_shell_rows != preferred {
-            self.preferred_shell_rows = preferred;
-            self.resize(self.size);
-        }
-    }
-
-    fn shell_content_size(&self) -> (u16, u16) {
-        (
-            self.size.0,
-            self.shell_height(self.size.1).saturating_sub(1) as u16,
-        )
-    }
-
-    pub fn resize(&mut self, size: (u16, u16)) {
-        self.size = size;
-        let content_size = self.shell_content_size();
-        if let Some(shell) = &mut self.shell {
-            if let Err(e) = shell.resize(content_size) {
-                self.shell = None;
-                self.message = format!("Terminal resize failed: {e}");
-            }
-        }
+    pub fn visible_execution(&self) -> Option<&Execution> {
+        self.execution
+            .as_deref()
+            .filter(|_| matches!(self.panel, Panel::Editing))
     }
 
     fn reset_pending_input(&mut self) {
@@ -359,94 +234,44 @@ impl Editor {
         self.message.clear();
     }
 
-    fn toggle_shell(&mut self) {
-        self.reset_pending_input();
-        if let Some(shell) = &mut self.shell {
-            shell.pane = if shell.pane == ShellPane::Hidden {
-                ShellPane::Focused
-            } else {
-                ShellPane::Hidden
-            };
+    pub fn set_split(&mut self, open: bool) {
+        if open == self.buffer.split_side().is_some() {
             return;
         }
-        let directory = self
-            .file
-            .path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| Path::new("."));
-        match Shell::open(directory, self.shell_content_size()) {
-            Ok(shell) => self.shell = Some(shell),
-            Err(e) => self.message = format!("Could not open terminal: {e}"),
+        if open {
+            self.finish_visual(true);
+            self.buffer.open_split();
+        } else {
+            self.buffer.close_split();
         }
+        self.reset_pending_input();
     }
 
-    pub fn poll_shell(&mut self) -> bool {
-        let visible = self.visible_shell().is_some();
-        let Some(shell) = &mut self.shell else {
-            return false;
-        };
-        let notice = match shell.poll() {
-            Ok((changed, None)) => return visible && changed,
-            Ok((_, Some(status))) => format!("Terminal closed ({status})"),
-            Err(e) => format!("Terminal I/O failed: {e}"),
-        };
-        self.shell = None;
-        if visible {
-            self.message = notice;
+    pub fn focus_pane(&mut self, side: Side) {
+        if self.buffer.split_side() == Some(side.other()) {
+            self.finish_visual(true);
+            self.buffer.focus_side(side);
+            if self.mode == Mode::ViNormal {
+                self.buffer.clamp_vi();
+            }
+            self.reset_pending_input();
+            self.found = None;
         }
-        visible
     }
 
     fn prompt(&mut self, kind: PromptKind, value: String) {
-        self.panel = Panel::Prompt(Input {
+        self.panel = Panel::Prompt(
             kind,
-            cursor: value.len(),
-            value,
-        });
-    }
-
-    fn request(&mut self, action: Action) {
-        if self.file.dirty(self.buffer.text()) {
-            self.panel = Panel::Confirm(action);
-        } else {
-            self.finish(action);
-        }
-    }
-
-    fn finish(&mut self, action: Action) {
-        match action {
-            Action::Quit => self.quit = true,
-            Action::Open(path) => match ScriptFile::open(path.clone()) {
-                Ok(file) => {
-                    self.buffer = Buffer::new(file.original.clone().unwrap_or_default());
-                    self.finish_visual(false);
-                    self.vi = ViInput::new(self.mode);
-                    self.syntax.refresh(self.buffer.text());
-                    self.file = file;
-                    self.found = None;
-                    self.message = format!("Opened {}", path.display());
-                }
-                Err(e) => self.message = format!("Open {}: {e}", path.display()),
+            Input {
+                cursor: value.len(),
+                value,
             },
-        }
+        );
     }
 
-    fn save(&mut self, path: Option<PathBuf>, then: Option<Action>) {
-        let Some(path) = path.or_else(|| self.file.path.clone()) else {
-            self.prompt(PromptKind::SaveAs(then), String::new());
-            return;
-        };
-        match self.file.save(path.clone(), self.buffer.text()) {
-            Ok(()) => {
-                self.message = format!("Saved {}", path.display());
-                if let Some(action) = then {
-                    self.finish(action)
-                }
-            }
-            Err(e) => self.message = format!("Save {}: {e}", path.display()),
-        }
+    fn browse(&mut self, purpose: BrowserPurpose) {
+        self.reset_pending_input();
+        self.panel = Panel::Browser(FileBrowser::new(self.file.path.as_deref(), purpose));
     }
 
     fn search(&mut self, forward: bool, include_cursor: bool, count: usize) {
@@ -518,27 +343,9 @@ impl Editor {
             self.file.path.as_deref(),
             &self.buffer.breakpoints,
         ) {
-            Ok(run) => self.panel = Panel::Execution(Box::new(run)),
+            Ok(run) => self.execution = Some(Box::new(run)),
             Err(e) => self.message = format!("Could not start {}: {e}", kind.name()),
         }
-    }
-
-    pub fn execution_active(&self) -> bool {
-        matches!(&self.panel, Panel::Execution(run) if run.active())
-    }
-
-    pub fn poll_execution(&mut self) -> bool {
-        let Panel::Execution(run) = &mut self.panel else {
-            return false;
-        };
-        let was_positioned = run.location().is_some();
-        let changed = run.poll(&self.buffer.breakpoints);
-        if changed && !was_positioned {
-            if let Some(at) = run.entry_location() {
-                self.buffer.go_to_source(at.line, at.column);
-            }
-        }
-        changed
     }
 
     fn breakpoint(&mut self) {
@@ -555,11 +362,6 @@ impl Editor {
         let page = execution::pane_height(body).saturating_sub(1).max(1);
         let limit = run.rows().saturating_sub(page);
         match key.code {
-            KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                drop(run);
-                self.request(Action::Quit);
-                return;
-            }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => run.stop(),
             KeyCode::Char(_) if !printable(key) => {}
             KeyCode::Esc if !run.active() => return,
@@ -594,69 +396,7 @@ impl Editor {
             KeyCode::Right => run.pan_right(page),
             _ => {}
         }
-        self.panel = Panel::Execution(run);
-    }
-
-    fn submit(&mut self, input: Input) {
-        match input.kind {
-            PromptKind::Find { forward } => {
-                if !input.value.is_empty() {
-                    self.search = input.value
-                }
-                self.search_forward = forward;
-                self.search(forward, true, 1);
-            }
-            PromptKind::Command => self.command(input.value.trim()),
-            PromptKind::ReplaceFind => {
-                if input.value.is_empty() {
-                    self.message = "Enter the text to replace".into();
-                } else {
-                    self.prompt(PromptKind::ReplaceWith(input.value), String::new());
-                }
-            }
-            PromptKind::ReplaceWith(needle) => {
-                let source = self.buffer.text();
-                let count = source.matches(&needle).count();
-                if let Some(at) = source.find(&needle) {
-                    let result = source.replace(&needle, &input.value);
-                    self.buffer
-                        .replace(0..source.len(), &result, at + input.value.len());
-                }
-                self.message = format!("Replaced {count} matches");
-            }
-            PromptKind::Open if !input.value.is_empty() => {
-                self.request(Action::Open(input.value.into()))
-            }
-            PromptKind::SaveAs(then) if !input.value.is_empty() => {
-                self.save(Some(input.value.into()), then)
-            }
-            _ => self.message = "A file name is required".into(),
-        }
-    }
-
-    fn command(&mut self, input: &str) {
-        let (cmd, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let arg = arg.trim_start();
-        match (cmd, arg) {
-            ("w", "") => self.save(None, None),
-            ("w", path) => self.save(Some(path.into()), None),
-            ("q", "") => self.request(Action::Quit),
-            ("q!", "") => self.quit = true,
-            ("wq", "") => self.save(None, Some(Action::Quit)),
-            ("e", "") => self.prompt(PromptKind::Open, String::new()),
-            ("e", path) => self.request(Action::Open(path.into())),
-            ("format", "") => self.format(),
-            ("check", "") => self.check_syntax(),
-            ("comment", "") => self.buffer.comment_lines(LineComment::Add),
-            ("uncomment", "") => self.buffer.comment_lines(LineComment::Remove),
-            ("terminal", "") => self.toggle_shell(),
-            ("run", "") => self.launch(Kind::Run),
-            ("debug", "") => self.launch(Kind::Debug),
-            ("break", "") => self.breakpoint(),
-            ("help", "") => self.panel = Panel::Help,
-            ("", "") => {}
-            _ => self.message = format!("Unknown command: {input}"),
-        }
+        self.execution = Some(run);
     }
 
     fn complete(&mut self, indent: bool) {
@@ -688,9 +428,409 @@ impl Editor {
         let end = c.range.start + word.len();
         self.buffer.replace(c.range, word, end);
     }
+}
+
+impl Editor {
+    pub fn new(file: ScriptFile, mode: Mode) -> Self {
+        Self {
+            tabs: vec![Document::new(file, mode)],
+            active: 0,
+            diff: None,
+            shell: None,
+            quit: false,
+            clipboard: Clipboard::Text(String::new()),
+            size: (80, 24),
+            preferred_shell_rows: None,
+        }
+    }
+
+    pub fn handle(&mut self, event: Event, page: usize) {
+        if let Event::Resize(width, height) = event {
+            self.resize((width, height));
+            return;
+        }
+        if self.diff.is_some() {
+            self.handle_diff(event, page.max(1));
+            return;
+        }
+        if let Event::Key(k) = event {
+            if k.kind != KeyEventKind::Release && matches!(self.panel, Panel::Editing) {
+                match (k.modifiers, k.code) {
+                    // Traditional terminals encode Ctrl+backslash as Ctrl+4 (0x1c).
+                    (KeyModifiers::CONTROL, KeyCode::Char('\\' | '4')) if !self.shell_focused() => {
+                        let open = self.buffer.split_side().is_none();
+                        self.set_split(open);
+                        return;
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('l')) if !self.shell_focused() => {
+                        if let Some(side) = self.buffer.split_side() {
+                            self.focus_pane(side.other());
+                            return;
+                        }
+                    }
+                    (mods, KeyCode::Left | KeyCode::Right)
+                        if mods == KeyModifiers::ALT && !self.shell_focused() =>
+                    {
+                        self.cycle_tab(k.code == KeyCode::Right);
+                        return;
+                    }
+                    (mods, KeyCode::Tab | KeyCode::BackTab)
+                        if mods.contains(KeyModifiers::CONTROL) && !self.shell_focused() =>
+                    {
+                        self.cycle_tab(
+                            k.code == KeyCode::Tab && !mods.contains(KeyModifiers::SHIFT),
+                        );
+                        return;
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char(c @ ('n' | 'o' | 'w' | 'q' | 'd')))
+                        if !self.shell_focused() =>
+                    {
+                        match c {
+                            'n' => self.new_tab(),
+                            'o' => self.browse(BrowserPurpose::Open),
+                            'w' => self.close_tab(),
+                            'd' => self.start_diff(),
+                            _ => self.quit_all(),
+                        }
+                        return;
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('t')) => {
+                        self.toggle_shell();
+                        return;
+                    }
+                    (KeyModifiers::CONTROL, KeyCode::Char('g'))
+                        if self.visible_shell().is_some() =>
+                    {
+                        self.focus_shell(!self.shell_focused());
+                        return;
+                    }
+                    (KeyModifiers::ALT, KeyCode::Up | KeyCode::Down)
+                        if self.visible_shell().is_some() =>
+                    {
+                        let rows = self.shell_height(self.size.1);
+                        let delta = if k.code == KeyCode::Up { 1 } else { -1 };
+                        self.set_shell_height(rows.saturating_add_signed(delta));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(shell) = self.shell.as_mut().filter(|s| s.pane == ShellPane::Focused) {
+            match event {
+                Event::Key(k) if k.kind != KeyEventKind::Release => shell.key(k),
+                Event::Paste(s) => shell.paste(&s),
+                _ => {}
+            }
+            return;
+        }
+        let tab = (self.active, self.tabs.len());
+        let revision = self.buffer.revision;
+        match event {
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k, page),
+            Event::Paste(text) => {
+                let doc = &mut self.tabs[self.active];
+                doc.buffer.end_typing();
+                doc.vi.reset(doc.mode);
+                doc.completion = None;
+                match &mut doc.panel {
+                    Panel::Editing if doc.execution.is_some() => {}
+                    Panel::Editing if doc.mode.vi_command() => doc.message.clear(),
+                    Panel::Prompt(_, input) => input.insert(&text),
+                    Panel::Browser(browser) => {
+                        doc.message.clear();
+                        browser.input.insert(&text);
+                    }
+                    Panel::Editing => {
+                        doc.message.clear();
+                        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                        doc.buffer.insert(&text.replace('\n', doc.buffer.newline()));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if tab == (self.active, self.tabs.len()) && self.buffer.revision != revision {
+            let doc = &mut self.tabs[self.active];
+            doc.syntax.refresh(doc.buffer.text());
+            self.found = None;
+        }
+        if self.mode == Mode::ViNormal {
+            self.buffer.clamp_vi();
+        }
+    }
+
+    pub fn visible_shell(&self) -> Option<&Shell> {
+        self.shell.as_ref().filter(|s| {
+            s.pane != ShellPane::Hidden
+                && self.diff.is_none()
+                && !matches!(self.panel, Panel::Help | Panel::Browser(_))
+        })
+    }
+
+    pub fn shell_focused(&self) -> bool {
+        self.shell
+            .as_ref()
+            .is_some_and(|s| s.pane == ShellPane::Focused)
+    }
+
+    pub fn focus_shell(&mut self, focused: bool) {
+        let Some(shell) = &mut self.shell else { return };
+        let target = if focused {
+            ShellPane::Focused
+        } else {
+            ShellPane::Unfocused
+        };
+        if shell.pane != ShellPane::Hidden && shell.pane != target {
+            shell.pane = target;
+            self.reset_pending_input();
+        }
+    }
+
+    pub fn select_source(&mut self, anchor: usize, head: usize) {
+        self.focus_shell(false);
+        self.finish_visual(false);
+        self.reset_pending_input();
+        self.found = None;
+        self.buffer.go(anchor, false);
+        if head != anchor {
+            self.buffer.go(head, true);
+        }
+        if self.mode == Mode::ViNormal {
+            self.buffer.clamp_vi();
+        }
+    }
+
+    pub fn copy_terminal_text(&mut self, text: String) {
+        self.clipboard = Clipboard::TerminalOutput(text);
+        self.message = "Terminal selection copied".into();
+    }
+
+    pub fn shell_height(&self, window_height: u16) -> usize {
+        shell::pane_height(self.body_rows(window_height), self.preferred_shell_rows)
+    }
+
+    pub fn preferred_shell_rows(&self) -> Option<usize> {
+        self.preferred_shell_rows
+    }
+
+    pub fn set_shell_height(&mut self, requested: usize) {
+        let body = self.body_rows(self.size.1);
+        let rows = shell::pane_height(body, Some(requested));
+        if rows != self.shell_height(self.size.1) {
+            self.set_shell_preference(Some(rows));
+        }
+    }
+
+    pub fn set_shell_preference(&mut self, preferred: Option<usize>) {
+        if self.preferred_shell_rows != preferred {
+            self.preferred_shell_rows = preferred;
+            self.resize(self.size);
+        }
+    }
+
+    fn shell_content_size(&self) -> (u16, u16) {
+        (
+            self.size.0,
+            self.shell_height(self.size.1).saturating_sub(1) as u16,
+        )
+    }
+
+    pub fn resize(&mut self, size: (u16, u16)) {
+        self.size = size;
+        if let Some(diff) = &mut self.diff {
+            diff.fit(Diff::page(size.1));
+            diff.pan(0, size.0);
+        }
+        let content_size = self.shell_content_size();
+        if let Some(shell) = &mut self.shell {
+            if let Err(e) = shell.resize(content_size) {
+                self.shell = None;
+                self.message = format!("Terminal resize failed: {e}");
+            }
+        }
+    }
+
+    fn toggle_shell(&mut self) {
+        self.reset_pending_input();
+        if let Some(shell) = &mut self.shell {
+            shell.pane = if shell.pane == ShellPane::Hidden {
+                ShellPane::Focused
+            } else {
+                ShellPane::Hidden
+            };
+            return;
+        }
+        let directory = self
+            .file
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| Path::new("."));
+        match Shell::open(directory, self.shell_content_size()) {
+            Ok(shell) => self.shell = Some(shell),
+            Err(e) => self.message = format!("Could not open terminal: {e}"),
+        }
+    }
+
+    pub fn poll_shell(&mut self) -> bool {
+        let visible = self.visible_shell().is_some();
+        let Some(shell) = &mut self.shell else {
+            return false;
+        };
+        let notice = match shell.poll() {
+            Ok((changed, None)) => return visible && changed,
+            Ok((_, Some(status))) => format!("Terminal closed ({status})"),
+            Err(e) => format!("Terminal I/O failed: {e}"),
+        };
+        self.shell = None;
+        if visible {
+            self.message = notice;
+        }
+        visible
+    }
+
+    pub fn open_browser_entry(&mut self, include_marked: bool) {
+        self.message.clear();
+        if let Panel::Browser(browser) = &mut self.panel {
+            if let Some(selection) = browser.activate(include_marked) {
+                let result = match selection {
+                    browser::Selection::Open(paths, must_exist) => {
+                        self.open_paths(paths, must_exist)
+                    }
+                    browser::Selection::Compare(path) => self.compare_path(path),
+                };
+                if let Err(error) = result {
+                    self.message = error.to_string();
+                }
+            }
+        }
+    }
+
+    fn save(&mut self, path: Option<PathBuf>, then: Option<Action>) {
+        let Some(path) = path.or_else(|| self.file.path.clone()) else {
+            self.prompt(PromptKind::SaveAs(then), String::new());
+            return;
+        };
+        let result = self.check_save_path(&path).and_then(|()| {
+            let doc = &mut self.tabs[self.active];
+            doc.file.save(path.clone(), doc.buffer.text())
+        });
+        match result {
+            Ok(()) => {
+                self.message = format!("Saved {}", path.display());
+                if let Some(action) = then {
+                    self.finish(action)
+                }
+            }
+            Err(e) => self.message = format!("Save {}: {e}", path.display()),
+        }
+    }
+
+    pub fn execution_active(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|doc| doc.execution.as_ref().is_some_and(|run| run.active()))
+    }
+
+    pub fn poll_execution(&mut self) -> bool {
+        let mut redraw = false;
+        for (index, doc) in self.tabs.iter_mut().enumerate() {
+            let Some(run) = &mut doc.execution else {
+                continue;
+            };
+            let was_positioned = run.location().is_some();
+            if run.poll(&doc.buffer.breakpoints) {
+                if !was_positioned {
+                    if let Some(at) = run.entry_location() {
+                        doc.buffer.go_to_source(at.line, at.column);
+                    }
+                }
+                redraw |= index == self.active && self.diff.is_none();
+            }
+        }
+        redraw
+    }
+
+    fn submit(&mut self, kind: PromptKind, input: Input) {
+        match kind {
+            PromptKind::Find { forward } => {
+                if !input.value.is_empty() {
+                    self.search = input.value
+                }
+                self.search_forward = forward;
+                self.search(forward, true, 1);
+            }
+            PromptKind::Command => self.command(input.value.trim()),
+            PromptKind::ReplaceFind => {
+                if input.value.is_empty() {
+                    self.message = "Enter the text to replace".into();
+                } else {
+                    self.prompt(PromptKind::ReplaceWith(input.value), String::new());
+                }
+            }
+            PromptKind::ReplaceWith(needle) => {
+                let source = self.buffer.text();
+                let count = source.matches(&needle).count();
+                let len = source.len();
+                if let Some(at) = source.find(&needle) {
+                    let result = source.replace(&needle, &input.value);
+                    self.buffer.replace(0..len, &result, at + input.value.len());
+                }
+                self.message = format!("Replaced {count} matches");
+            }
+            PromptKind::SaveAs(then) if !input.value.is_empty() => {
+                self.save(Some(input.value.into()), then)
+            }
+            _ => self.message = "A file name is required".into(),
+        }
+    }
+
+    fn command(&mut self, input: &str) {
+        let (cmd, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+        let arg = arg.trim_start();
+        match (cmd, arg) {
+            ("w", "") => self.save(None, None),
+            ("w", path) => self.save(Some(path.into()), None),
+            ("q", "") => self.close_tab(),
+            ("q!", "") => self.finish(Action::Close),
+            ("wq", "") => self.save(None, Some(Action::Close)),
+            ("e", "") => self.browse(BrowserPurpose::Open),
+            ("e", path) => {
+                if let Err(error) = self.open_paths(vec![path.into()], false) {
+                    self.message = error.to_string();
+                }
+            }
+            ("tabn" | "tabnext", "") => self.cycle_tab(true),
+            ("tabp" | "tabprevious", "") => self.cycle_tab(false),
+            ("tabnew", "") => self.new_tab(),
+            ("vsplit" | "vs", "") => self.set_split(true),
+            ("only", "") => self.set_split(false),
+            ("diff", "") => self.start_diff(),
+            ("diff", path) => {
+                if let Err(error) = self.compare_path(path.into()) {
+                    self.message = error.to_string();
+                }
+            }
+            ("format", "") => self.format(),
+            ("check", "") => self.check_syntax(),
+            ("comment", "") => self.buffer.comment_lines(LineComment::Add),
+            ("uncomment", "") => self.buffer.comment_lines(LineComment::Remove),
+            ("terminal", "") => self.toggle_shell(),
+            ("run", "") => self.launch(Kind::Run),
+            ("debug", "") => self.launch(Kind::Debug),
+            ("break", "") => self.breakpoint(),
+            ("help", "") => self.panel = Panel::Help,
+            ("", "") => {}
+            _ => self.message = format!("Unknown command: {input}"),
+        }
+    }
 
     fn copy(&mut self, cut: bool, count: usize) {
-        let b = &mut self.buffer;
+        let doc = &mut self.tabs[self.active];
+        let b = &mut doc.buffer;
         if let Some(range) = b.selection() {
             self.clipboard = Clipboard::Text(b.text()[range.clone()].to_owned());
             if cut {
@@ -712,7 +852,8 @@ impl Editor {
     }
 
     fn copy_lines(&mut self, row: usize, count: usize, op: Operator) {
-        let b = &mut self.buffer;
+        let doc = &mut self.tabs[self.active];
+        let b = &mut doc.buffer;
         let tail = b.rows() - 1;
         // From a real line, the empty row after a final EOL is a terminator.
         let limit = if row < tail && b.start(tail) == b.text().len() {
@@ -739,14 +880,14 @@ impl Editor {
             } else {
                 b.previous(start)..b.text().len()
             };
-            let cursor = if self.mode == Mode::ViNormal && row > 0 && range.end == b.text().len() {
+            let cursor = if doc.mode == Mode::ViNormal && row > 0 && range.end == b.text().len() {
                 b.start(row - 1)
             } else {
                 range.start
             };
             b.replace(range, "", cursor);
         }
-        self.message = if op == Operator::Yank {
+        doc.message = if op == Operator::Yank {
             "Copied"
         } else {
             "Cut"
@@ -755,17 +896,18 @@ impl Editor {
     }
 
     fn paste_clipboard(&mut self, count: usize, before: bool) {
-        let b = &mut self.buffer;
+        let doc = &mut self.tabs[self.active];
+        let b = &mut doc.buffer;
         let line_put = matches!(self.clipboard, Clipboard::Lines { .. }) && b.selection().is_none();
         let eol = match &self.clipboard {
-            Clipboard::Lines { separator, .. } if self.mode == Mode::ViNormal && b.rows() == 1 => {
+            Clipboard::Lines { separator, .. } if doc.mode == Mode::ViNormal && b.rows() == 1 => {
                 separator.as_str()
             }
             _ => b.newline(),
         };
         let mut value = match &self.clipboard {
             Clipboard::Text(s) if s.is_empty() => {
-                self.message = "Clipboard is empty".into();
+                doc.message = "Clipboard is empty".into();
                 return;
             }
             Clipboard::Lines { text, .. } if line_put && before => {
@@ -783,7 +925,7 @@ impl Editor {
                 .try_reserve_exact(value.len().saturating_mul(count))
                 .is_err()
             {
-                self.message = "Repeated paste is too large".into();
+                doc.message = "Repeated paste is too large".into();
                 return;
             }
             for _ in 0..count {
@@ -801,7 +943,7 @@ impl Editor {
             b.replace(at..at, &value, caret);
         } else {
             let vi_text =
-                self.mode == Mode::ViNormal && !matches!(self.clipboard, Clipboard::Lines { .. });
+                doc.mode == Mode::ViNormal && !matches!(self.clipboard, Clipboard::Lines { .. });
             let range = if vi_text && !before && b.selection().is_none() {
                 let at = b.next(b.cursor()).min(b.end(b.row()));
                 at..at
@@ -823,8 +965,22 @@ impl Editor {
             self.buffer.end_typing();
         }
         match mem::replace(&mut self.panel, Panel::Editing) {
-            Panel::Execution(run) => return self.execution_key(run, k, page),
             Panel::Help => return,
+            Panel::Browser(mut browser) => {
+                self.message.clear();
+                match k.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        self.panel = Panel::Browser(browser);
+                        self.open_browser_entry(true);
+                    }
+                    _ => {
+                        browser.key(k, page.saturating_sub(1).max(1));
+                        self.panel = Panel::Browser(browser);
+                    }
+                }
+                return;
+            }
             Panel::Confirm(action) => {
                 match k.code {
                     KeyCode::Char('s' | 'S') => self.save(None, Some(action)),
@@ -834,18 +990,22 @@ impl Editor {
                 }
                 return;
             }
-            Panel::Prompt(mut input) => {
+            Panel::Prompt(kind, mut input) => {
                 match k.code {
                     KeyCode::Esc => {}
-                    KeyCode::Enter => self.submit(input),
+                    KeyCode::Enter => self.submit(kind, input),
                     _ => {
                         input.edit(k);
-                        self.panel = Panel::Prompt(input);
+                        self.panel = Panel::Prompt(kind, input);
                     }
                 }
                 return;
             }
-            Panel::Editing => {}
+            Panel::Editing => {
+                if let Some(run) = self.execution.take() {
+                    return self.execution_key(run, k, page);
+                }
+            }
         }
         self.message.clear();
         self.found = None;
@@ -870,47 +1030,47 @@ impl Editor {
             return;
         }
         if ctrl {
+            let doc = &mut self.tabs[self.active];
             match k.code {
                 KeyCode::Char('s') => self.save(None, None),
-                KeyCode::Char('o') => self.prompt(PromptKind::Open, String::new()),
-                KeyCode::Char('q') => self.request(Action::Quit),
                 KeyCode::Char('f') => {
                     self.prompt(PromptKind::Find { forward: true }, String::new())
                 }
                 KeyCode::Char('k') => self.check_syntax(),
                 // Legacy terminals send Ctrl+/ as 0x1f, which crossterm decodes as Ctrl+7.
-                KeyCode::Char('/' | '_' | '7') => self.buffer.comment_lines(LineComment::Toggle),
+                KeyCode::Char('/' | '_' | '7') => doc.buffer.comment_lines(LineComment::Toggle),
                 KeyCode::Char('h') => self.prompt(PromptKind::ReplaceFind, String::new()),
-                KeyCode::Char('z') => self.buffer.undo(1),
-                KeyCode::Char('y' | 'r') => self.buffer.redo(1),
+                KeyCode::Char('z') => doc.buffer.undo(1),
+                KeyCode::Char('y' | 'r') => doc.buffer.redo(1),
                 KeyCode::Char('c') => self.copy(false, 1),
                 KeyCode::Char('x') => self.copy(true, 1),
                 KeyCode::Char('v') => self.paste_clipboard(1, false),
-                KeyCode::Char('a') if self.mode != Mode::ViNormal => {
-                    self.buffer.go(0, false);
-                    self.buffer.go(self.buffer.text().len(), true);
+                KeyCode::Char('a') if doc.mode != Mode::ViNormal => {
+                    doc.buffer.go(0, false);
+                    doc.buffer.go(doc.buffer.text().len(), true);
                 }
-                KeyCode::Char(' ' | '@') | KeyCode::Null if self.mode != Mode::ViNormal => {
+                KeyCode::Char(' ' | '@') | KeyCode::Null if doc.mode != Mode::ViNormal => {
                     self.complete(false)
                 }
-                KeyCode::Home => self.buffer.go(0, shift),
-                KeyCode::End => self.buffer.go(self.buffer.text().len(), shift),
-                KeyCode::Left => self.buffer.go(self.buffer.word(false, 1), shift),
-                KeyCode::Right => self.buffer.go(self.buffer.word(true, 1), shift),
+                KeyCode::Home => doc.buffer.go(0, shift),
+                KeyCode::End => doc.buffer.go(doc.buffer.text().len(), shift),
+                KeyCode::Left => doc.buffer.go(doc.buffer.word(false, 1), shift),
+                KeyCode::Right => doc.buffer.go(doc.buffer.word(true, 1), shift),
                 _ => {}
             }
             return;
         }
-        let b = &mut self.buffer;
+        let doc = &mut self.tabs[self.active];
+        let b = &mut doc.buffer;
         match k.code {
             KeyCode::F(1) => self.panel = Panel::Help,
             KeyCode::F(2) => {
-                self.mode = if self.mode == Mode::Standard {
+                doc.mode = if doc.mode == Mode::Standard {
                     Mode::ViNormal
                 } else {
                     Mode::Standard
                 };
-                self.vi.reset(self.mode);
+                doc.vi.reset(doc.mode);
                 b.go(b.cursor(), false);
             }
             KeyCode::F(3) => self.search(!shift, false, 1),
@@ -932,11 +1092,11 @@ impl Editor {
             KeyCode::PageDown => b.vertical(page as isize, shift),
             KeyCode::Home => b.go(b.start(b.row()), shift),
             KeyCode::End => b.go(b.end(b.row()), shift),
-            KeyCode::Left | KeyCode::Right if self.mode != Mode::ViNormal => {
+            KeyCode::Left | KeyCode::Right if doc.mode != Mode::ViNormal => {
                 b.horizontal(k.code == KeyCode::Right, shift)
             }
             KeyCode::Esc => b.go(b.cursor(), false),
-            _ if self.mode == Mode::ViNormal => {}
+            _ if doc.mode == Mode::ViNormal => {}
             KeyCode::Tab if shift => b.indent_lines(true),
             KeyCode::Tab => self.complete(true),
             KeyCode::BackTab => b.indent_lines(true),

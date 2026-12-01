@@ -16,32 +16,32 @@ pub(super) fn word_class(g: &str, big: bool) -> u8 {
 
 impl Buffer {
     pub fn in_visual(&self) -> bool {
-        self.anchor.is_some_and(|a| a.inclusive)
+        self.view.anchor.is_some_and(|a| a.inclusive)
     }
 
     pub fn begin_visual(&mut self) {
-        let mut origin = self.cursor;
+        let mut origin = self.view.cursor;
         if let Some(r) = self.selection() {
             let last = self.previous(r.end);
-            if self.cursor == r.start {
+            if self.view.cursor == r.start {
                 origin = last;
             } else {
                 origin = r.start;
-                self.cursor = last;
+                self.view.cursor = last;
             }
         }
-        self.anchor = Some(Anchor {
+        self.view.anchor = Some(Anchor {
             at: origin,
             inclusive: true,
         });
     }
 
     pub fn leave_visual(&mut self, keep_selection: bool) {
-        let Some(anchor) = self.anchor.filter(|a| a.inclusive) else {
+        let Some(anchor) = self.view.anchor.filter(|a| a.inclusive) else {
             return;
         };
         let range = self.selection();
-        let head = self.cursor;
+        let head = self.view.cursor;
         self.go(head, false);
         if let Some(range) = range.filter(|_| keep_selection) {
             let (a, b) = if head < anchor.at {
@@ -55,15 +55,15 @@ impl Buffer {
     }
 
     pub fn swap_visual_ends(&mut self) {
-        if let Some(a) = &mut self.anchor {
-            std::mem::swap(&mut a.at, &mut self.cursor);
-            self.preferred_column = None;
+        if let Some(a) = &mut self.view.anchor {
+            std::mem::swap(&mut a.at, &mut self.view.cursor);
+            self.view.preferred_column = None;
         }
     }
 
     fn word_end(&self, from: usize, n: usize, big: bool) -> usize {
         let mut iter = self.text[from..].grapheme_indices(true).peekable();
-        let mut last = self.cursor;
+        let mut last = self.view.cursor;
         for _ in 0..n {
             while iter.next_if(|(_, g)| word_class(g, big) == 0).is_some() {}
             let Some((i, g)) = iter.next() else { break };
@@ -77,12 +77,12 @@ impl Buffer {
     }
 
     pub fn change_word_range(&self, count: usize, big: bool) -> Range<usize> {
-        let end = if self.text[self.cursor..].starts_with(char::is_whitespace) {
+        let end = if self.text[self.view.cursor..].starts_with(char::is_whitespace) {
             self.word_start(true, count, big)
         } else {
-            self.next(self.word_end(self.cursor, count, big))
+            self.next(self.word_end(self.view.cursor, count, big))
         };
-        self.cursor..end
+        self.view.cursor..end
     }
 
     pub fn vi_target(
@@ -118,7 +118,7 @@ impl Buffer {
                     self.word_start(direction == Forward, n, big)
                 } else {
                     // e/E advance at least one grapheme before looking for the word end.
-                    self.word_end(self.next(self.cursor), n, big)
+                    self.word_end(self.next(self.view.cursor), n, big)
                 }
             }
             MotionTarget::Find {
@@ -128,7 +128,7 @@ impl Buffer {
             } => {
                 let skip_adjacent = repeat_find && stop == FindStop::Before;
                 let at = if direction == Forward {
-                    let start = self.next(self.cursor).min(self.end(row));
+                    let start = self.next(self.view.cursor).min(self.end(row));
                     start
                         + self.text[start..self.end(row)]
                             .grapheme_indices(true)
@@ -137,13 +137,13 @@ impl Buffer {
                             .0
                 } else {
                     self.start(row)
-                        + self.text[self.start(row)..self.cursor]
+                        + self.text[self.start(row)..self.view.cursor]
                             .grapheme_indices(true)
                             .rev()
                             .filter(|(i, g)| {
                                 g.starts_with(ch)
                                     && !(skip_adjacent
-                                        && self.start(row) + i + g.len() == self.cursor)
+                                        && self.start(row) + i + g.len() == self.view.cursor)
                             })
                             .nth(n - 1)?
                             .0
@@ -166,7 +166,7 @@ impl Buffer {
         let pairs: &[(char, char)] = match object.object_type {
             Word | BigWord => {
                 let big = matches!(object.object_type, BigWord);
-                let at = self.cursor;
+                let at = self.view.cursor;
                 let first = self.text[at..].graphemes(true).next()?;
                 let class = word_class(first, big);
                 let span = |g: &&str| word_class(g, big) == class;
@@ -218,10 +218,10 @@ impl Buffer {
                     openings.push(at);
                 } else if c == right {
                     let Some(open) = openings.pop() else { continue };
-                    if at < self.cursor || (open > self.cursor && !object.check_next) {
+                    if at < self.view.cursor || (open > self.view.cursor && !object.check_next) {
                         continue;
                     }
-                    let rank = (open > self.cursor, open.abs_diff(self.cursor));
+                    let rank = (open > self.view.cursor, open.abs_diff(self.view.cursor));
                     if best.as_ref().is_none_or(|(key, _)| rank < *key) {
                         let range = if around {
                             open..at + c.len_utf8()

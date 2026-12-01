@@ -1,5 +1,6 @@
 mod buffer;
 mod clipboard;
+mod diff;
 mod editor;
 mod execution;
 mod file;
@@ -19,7 +20,6 @@ use crossterm::terminal::{
     self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use editor::{Editor, Mode};
-use file::ScriptFile;
 use std::ffi::OsString;
 use std::io::{self, BufWriter, IsTerminal};
 use std::path::PathBuf;
@@ -27,9 +27,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const HELP: &str = "flatcode — full-screen ProperTee editor
-Usage: flatcode [--vi | --standard] [--] [FILE]
+Usage: flatcode [--vi | --standard] [--split] [--] [FILE ...]
+       flatcode [--vi | --standard] --diff [--] LEFT RIGHT
 
-Open a UTF-8 script, or start an untitled buffer. A new path is created on save.
+Open UTF-8 scripts in separate tabs, or start an untitled buffer. A new path is created on save.
 Use --vi to start in vi normal mode, or --standard for direct text entry.
 The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
@@ -40,10 +41,18 @@ Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
 Mouse wheel scrolls the pane under the pointer
 In the editor, click to move the caret and drag or Shift+click to select
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
-Ctrl+O open    Ctrl+S save    Ctrl+F find    Ctrl+Q quit";
+Ctrl+O browse files (Tab marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
+Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
+Ctrl+\\ split / unsplit current file    Ctrl+L switch pane    Wheel scrolls each pane
+Ctrl+D compare files side by side    n/N next/previous change    Esc return";
+
+enum Files {
+    Tabs { paths: Vec<PathBuf>, split: bool },
+    Diff([PathBuf; 2]),
+}
 
 enum Args {
-    Edit(Mode, Option<PathBuf>),
+    Edit(Mode, Files),
     Help,
     Version,
 }
@@ -55,8 +64,10 @@ fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
         }
         _ => Mode::Standard,
     };
-    let mut path = None;
+    let mut paths = Vec::new();
     let mut options = true;
+    let mut diff = false;
+    let mut split = false;
     for arg in values {
         if options {
             match arg.to_str() {
@@ -72,17 +83,34 @@ fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
                     mode = Mode::Standard;
                     continue;
                 }
+                Some("--diff") => {
+                    diff = true;
+                    continue;
+                }
+                Some("--split") => {
+                    split = true;
+                    continue;
+                }
                 Some("--help" | "-h") => return Ok(Args::Help),
                 Some("--version" | "-V") => return Ok(Args::Version),
                 Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}")),
                 _ => {}
             }
         }
-        if path.replace(PathBuf::from(arg)).is_some() {
-            return Err("expected a single file path".into());
-        }
+        paths.push(PathBuf::from(arg));
     }
-    Ok(Args::Edit(mode, path))
+    let files = if diff && split {
+        return Err("choose one of --split and --diff".into());
+    } else if diff {
+        Files::Diff(
+            paths
+                .try_into()
+                .map_err(|_| "--diff requires two file paths")?,
+        )
+    } else {
+        Files::Tabs { paths, split }
+    };
+    Ok(Args::Edit(mode, files))
 }
 
 struct Terminal;
@@ -118,18 +146,20 @@ impl Drop for Terminal {
     }
 }
 
-fn run(mode: Mode, path: Option<PathBuf>) -> io::Result<()> {
+fn run(mode: Mode, files: Files) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(
             "interactive editing requires a terminal on stdin and stdout",
         ));
     }
-    let file = match path {
-        Some(p) => ScriptFile::open(p.clone())
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))?,
-        None => ScriptFile::default(),
+    let mut editor = match files {
+        Files::Tabs { paths, split } => {
+            let mut editor = Editor::from_paths(mode, paths)?;
+            editor.set_split(split);
+            editor
+        }
+        Files::Diff(paths) => Editor::from_diff_paths(mode, paths)?,
     };
-    let mut editor = Editor::new(file, mode);
     let _terminal = Terminal::enter()?;
     let mut output = BufWriter::new(io::stdout().lock());
     let mut view = screen::View::default();
@@ -144,7 +174,7 @@ fn run(mode: Mode, path: Option<PathBuf>) -> io::Result<()> {
         if redraw || update || current_size != size {
             size = current_size;
             editor.resize(size);
-            view.draw(&mut output, &editor, size, colors)?;
+            view.draw(&mut output, &mut editor, size, colors)?;
         }
         if (editor.execution_active() || editor.shell.is_some())
             && !event::poll(Duration::from_millis(30))?
@@ -174,8 +204,8 @@ fn main() -> ExitCode {
             propertee_core::VERSION,
             propertee_core::SPEC_VERSION
         ),
-        Ok(Args::Edit(mode, path)) => {
-            if let Err(e) = run(mode, path) {
+        Ok(Args::Edit(mode, files)) => {
+            if let Err(e) = run(mode, files) {
                 eprintln!("flatcode: {e}");
                 return ExitCode::FAILURE;
             }

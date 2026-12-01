@@ -4,6 +4,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 mod vi;
+mod views;
+pub use views::{BufferView, Side};
 
 pub const TAB_STOP: usize = 4;
 
@@ -68,9 +70,8 @@ struct Anchor {
 pub struct Buffer {
     text: String,
     starts: Vec<usize>,
-    cursor: usize,
-    anchor: Option<Anchor>,
-    preferred_column: Option<usize>,
+    pub view: BufferView,
+    split: Option<views::Split>,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     typing: bool,
@@ -83,9 +84,8 @@ impl Buffer {
         Self {
             starts: line_starts(&text),
             text,
-            cursor: 0,
-            anchor: None,
-            preferred_column: None,
+            view: BufferView::default(),
+            split: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
             typing: false,
@@ -99,7 +99,7 @@ impl Buffer {
     }
 
     pub fn cursor(&self) -> usize {
-        self.cursor
+        self.view.cursor
     }
 
     pub fn rows(&self) -> usize {
@@ -111,16 +111,20 @@ impl Buffer {
     }
 
     pub fn row(&self) -> usize {
-        self.row_at(self.cursor)
+        self.row_at(self.view.cursor)
     }
 
     pub fn start(&self, row: usize) -> usize {
         self.starts[row]
     }
 
-    pub fn line(&self, row: usize) -> &str {
+    pub fn line_with_ending(&self, row: usize) -> &str {
         let end = self.starts.get(row + 1).copied().unwrap_or(self.text.len());
-        self.text[self.start(row)..end].trim_end_matches(['\n', '\r'])
+        &self.text[self.start(row)..end]
+    }
+
+    pub fn line(&self, row: usize) -> &str {
+        self.line_with_ending(row).trim_end_matches(['\n', '\r'])
     }
 
     pub fn end(&self, row: usize) -> usize {
@@ -136,7 +140,11 @@ impl Buffer {
     }
 
     pub fn column(&self) -> usize {
-        display_width(&self.text[self.start(self.row())..self.cursor])
+        self.column_at(self.view.cursor)
+    }
+
+    pub fn column_at(&self, at: usize) -> usize {
+        display_width(&self.text[self.start(self.row_at(at))..at])
     }
 
     pub fn offset_at_column(&self, row: usize, column: usize) -> usize {
@@ -144,19 +152,16 @@ impl Buffer {
     }
 
     pub fn selection_anchor(&self) -> usize {
-        self.anchor.map_or(self.cursor, |a| a.at)
+        self.view.anchor.map_or(self.view.cursor, |a| a.at)
     }
 
     pub fn selection(&self) -> Option<Range<usize>> {
-        let a = self.anchor?;
-        let start = a.at.min(self.cursor);
-        let last = a.at.max(self.cursor);
-        let end = if a.inclusive { self.next(last) } else { last };
-        (start < end).then_some(start..end)
+        self.view.selection(self)
     }
 
     pub fn edit_range(&self) -> Range<usize> {
-        self.selection().unwrap_or(self.cursor..self.cursor)
+        self.selection()
+            .unwrap_or(self.view.cursor..self.view.cursor)
     }
 
     fn selected_rows(&self) -> RangeInclusive<usize> {
@@ -199,14 +204,14 @@ impl Buffer {
 
     pub fn go(&mut self, at: usize, select: bool) {
         self.typing = false;
-        self.anchor = select.then(|| {
-            self.anchor.unwrap_or(Anchor {
-                at: self.cursor,
+        self.view.anchor = select.then(|| {
+            self.view.anchor.unwrap_or(Anchor {
+                at: self.view.cursor,
                 inclusive: false,
             })
         });
-        self.cursor = self.boundary(at);
-        self.preferred_column = None;
+        self.view.cursor = self.boundary(at);
+        self.view.preferred_column = None;
     }
 
     // ProperTee reports one-based lines and zero-based Unicode character columns.
@@ -224,10 +229,10 @@ impl Buffer {
     }
 
     pub fn vertical(&mut self, delta: isize, select: bool) {
-        let column = self.preferred_column.unwrap_or_else(|| self.column());
+        let column = self.view.preferred_column.unwrap_or_else(|| self.column());
         let row = self.row().saturating_add_signed(delta).min(self.rows() - 1);
         self.go(self.offset_at_column(row, column), select);
-        self.preferred_column = Some(column);
+        self.view.preferred_column = Some(column);
     }
 
     pub fn horizontal(&mut self, right: bool, select: bool) {
@@ -239,19 +244,19 @@ impl Buffer {
                     range.start
                 }
             }
-            _ if right => self.next(self.cursor),
-            _ => self.previous(self.cursor),
+            _ if right => self.next(self.view.cursor),
+            _ => self.previous(self.view.cursor),
         };
         self.go(at, select);
     }
 
     pub fn clamp_vi(&mut self) {
         let row = self.row();
-        if self.cursor == self.end(row)
-            && self.cursor > self.start(row)
-            && (self.anchor.is_some_and(|a| a.inclusive) || self.selection().is_none())
+        if self.view.cursor == self.end(row)
+            && self.view.cursor > self.start(row)
+            && (self.view.anchor.is_some_and(|a| a.inclusive) || self.selection().is_none())
         {
-            self.cursor = self.previous(self.cursor);
+            self.view.cursor = self.previous(self.view.cursor);
         }
     }
 
@@ -259,13 +264,13 @@ impl Buffer {
         let row = self.row();
         if right {
             let end = self.end(row);
-            self.text[self.cursor..end]
+            self.text[self.view.cursor..end]
                 .grapheme_indices(true)
                 .nth(count)
-                .map_or(end, |(i, _)| self.cursor + i)
+                .map_or(end, |(i, _)| self.view.cursor + i)
         } else {
             let start = self.start(row);
-            self.text[start..self.cursor]
+            self.text[start..self.view.cursor]
                 .grapheme_indices(true)
                 .rev()
                 .nth(count - 1)
@@ -280,7 +285,9 @@ impl Buffer {
     fn word_start(&self, forward: bool, count: usize, big: bool) -> usize {
         let class = |g: &str| vi::word_class(g, big);
         if forward {
-            let mut iter = self.text[self.cursor..].grapheme_indices(true).peekable();
+            let mut iter = self.text[self.view.cursor..]
+                .grapheme_indices(true)
+                .peekable();
             for _ in 0..count {
                 let Some(&(_, first)) = iter.peek() else {
                     break;
@@ -290,13 +297,13 @@ impl Buffer {
                 while iter.next_if(|(_, g)| class(g) == 0).is_some() {}
             }
             iter.next()
-                .map_or(self.text.len(), |(i, _)| self.cursor + i)
+                .map_or(self.text.len(), |(i, _)| self.view.cursor + i)
         } else {
-            let mut iter = self.text[..self.cursor]
+            let mut iter = self.text[..self.view.cursor]
                 .grapheme_indices(true)
                 .rev()
                 .peekable();
-            let mut start = self.cursor;
+            let mut start = self.view.cursor;
             for _ in 0..count {
                 while iter.next_if(|(_, g)| class(g) == 0).is_some() {}
                 let Some((i, first)) = iter.next() else {
@@ -315,8 +322,15 @@ impl Buffer {
     fn splice(&mut self, range: Range<usize>, value: &str, cursor: usize) {
         let old_len = self.text.len();
         let first_row = self.row_at(range.start);
+        let tracked = self
+            .split
+            .as_ref()
+            .map(|_| views::changed_span(range.start, &self.text[range.clone()], value));
         self.text.replace_range(range.clone(), value);
         let old_starts = std::mem::replace(&mut self.starts, line_starts(&self.text));
+        if let Some((changed, inserted)) = tracked {
+            self.update_other_view(changed, inserted, &old_starts);
+        }
         if !self.breakpoints.is_empty() {
             let replacement_end = range.start + value.len();
             let last_row = self.row_at(replacement_end);
@@ -368,7 +382,7 @@ impl Buffer {
             start: range.start,
             removed: self.text[range.clone()].to_owned(),
             inserted: value.to_owned(),
-            before: self.cursor,
+            before: self.view.cursor,
             after: cursor,
         };
         self.splice(range, value, cursor);
@@ -392,7 +406,7 @@ impl Buffer {
         let last = *rows.end();
         let end = self.end(last);
         let mut value = String::new();
-        let mut cursor = self.cursor;
+        let mut cursor = self.view.cursor;
         for row in rows {
             let line = self.line(row);
             if outdent {
@@ -420,13 +434,13 @@ impl Buffer {
             }
         }
         let selection_end = start + value.len() + selected.end.saturating_sub(end);
-        let reverse = self.cursor == selected.start;
+        let reverse = self.view.cursor == selected.start;
         if !selected.is_empty() {
             cursor = if reverse { start } else { selection_end };
         }
         self.replace(start..end, &value, cursor);
         if !selected.is_empty() {
-            self.anchor = Some(Anchor {
+            self.view.anchor = Some(Anchor {
                 at: if reverse { selection_end } else { start },
                 inclusive: false,
             });
@@ -465,7 +479,7 @@ impl Buffer {
         };
         let mut copied = start;
         let mut replacement = String::new();
-        let mut cursor = self.cursor;
+        let mut cursor = self.view.cursor;
         let mut anchor = self.selection_anchor();
         let selected = anchor != cursor;
         for (at, removed) in edits {
@@ -483,7 +497,7 @@ impl Buffer {
         self.replace(start..copied, &replacement, cursor);
         if selected {
             let anchor = self.boundary(anchor);
-            self.anchor = (anchor != self.cursor).then_some(Anchor {
+            self.view.anchor = (anchor != self.view.cursor).then_some(Anchor {
                 at: anchor,
                 inclusive: false,
             });
@@ -525,9 +539,9 @@ impl Buffer {
     pub fn delete(&mut self, backward: bool) {
         let range = self.selection().unwrap_or_else(|| {
             if backward {
-                self.previous(self.cursor)..self.cursor
+                self.previous(self.view.cursor)..self.view.cursor
             } else {
-                self.cursor..self.next(self.cursor)
+                self.view.cursor..self.next(self.view.cursor)
             }
         });
         let after = range.start;

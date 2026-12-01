@@ -1,4 +1,4 @@
-use crate::buffer::Buffer;
+use crate::buffer::{Buffer, Side};
 use crate::editor::{Editor, Mode, Panel};
 use crate::execution::{Execution, State, Tab};
 use crate::file::ScriptFile;
@@ -628,7 +628,7 @@ fn counted_vi_search_wraps_in_both_directions() {
 }
 
 #[test]
-fn open_and_quit_wait_for_unsaved_edits_including_an_untitled_save() {
+fn closing_an_untitled_tab_can_save_as_and_a_failed_save_cancels_quit() {
     let dir = Scratch::new();
     let first = dir.path("first.tee");
     let second = dir.path("second.tee");
@@ -640,7 +640,13 @@ fn open_and_quit_wait_for_unsaved_edits_including_an_untitled_save() {
     key(&mut e, KeyCode::Esc);
     assert!(!e.quit);
     ctrl(&mut e, 'o');
+    assert!(
+        matches!(&e.panel, Panel::Browser(b) if b.directory == std::env::current_dir().unwrap())
+    );
     prompt_value(&mut e, &second);
+    assert_eq!(e.tabs().len(), 2);
+    modified(&mut e, KeyCode::Left, KeyModifiers::ALT);
+    ctrl(&mut e, 'w');
     typed(&mut e, "s");
     prompt_value(&mut e, &first);
     assert_eq!(fs::read_to_string(first).unwrap(), "한글");
@@ -652,6 +658,608 @@ fn open_and_quit_wait_for_unsaved_edits_including_an_untitled_save() {
     assert!(!e.quit);
     assert!(e.file.dirty(e.buffer.text()));
     assert_eq!(fs::read_to_string(second).unwrap(), "external");
+}
+
+#[test]
+fn file_browser_opens_another_tab_and_reuses_it_without_losing_edits() {
+    let dir = Scratch::new();
+    let current = dir.path("a.tee");
+    let nested = dir.path("하위 폴더");
+    fs::create_dir(&nested).unwrap();
+    fs::write(&current, "original").unwrap();
+    fs::write(nested.join("example.txt"), "new document").unwrap();
+    let mut e = Editor::new(ScriptFile::open(current.clone()).unwrap(), Mode::Standard);
+    paste(&mut e, "dirty ");
+    ctrl(&mut e, 'o');
+    let Panel::Browser(browser) = &e.panel else {
+        panic!("expected file browser")
+    };
+    assert_eq!(browser.directory, dir.0);
+    assert_eq!(browser.entries[browser.selected].name, "a.tee");
+    assert_eq!(browser.entries[1].name, "하위 폴더");
+    key(&mut e, KeyCode::Up);
+    key(&mut e, KeyCode::Enter);
+    assert!(matches!(&e.panel, Panel::Browser(b) if b.directory == nested));
+    key(&mut e, KeyCode::Backspace);
+    assert!(matches!(&e.panel, Panel::Browser(b) if b.entries[b.selected].name == "하위 폴더"));
+    key(&mut e, KeyCode::Enter);
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.buffer.text(), "new document");
+    assert_eq!(e.tabs().len(), 2);
+    assert_eq!(fs::read_to_string(&current).unwrap(), "original");
+    modified(&mut e, KeyCode::Left, KeyModifiers::ALT);
+    assert_eq!(e.buffer.text(), "dirty original");
+    assert_eq!(e.file.path.as_ref(), Some(&current));
+    ctrl(&mut e, 'o');
+    paste(&mut e, "하위 폴더/example.txt");
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.buffer.text(), "new document");
+    assert_eq!(e.tabs().len(), 2);
+    modified(&mut e, KeyCode::Left, KeyModifiers::ALT);
+    ctrl(&mut e, 's');
+    assert_eq!(fs::read_to_string(current).unwrap(), "dirty original");
+}
+
+#[test]
+fn file_browser_handles_unreadable_or_vanished_files_and_allows_a_new_typed_path() {
+    let dir = Scratch::new();
+    let current = dir.path("a.tee");
+    let target = dir.path("b.tee");
+    fs::write(&current, "original").unwrap();
+    fs::write(&target, [0xff]).unwrap();
+    let mut e = Editor::new(ScriptFile::open(current).unwrap(), Mode::ViNormal);
+    typed(&mut e, ":e");
+    key(&mut e, KeyCode::Enter);
+    key(&mut e, KeyCode::End);
+    key(&mut e, KeyCode::Enter);
+    assert!(matches!(&e.panel, Panel::Browser(_)));
+    assert!(e.message.contains("b.tee"));
+    key(&mut e, KeyCode::Esc);
+    typed(&mut e, "i!");
+    key(&mut e, KeyCode::Esc);
+    ctrl(&mut e, 'o');
+    key(&mut e, KeyCode::End);
+    fs::remove_file(&target).unwrap();
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.buffer.text(), "!original");
+    assert!(e.message.contains("no longer exists"));
+    typed(&mut e, "new name.tee");
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.tabs().len(), 2);
+    let new = dir.path("new name.tee");
+    assert_eq!(e.file.path.as_ref(), Some(&new));
+    assert!(e.buffer.text().is_empty() && !new.exists());
+}
+
+#[test]
+fn file_browser_finds_the_parent_after_opening_an_empty_directory_via_dot_dot() {
+    let dir = Scratch::new();
+    let empty = dir.path("empty");
+    fs::create_dir(&empty).unwrap();
+    let file = ScriptFile::open(empty.join("../empty/draft.tee")).unwrap();
+    let mut e = Editor::new(file, Mode::Standard);
+    ctrl(&mut e, 'o');
+    assert!(
+        matches!(&e.panel, Panel::Browser(b) if b.entries.len() == 1 && b.entries[0].name == "..")
+    );
+    key(&mut e, KeyCode::Enter);
+    assert!(
+        matches!(&e.panel, Panel::Browser(b) if b.directory == dir.0.canonicalize().unwrap()
+        && b.entries[b.selected].name == "empty")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_browser_preserves_native_names_and_the_route_through_a_directory_symlink() {
+    use std::ffi::OsStr;
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let dir = Scratch::new();
+    let target = dir.path("nested");
+    let link = dir.path("link");
+    fs::create_dir(&target).unwrap();
+    symlink(&target, &link).unwrap();
+    let name = if cfg!(target_os = "linux") {
+        OsStr::from_bytes(b"script-\xff.tee")
+    } else {
+        OsStr::new("작업 파일.tee")
+    };
+    fs::write(target.join(name), "return 7").unwrap();
+    let mut e = Editor::new(
+        ScriptFile::open(dir.path("draft.tee")).unwrap(),
+        Mode::ViInsert,
+    );
+    ctrl(&mut e, 'o');
+    key(&mut e, KeyCode::Enter);
+    assert!(matches!(&e.panel, Panel::Browser(b) if b.directory == link));
+    key(&mut e, KeyCode::Left);
+    key(&mut e, KeyCode::Enter);
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.file.path.as_deref(), Some(link.join(name).as_path()));
+    assert_eq!(e.buffer.text(), "return 7");
+}
+
+#[test]
+fn tabs_keep_selection_undo_and_breakpoints_and_share_the_clipboard() {
+    let dir = Scratch::new();
+    let a = dir.path("a.tee");
+    let b = dir.path("b.tee");
+    fs::write(&a, "one\ntwo").unwrap();
+    fs::write(&b, "B").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![a.clone(), b.clone(), a]).unwrap();
+    assert_eq!((e.tabs().len(), e.active_tab()), (2, 0));
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::End);
+    typed(&mut e, "!");
+    key(&mut e, KeyCode::F(9));
+    modified(&mut e, KeyCode::Home, KeyModifiers::SHIFT);
+    ctrl(&mut e, 'c');
+    let cursor = e.buffer.cursor();
+    let selection = e.buffer.selection();
+    modified(&mut e, KeyCode::Tab, KeyModifiers::CONTROL);
+    assert!(e.buffer.breakpoints.is_empty());
+    ctrl(&mut e, 'v');
+    assert_eq!(e.buffer.text(), "two!B");
+    ctrl(&mut e, 's');
+    modified(
+        &mut e,
+        KeyCode::BackTab,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert_eq!(
+        (e.buffer.cursor(), e.buffer.selection()),
+        (cursor, selection)
+    );
+    assert!(e.buffer.breakpoints.contains(&2));
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), "one\ntwo");
+    assert_eq!(fs::read_to_string(b).unwrap(), "two!B");
+}
+
+#[test]
+fn splitting_preserves_each_selection_with_one_file_and_one_undo_history() {
+    let dir = Scratch::new();
+    let path = dir.path("shared.tee");
+    fs::write(&path, "first\r\n가나다\r\ntail").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![path.clone()]).unwrap();
+    let at = e.buffer.start(1) + "가".len();
+    e.buffer.go(at, false);
+    modified(&mut e, KeyCode::Right, KeyModifiers::SHIFT);
+    key(&mut e, KeyCode::F(9));
+    ctrl(&mut e, '\\');
+    assert_eq!(e.buffer.split_side(), Some(Side::Right));
+    assert_eq!(e.tabs().len(), 1);
+    modified(&mut e, KeyCode::Home, KeyModifiers::CONTROL);
+    paste(&mut e, "앞\n");
+    let after_prefix = e.buffer.cursor();
+    ctrl(&mut e, 'l');
+    assert_eq!(&e.buffer.text()[e.buffer.selection().unwrap()], "나");
+    assert!(e.buffer.breakpoints.contains(&3));
+    typed(&mut e, "X");
+    assert_eq!(e.buffer.text(), "앞\r\nfirst\r\n가X다\r\ntail");
+    ctrl(&mut e, 'l');
+    assert_eq!(e.buffer.cursor(), after_prefix);
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), "앞\r\nfirst\r\n가나다\r\ntail");
+    ctrl(&mut e, 'y');
+    ctrl(&mut e, 's');
+    let before_close = e.buffer.cursor();
+    ctrl(&mut e, '4');
+    assert_eq!(e.buffer.split_side(), None);
+    assert_eq!(e.buffer.cursor(), before_close);
+    assert!(!e.dirty());
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "앞\r\nfirst\r\n가X다\r\ntail"
+    );
+}
+
+#[test]
+fn a_parked_selection_tracks_rewrites_and_stays_on_grapheme_boundaries() {
+    let original = "head\r\n가e\u{301}👩‍💻끝\r\ntail";
+    let mut b = Buffer::new(original.into());
+    let first = original.find("e\u{301}").unwrap();
+    let last = original.find('끝').unwrap();
+    b.go(first, false);
+    b.go(last, true);
+    b.view.viewport.top = 1;
+    b.open_split();
+    b.go(0, false);
+    let after = original.replacen("head", "head\r\n새 줄", 1);
+    b.replace(0..original.len(), &after, 0);
+    let selection = b.view_on(Side::Left).selection(&b).unwrap();
+    assert_eq!(&b.text()[selection.clone()], "e\u{301}👩‍💻");
+    assert_eq!(b.view_on(Side::Left).viewport.top, 2);
+    b.replace(selection.end..selection.end, "!", selection.end + 1);
+    assert_eq!(b.view_on(Side::Left).selection(&b), Some(selection.clone()));
+    b.replace(selection.start..selection.end, "", selection.start);
+    assert_eq!(b.view_on(Side::Left).selection(&b), None);
+    b.replace(0..b.text().len(), "", 0);
+    b.focus_side(Side::Left);
+    assert_eq!((b.cursor(), b.view.viewport.top), (0, 0));
+    // Deleting between CR and LF joins them into a single grapheme.
+    b.insert("\rX\n한");
+    b.go(1, false);
+    b.focus_side(Side::Right);
+    b.replace(1..2, "", 1);
+    b.focus_side(Side::Left);
+    assert_eq!((b.text(), b.cursor()), ("\r\n한", 2));
+}
+
+#[test]
+fn split_wheel_drag_and_horizontal_clipping_use_the_pane_under_the_pointer() {
+    let lines = (0..40)
+        .map(|i| format!("row{i:02} 한글 abcdefghijklmnopqrstuvwxyz\n"))
+        .collect::<String>();
+    let mut e = editor(&lines, Mode::Standard);
+    let mut view = View::default();
+    let size = (49, 8);
+    let render = |view: &mut View, e: &mut Editor| {
+        let mut frame = Vec::new();
+        view.draw(&mut frame, e, size, false).unwrap();
+        let mut parser =
+            vt100::Parser::new(size.1.try_into().unwrap(), size.0.try_into().unwrap(), 0);
+        parser.process(&frame);
+        parser.screen().clone()
+    };
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    ctrl(&mut e, '4');
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 2, 1), size);
+    let screen = render(&mut view, &mut e);
+    assert!(screen.contents_between(0, 0, 0, 24).contains("row03"));
+    assert_eq!(screen.contents_between(0, 24, 0, 25), "│");
+    assert!(screen.contents_between(0, 25, 0, 49).contains("row00"));
+    assert_eq!(screen.cursor_position(), (0, 29));
+    view.handle(&mut e, mouse(down, 31, 1), size);
+    view.handle(&mut e, mouse(up, 0, 1), size); // Clamp to the start of the right pane.
+    assert_eq!(&e.buffer.text()[e.buffer.selection().unwrap()], "ro");
+    assert_eq!(e.buffer.split_side(), Some(Side::Right));
+    view.handle(
+        &mut e,
+        Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+        size,
+    );
+    assert!(render(&mut view, &mut e)
+        .contents_between(0, 0, 0, 24)
+        .contains("row03"));
+    view.handle(&mut e, mouse(down, 10, 0), size);
+    view.handle(&mut e, mouse(up, 10, 0), size);
+    assert_eq!((e.buffer.row(), e.buffer.column()), (3, 6));
+    key(&mut e, KeyCode::End);
+    let screen = render(&mut view, &mut e);
+    assert!(screen
+        .contents_between(0, 0, 0, 24)
+        .trim_end()
+        .ends_with("xyz"));
+    assert!(screen.contents_between(0, 25, 0, 49).contains("row00"));
+    view.handle(&mut e, mouse(down, 24, 0), size);
+    assert_eq!(e.buffer.split_side(), Some(Side::Left)); // The divider is not a document cell.
+    for small in [(3, 3), (2, 2), (1, 1), (0, 0)] {
+        view.draw(&mut Vec::new(), &mut e, small, false).unwrap();
+    }
+    assert!(render(&mut view, &mut e)
+        .contents_between(0, 25, 0, 49)
+        .contains("row00"));
+}
+
+#[test]
+fn vi_splits_belong_to_the_tab_and_survive_the_diff_view() {
+    let mut e = editor("zero\none\ntwo\nthree", Mode::ViNormal);
+    typed(&mut e, ":vsplit");
+    key(&mut e, KeyCode::Enter);
+    typed(&mut e, "3G");
+    assert_eq!(e.buffer.row(), 2);
+    ctrl(&mut e, 'l');
+    assert_eq!(e.buffer.row(), 0);
+    ctrl(&mut e, 'n');
+    assert_eq!(e.buffer.split_side(), None);
+    modified(&mut e, KeyCode::Left, KeyModifiers::ALT);
+    ctrl(&mut e, 'd');
+    assert!(e.diff.is_some());
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.buffer.split_side(), Some(Side::Left));
+    typed(&mut e, "9"); // A partial vi count belongs to the pane where it was typed.
+    ctrl(&mut e, 'l');
+    typed(&mut e, "k");
+    assert_eq!(e.buffer.row(), 1);
+    typed(&mut e, ":only");
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.buffer.split_side(), None);
+    assert_eq!(e.buffer.row(), 1);
+}
+
+#[test]
+fn opening_a_file_keeps_an_explicitly_split_untitled_tab() {
+    let dir = Scratch::new();
+    let path = dir.path("other.tee");
+    fs::write(&path, "return 1").unwrap();
+    let mut e = Editor::new(ScriptFile::default(), Mode::Standard);
+    ctrl(&mut e, '4');
+    ctrl(&mut e, 'o');
+    prompt_value(&mut e, &path);
+    assert_eq!((e.active_tab(), e.tabs().len()), (1, 2));
+    assert_eq!(e.buffer.split_side(), None);
+    modified(&mut e, KeyCode::Left, KeyModifiers::ALT);
+    assert_eq!(e.buffer.split_side(), Some(Side::Right));
+    assert!(e.file.path.is_none());
+}
+
+#[test]
+fn completion_menu_fits_inside_the_focused_split() {
+    let mut e = editor(
+        "                  PRI\nreference\nreference",
+        Mode::Standard,
+    );
+    key(&mut e, KeyCode::End);
+    ctrl(&mut e, '4');
+    ctrl(&mut e, 'l');
+    key(&mut e, KeyCode::Tab);
+    assert!(e.completion.is_some());
+    let mut frame = Vec::new();
+    View::default()
+        .draw(&mut frame, &mut e, (49, 9), false)
+        .unwrap();
+    let mut parser = vt100::Parser::new(9u16.try_into().unwrap(), 49u16.try_into().unwrap(), 0);
+    parser.process(&frame);
+    let screen = parser.screen();
+    for row in [1, 2] {
+        assert!(screen.contents_between(row, 0, row, 24).contains("PRINT"));
+        assert_eq!(screen.contents_between(row, 24, row, 25), "│");
+        assert!(screen
+            .contents_between(row, 25, row, 49)
+            .contains("reference"));
+    }
+}
+
+#[test]
+fn diff_cli_requires_two_paths_and_accepts_option_names_after_double_dash() {
+    use crate::{args, Args, Files};
+    use std::ffi::OsString;
+    let parse = |values: &[&str]| args(values.iter().map(OsString::from));
+    assert!(parse(&["--diff", "left"]).is_err());
+    assert!(parse(&["--diff", "a", "b", "c"]).is_err());
+    assert!(parse(&["--split", "--diff", "a", "b"]).is_err());
+    assert!(matches!(
+        parse(&["--vi", "--diff", "--", "--left", "right"]),
+        Ok(Args::Edit(Mode::ViNormal, Files::Diff([a, b]))) if a == Path::new("--left") && b == Path::new("right")
+    ));
+}
+
+#[test]
+fn diff_uses_each_tabs_unsaved_text_and_restores_the_editing_selection() {
+    let dir = Scratch::new();
+    let paths = ["left.tee", "right.tee", "third.tee"].map(|name| dir.path(name));
+    for path in &paths {
+        fs::write(path, "same\ntail\n").unwrap();
+    }
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    e.select_tab(1);
+    paste(&mut e, "right ");
+    e.select_tab(0);
+    paste(&mut e, "left ");
+    modified(&mut e, KeyCode::Home, KeyModifiers::SHIFT);
+    let selection = e.buffer.selection();
+    let cursor = e.buffer.cursor();
+    ctrl(&mut e, 'd');
+    let diff = e.diff.as_ref().unwrap();
+    assert_eq!(diff.right_tab, 1);
+    let [left, right] = diff.rows[0]
+        .lines(&e.buffer, &e.tabs()[1].buffer)
+        .map(Option::unwrap);
+    assert_eq!((left.text, right.text), ("left same", "right same"));
+    key(&mut e, KeyCode::Tab);
+    assert_eq!(e.diff.as_ref().unwrap().right_tab, 2);
+    key(&mut e, KeyCode::BackTab);
+    assert_eq!(e.diff.as_ref().unwrap().right_tab, 1);
+    key(&mut e, KeyCode::End);
+    paste(&mut e, "ignored");
+    typed(&mut e, "x");
+    ctrl(&mut e, 's');
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(
+        (e.active_tab(), e.buffer.cursor(), e.buffer.selection()),
+        (0, cursor, selection)
+    );
+    assert!(e.diff.is_none());
+    assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "same\ntail\n");
+    assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "same\ntail\n");
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), "same\ntail\n");
+    ctrl(&mut e, 'd');
+    assert!(e.diff.as_ref().unwrap().rows[0].changed);
+    key(&mut e, KeyCode::Tab);
+    assert!(e.diff.as_ref().unwrap().changes.is_empty());
+}
+
+#[test]
+fn diff_picker_recovers_from_a_missing_file_and_keeps_the_untitled_left_tab() {
+    let dir = Scratch::new();
+    let path = dir.path("오른쪽.tee");
+    let mut e = Editor::new(ScriptFile::default(), Mode::ViNormal);
+    ctrl(&mut e, 'd');
+    prompt_value(&mut e, &path);
+    assert!(matches!(&e.panel, Panel::Browser(b) if b.input.value == path.to_string_lossy()));
+    assert!(e.diff.is_none() && e.tabs().len() == 1 && !path.exists());
+    fs::write(&path, "right\n").unwrap();
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.active_tab(), 0);
+    assert!(e.file.path.is_none() && e.buffer.text().is_empty());
+    assert_eq!(e.diff.as_ref().unwrap().right_tab, 1);
+    assert_eq!(e.tabs()[1].file.path.as_ref(), Some(&path));
+    key(&mut e, KeyCode::Esc);
+    // A vi path command must also use the open buffer if the disk file has gone away.
+    fs::remove_file(&path).unwrap();
+    typed(&mut e, ":diff ");
+    prompt_value(&mut e, &path);
+    assert_eq!(e.diff.as_ref().unwrap().right_tab, 1);
+    assert_eq!(e.tabs().len(), 2);
+    assert!(Editor::from_diff_paths(Mode::Standard, [path.clone(), path]).is_err());
+}
+
+#[test]
+fn split_diff_clips_each_side_and_renders_markers_without_color() {
+    let dir = Scratch::new();
+    let paths = ["원본.tee", "수정본.tee"].map(|name| dir.path(name));
+    let long_line = format!("{}마지막", "0123456789".repeat(4));
+    fs::write(&paths[0], format!("{long_line}\n한\tx\x1b\nkeep\n")).unwrap();
+    fs::write(&paths[1], format!("{long_line}\nnew\nkeep\nbonus\n")).unwrap();
+    let mut e = Editor::from_diff_paths(Mode::Standard, paths).unwrap();
+    let mut view = View::default();
+    let size = (48, 9);
+    e.resize(size);
+    let mut frame = Vec::new();
+    view.draw(&mut frame, &mut e, size, false).unwrap();
+    let mut terminal =
+        vt100::Parser::new(size.1.try_into().unwrap(), size.0.try_into().unwrap(), 0);
+    terminal.process(&frame);
+    let screen = terminal.screen();
+    let column = |row, start, end| screen.contents_between(row, start, row, end);
+    assert!(column(0, 0, 23).ends_with("원본.tee"));
+    assert!(column(0, 24, 48).ends_with("수정본.tee"));
+    // vt100 reports U+FFFD through its callback, so check the escaped control in the output bytes.
+    assert!(std::str::from_utf8(&frame).unwrap().contains("2 - 한  x�"));
+    assert!(column(2, 0, 23).starts_with("2 - 한  x"));
+    assert_eq!(column(2, 23, 24), "┃");
+    assert_eq!(column(2, 24, 48).trim_end(), "2 + new");
+    assert_eq!(column(4, 0, 23).trim(), "");
+    assert_eq!(column(4, 24, 48).trim(), "4 + bonus");
+    assert_eq!(screen.cell(2, 2).unwrap().fgcolor(), vt100::Color::Default);
+    assert!(screen.hide_cursor());
+    assert!(!column(1, 0, 48).contains("마지막"));
+    for _ in 0..12 {
+        key(&mut e, KeyCode::Right);
+    }
+    frame.clear();
+    view.draw(&mut frame, &mut e, size, true).unwrap();
+    terminal.process(&frame);
+    let screen = terminal.screen();
+    for (start, end) in [(0, 23), (24, 48)] {
+        assert!(screen
+            .contents_between(1, start, 1, end)
+            .trim_end()
+            .ends_with("마지막"));
+    }
+    for size in [(8, 3), (2, 2), (1, 1), (0, 0)] {
+        e.resize(size);
+        view.draw(&mut Vec::new(), &mut e, size, true).unwrap();
+    }
+}
+
+#[test]
+fn switching_tabs_restores_a_scrolled_view_even_if_the_caret_is_off_screen() {
+    fn top_line(view: &mut View, e: &mut Editor, size: (u16, u16)) -> String {
+        let mut frame = Vec::new();
+        view.draw(&mut frame, e, size, false).unwrap();
+        let mut terminal =
+            vt100::Parser::new(size.1.try_into().unwrap(), size.0.try_into().unwrap(), 0);
+        terminal.process(&frame);
+        terminal.screen().contents_between(0, 0, 0, size.0)
+    }
+    let lines = (0..35)
+        .map(|i| format!("source row {i}\n"))
+        .collect::<String>();
+    let mut e = editor(&lines, Mode::Standard);
+    ctrl(&mut e, 'n');
+    e.select_tab(0);
+    let mut view = View::default();
+    let size = (32, 10);
+    assert!(top_line(&mut view, &mut e, size).contains("source row 0"));
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 5, 1), size);
+    let scrolled = top_line(&mut view, &mut e, size);
+    assert!(scrolled.contains("source row 3"));
+    let send = |view: &mut View, e: &mut Editor, code, mods| {
+        view.handle(e, Event::Key(KeyEvent::new(code, mods)), size);
+    };
+    send(&mut view, &mut e, KeyCode::Right, KeyModifiers::ALT);
+    assert!(!top_line(&mut view, &mut e, size).contains("source row"));
+    send(&mut view, &mut e, KeyCode::Left, KeyModifiers::ALT);
+    assert_eq!(top_line(&mut view, &mut e, size), scrolled);
+    send(&mut view, &mut e, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(top_line(&mut view, &mut e, size).contains("Open file"));
+    send(&mut view, &mut e, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(top_line(&mut view, &mut e, size), scrolled);
+    send(&mut view, &mut e, KeyCode::Char('d'), KeyModifiers::CONTROL);
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 25, 1), size);
+    send(&mut view, &mut e, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(top_line(&mut view, &mut e, size), scrolled);
+}
+
+#[test]
+fn marked_files_open_together_only_after_the_whole_selection_can_be_read() {
+    let dir = Scratch::new();
+    let a = dir.path("a.tee");
+    let b = dir.path("b.tee");
+    let c = dir.path("c.tee");
+    fs::write(&a, "first").unwrap();
+    fs::write(&b, "second").unwrap();
+    fs::write(&c, [0xff]).unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![a]).unwrap();
+    typed(&mut e, "*");
+    ctrl(&mut e, 'o');
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::Tab);
+    key(&mut e, KeyCode::Tab);
+    key(&mut e, KeyCode::Enter);
+    assert!(matches!(&e.panel, Panel::Browser(_)) && e.message.contains("c.tee"));
+    assert_eq!(e.tabs().len(), 1);
+    fs::write(&c, "third").unwrap();
+    key(&mut e, KeyCode::Enter);
+    assert_eq!((e.tabs().len(), e.active_tab()), (3, 1));
+    assert_eq!(e.buffer.text(), "second");
+    assert_eq!(e.tabs()[0].buffer.text(), "*first");
+    assert_eq!(e.tabs()[2].buffer.text(), "third");
+}
+
+#[test]
+fn canceling_quit_preserves_all_dirty_tabs_and_save_as_respects_open_paths() {
+    let dir = Scratch::new();
+    let a = dir.path("a.tee");
+    let b = dir.path("b.tee");
+    let mut e = Editor::from_paths(Mode::Standard, vec![a.clone(), b.clone()]).unwrap();
+    typed(&mut e, "A");
+    modified(&mut e, KeyCode::Right, KeyModifiers::ALT);
+    typed(&mut e, "B");
+    key(&mut e, KeyCode::F(6));
+    prompt_value(&mut e, &a);
+    assert!(e.message.contains("another tab") && !a.exists());
+    ctrl(&mut e, 'q');
+    typed(&mut e, "d");
+    assert_eq!(e.active_tab(), 0);
+    key(&mut e, KeyCode::Esc);
+    assert!(!e.quit && e.tabs().iter().all(|tab| tab.dirty()));
+    ctrl(&mut e, 'q');
+    typed(&mut e, "s");
+    assert_eq!(e.active_tab(), 1);
+    typed(&mut e, "d");
+    assert!(e.quit && !b.exists());
+    assert_eq!(fs::read_to_string(a).unwrap(), "A");
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_aliases_of_a_new_or_existing_file_preserves_the_same_tab() {
+    let dir = Scratch::new();
+    let real = dir.path("real");
+    fs::create_dir(&real).unwrap();
+    let link = dir.path("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let path = real.join("draft.tee");
+    let alias = link.join("draft.tee");
+    let mut e = Editor::from_paths(Mode::ViNormal, vec![path.clone(), alias.clone()]).unwrap();
+    assert_eq!(e.tabs().len(), 1);
+    typed(&mut e, "idraft");
+    key(&mut e, KeyCode::Esc);
+    ctrl(&mut e, 's');
+    fs::write(&path, "external").unwrap();
+    ctrl(&mut e, 'n');
+    ctrl(&mut e, 'o');
+    prompt_value(&mut e, &alias);
+    assert_eq!((e.tabs().len(), e.active_tab()), (2, 0));
+    assert_eq!(e.buffer.text(), "draft");
+    typed(&mut e, ":q!");
+    key(&mut e, KeyCode::Enter);
+    assert!(!e.quit && e.file.path.is_none());
 }
 
 #[test]
@@ -690,11 +1298,12 @@ fn save_through_a_symlink_preserves_the_link_mode_and_mixed_endings() {
 fn viewport_clips_wide_text_and_never_replays_file_controls() {
     let mut e = editor("1234567한글\t👩‍💻\n\x1b]0;injected\x07\nPRI", Mode::Standard);
     let mut view = View::default();
-    e.buffer.go(e.buffer.text().len(), false);
+    let buffer = &mut e.buffer;
+    buffer.go(buffer.text().len(), false);
     key(&mut e, KeyCode::Tab);
     for size in [(1, 1), (1, 3), (2, 4), (9, 5), (40, 8)] {
         let mut frame = Vec::new();
-        view.draw(&mut frame, &e, size, true).unwrap();
+        view.draw(&mut frame, &mut e, size, true).unwrap();
         assert!(!String::from_utf8(frame)
             .unwrap()
             .contains("\x1b]0;injected"));
@@ -783,7 +1392,8 @@ fn toggling_comments_preserves_mixed_lines_selection_direction_and_history() {
 fn vi_comment_commands_only_change_leading_markers_and_skip_noop_edits() {
     let source = "  //already\r\n\tPRINT(\"//\")\n\t//\tkeep\n \t\nnext";
     let mut e = editor(source, Mode::ViNormal);
-    e.buffer.go(e.buffer.start(4), true);
+    let buffer = &mut e.buffer;
+    buffer.go(buffer.start(4), true);
     for _ in 0..2 {
         typed(&mut e, ":comment");
         key(&mut e, KeyCode::Enter);
@@ -817,7 +1427,8 @@ fn commenting_the_current_line_tracks_the_caret_and_keeps_empty_line_breakpoints
     ctrl(&mut e, '/');
     assert_eq!(e.buffer.cursor(), 1);
 
-    e.buffer.go(e.buffer.start(1) + 1, false); // inside the final // marker
+    let buffer = &mut e.buffer;
+    buffer.go(buffer.start(1) + 1, false); // inside the final // marker
     key(&mut e, KeyCode::F(9));
     ctrl(&mut e, '/');
     assert_eq!(e.buffer.text(), "\tPRINT(1)\n");
@@ -874,7 +1485,7 @@ fn wait_execution(e: &mut Editor, ready: impl Fn(&Execution) -> bool) -> &Execut
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         e.poll_execution();
-        let Panel::Execution(run) = &e.panel else {
+        let Some(run) = &e.execution else {
             panic!("expected execution panel")
         };
         if ready(run) {
@@ -888,7 +1499,7 @@ fn wait_execution(e: &mut Editor, ready: impl Fn(&Execution) -> bool) -> &Execut
         );
         std::thread::sleep(Duration::from_millis(2));
     }
-    let Panel::Execution(run) = &e.panel else {
+    let Some(run) = &e.execution else {
         unreachable!()
     };
     run
@@ -924,14 +1535,17 @@ fn mouse_selection_tracks_both_scroll_offsets_and_the_line_number_gutter() {
     let mut e = editor(&"0123456789abcdef\n".repeat(24), Mode::Standard);
     let mut view = View::default();
     let size = (12, 7); // Five source rows, four gutter cells, eight text cells.
-    e.buffer.go(e.buffer.end(8), false);
-    view.draw(&mut std::io::sink(), &e, size, false).unwrap();
+    let buffer = &mut e.buffer;
+    buffer.go(buffer.end(8), false);
+    view.draw(&mut std::io::sink(), &mut e, size, false)
+        .unwrap();
     let down = MouseEventKind::Down(MouseButton::Left);
     let up = MouseEventKind::Up(MouseButton::Left);
     view.handle(&mut e, mouse(down, 5, 1), size);
     let anchor = e.buffer.start(5) + 10;
     assert_eq!(e.buffer.cursor(), anchor);
-    view.draw(&mut std::io::sink(), &e, size, false).unwrap();
+    view.draw(&mut std::io::sink(), &mut e, size, false)
+        .unwrap();
     view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 5, 1), size);
     view.handle(&mut e, mouse(up, 5, 1), size);
     let head = e.buffer.start(8) + 10;
@@ -941,14 +1555,16 @@ fn mouse_selection_tracks_both_scroll_offsets_and_the_line_number_gutter() {
     // displayed row even when the caret is now outside the viewport.
     view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 5, 1), size);
     assert_eq!(e.buffer.selection(), Some(anchor..head));
-    view.draw(&mut std::io::sink(), &e, size, false).unwrap();
+    view.draw(&mut std::io::sink(), &mut e, size, false)
+        .unwrap();
     view.handle(&mut e, mouse(down, 1, 0), size);
     view.handle(&mut e, mouse(up, 1, 0), size);
     assert_eq!(e.buffer.cursor(), e.buffer.start(10));
     assert_eq!(e.buffer.selection(), None);
 
     let narrow = (7, 7); // The line-number gutter disappears.
-    view.draw(&mut std::io::sink(), &e, narrow, false).unwrap();
+    view.draw(&mut std::io::sink(), &mut e, narrow, false)
+        .unwrap();
     view.handle(&mut e, mouse(down, 2, 0), narrow);
     assert_eq!(e.buffer.cursor(), e.buffer.start(10) + 2);
 }
@@ -1007,9 +1623,50 @@ fn wheel_scrolls_paused_variables_from_the_top() {
         (MouseEventKind::ScrollUp, 3),
     ] {
         view.handle(&mut e, mouse(kind, 8, 10), size);
-        assert!(matches!(&e.panel, Panel::Execution(run) if run.first_row(5) == expected));
+        assert!(e
+            .execution
+            .as_ref()
+            .is_some_and(|run| run.first_row(5) == expected));
         assert_eq!(e.buffer.cursor(), cursor);
     }
+}
+
+#[test]
+fn tabs_keep_their_own_debugger_and_drain_background_execution_output() {
+    let dir = Scratch::new();
+    let a = dir.path("pause.tee");
+    let b = dir.path("print.tee");
+    fs::write(&a, "x=1\ndebug\nPRINT(x)").unwrap();
+    fs::write(&b, "loop i in [1..350] do\n    PRINT(i)\nend\nreturn 350").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![a]).unwrap();
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |run| matches!(run.state, State::Paused(_)));
+    key(&mut e, KeyCode::F(8));
+    wait_execution(
+        &mut e,
+        |run| matches!(&run.state, State::Paused(p) if p.reason == "debug"),
+    );
+    ctrl(&mut e, 'o');
+    prompt_value(&mut e, &b);
+    assert!(e.execution.is_none());
+    key(&mut e, KeyCode::F(7));
+    modified(&mut e, KeyCode::Left, KeyModifiers::ALT);
+    assert!(matches!(&e.execution.as_ref().unwrap().state, State::Paused(p) if p.at.line == 2));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while e.tabs()[1].execution.as_ref().unwrap().active() {
+        e.poll_execution();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background execution stalled"
+        );
+        std::thread::yield_now();
+    }
+    let other = e.tabs()[1].execution.as_ref().unwrap();
+    assert_eq!(other.output.len(), 351);
+    assert_eq!(other.output.back().unwrap(), "Result: 350");
+    key(&mut e, KeyCode::F(8));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert_eq!(run.output.front().unwrap(), "1");
 }
 
 #[test]
@@ -1051,7 +1708,7 @@ fn debugger_steps_into_over_and_out_with_live_breakpoints_and_scopes() {
         matches!(&run.state, State::Paused(p) if p.at.line == 7 && p.inspector.iter().any(|v| v == "twice returned 8"))
     );
     key(&mut e, KeyCode::Tab);
-    assert!(matches!(&e.panel, Panel::Execution(r) if r.tab == Tab::Output));
+    assert!(e.execution.as_ref().is_some_and(|r| r.tab == Tab::Output));
     typed(&mut e, "c");
     let run = wait_execution(&mut e, |r| !r.active());
     assert!(matches!(run.state, State::Finished));

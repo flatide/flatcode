@@ -1,12 +1,36 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
 pub struct ScriptFile {
     pub path: Option<PathBuf>,
     pub original: Option<String>,
+}
+
+// Resolve the existing parent as well, so two spellings of a not-yet-saved file share a tab.
+pub fn path_key(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    for ancestor in absolute.ancestors() {
+        if let Ok(mut key) = fs::canonicalize(ancestor) {
+            for part in absolute
+                .strip_prefix(ancestor)
+                .expect("ancestor of path")
+                .components()
+            {
+                match part {
+                    Component::Normal(name) => key.push(name),
+                    Component::ParentDir => {
+                        key.pop();
+                    }
+                    _ => {}
+                }
+            }
+            return key;
+        }
+    }
+    absolute
 }
 
 impl ScriptFile {
@@ -31,10 +55,10 @@ impl ScriptFile {
     }
 
     pub fn save(&mut self, path: PathBuf, text: &str) -> io::Result<()> {
-        let same_path = self.path.as_ref().is_some_and(|p| {
-            p == &path
-                || fs::canonicalize(p).is_ok_and(|a| fs::canonicalize(&path).is_ok_and(|b| a == b))
-        });
+        let same_path = self
+            .path
+            .as_ref()
+            .is_some_and(|p| p == &path || path_key(p) == path_key(&path));
         let expected = if same_path {
             self.original.as_deref()
         } else {

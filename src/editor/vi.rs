@@ -1,7 +1,7 @@
 //! Reedline decodes vi keys. Flatcode applies the resulting commands to its document.
 //! Keeping counts outside the parser lets one counted edit share a register and undo record.
 
-use super::{printable, Clipboard, Editor, Mode, PromptKind};
+use super::{printable, Clipboard, Document, Editor, Mode, PromptKind};
 use crate::language;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use reedline::{
@@ -117,7 +117,7 @@ impl ViInput {
     }
 }
 
-impl Editor {
+impl Document {
     pub(super) fn finish_visual(&mut self, keep_selection: bool) {
         if self.mode == Mode::ViVisual {
             self.buffer.leave_visual(keep_selection);
@@ -126,6 +126,33 @@ impl Editor {
         }
     }
 
+    fn vi_vertical(&mut self, down: bool, count: Option<usize>) {
+        let n = count.unwrap_or(1).min(self.buffer.rows()) as isize;
+        self.buffer
+            .vertical(if down { n } else { -n }, self.mode == Mode::ViVisual);
+        if self.mode == Mode::ViVisual {
+            self.buffer.clamp_vi();
+        }
+    }
+
+    fn vi_move(&mut self, target: MotionTarget, count: Option<usize>) {
+        if let Some(at) =
+            self.buffer
+                .vi_target(target, count, self.vi.prefix.keys.ends_with([';', ',']))
+        {
+            self.buffer.go(at, self.mode == Mode::ViVisual);
+            if self.mode == Mode::ViVisual {
+                self.buffer.clamp_vi();
+            }
+        }
+    }
+
+    fn reset_vi(&mut self) {
+        self.vi.reset(self.mode);
+    }
+}
+
+impl Editor {
     pub(super) fn vi_key(&mut self, mut key: KeyEvent, page: usize) -> bool {
         let old = self.mode;
         if old.vi_command() {
@@ -158,7 +185,7 @@ impl Editor {
                 }
                 KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => {
                     self.finish_visual(false);
-                    self.vi.reset(self.mode);
+                    self.reset_vi();
                     if bare {
                         self.buffer.redo(count.unwrap_or(1));
                     }
@@ -186,17 +213,16 @@ impl Editor {
                 }
                 if bare && matches!(c, ':' | '/' | '?' | 'n' | 'N') {
                     self.finish_visual(true);
-                    self.vi.reset(self.mode);
+                    self.reset_vi();
                     match c {
                         ':' => self.prompt(PromptKind::Command, String::new()),
                         '/' | '?' => {
                             self.prompt(PromptKind::Find { forward: c == '/' }, String::new())
                         }
-                        _ => self.search(
-                            (c == 'n') == self.search_forward,
-                            false,
-                            count.unwrap_or(1),
-                        ),
+                        _ => {
+                            let forward = (c == 'n') == self.search_forward;
+                            self.search(forward, false, count.unwrap_or(1));
+                        }
                     }
                     return true;
                 }
@@ -215,7 +241,7 @@ impl Editor {
             } else if key.code != KeyCode::Esc {
                 // App shortcuts, prompts, and mouse selections use half-open ranges.
                 self.finish_visual(true);
-                self.vi.reset(self.mode);
+                self.reset_vi();
                 return false;
             }
         } else if !printable(key) && key.code != KeyCode::Esc {
@@ -250,7 +276,10 @@ impl Editor {
             if self.buffer.revision != revision {
                 self.buffer.continue_typing();
             } else {
-                self.buffer.go(self.buffer.cursor(), false);
+                {
+                    let b = &mut self.buffer;
+                    b.go(b.cursor(), false);
+                };
             }
         }
         true
@@ -271,32 +300,14 @@ impl Editor {
                 }
             }
             E::Up | E::Down => self.vi_vertical(event == E::Down, count),
-            E::Esc => self.buffer.go(self.buffer.cursor(), false),
+            E::Esc => {
+                let b = &mut self.buffer;
+                b.go(b.cursor(), false);
+            }
             E::Repaint => {}
             _ => return false, // A history hint or completion menu has no claim on source motions.
         }
         true
-    }
-
-    fn vi_vertical(&mut self, down: bool, count: Option<usize>) {
-        let n = count.unwrap_or(1).min(self.buffer.rows()) as isize;
-        self.buffer
-            .vertical(if down { n } else { -n }, self.mode == Mode::ViVisual);
-        if self.mode == Mode::ViVisual {
-            self.buffer.clamp_vi();
-        }
-    }
-
-    fn vi_move(&mut self, target: MotionTarget, count: Option<usize>) {
-        if let Some(at) =
-            self.buffer
-                .vi_target(target, count, self.vi.prefix.keys.ends_with([';', ',']))
-        {
-            self.buffer.go(at, self.mode == Mode::ViVisual);
-            if self.mode == Mode::ViVisual {
-                self.buffer.clamp_vi();
-            }
-        }
     }
 
     fn vi_range(&mut self, range: Range<usize>, op: Operator) {
@@ -306,17 +317,18 @@ impl Editor {
             }
             return;
         }
-        let b = &mut self.buffer;
+        let doc = &mut self.tabs[self.active];
+        let b = &mut doc.buffer;
         self.clipboard = Clipboard::Text(b.text()[range.clone()].into());
         if op == Operator::Yank {
-            if self.mode == Mode::ViVisual {
+            if doc.mode == Mode::ViVisual {
                 b.go(range.start, false);
             }
-            self.message = "Copied".into();
+            doc.message = "Copied".into();
         } else {
             let at = range.start;
             b.replace(range, "", at);
-            self.message = "Cut".into();
+            doc.message = "Cut".into();
         }
     }
 
@@ -334,7 +346,7 @@ impl Editor {
         }
         let Some(dest) = b.vi_target(target, count, self.vi.prefix.keys.ends_with([';', ',']))
         else {
-            self.vi.reset(self.mode);
+            self.reset_vi();
             return;
         };
         if granularity == Granularity::LineWise {
@@ -457,7 +469,7 @@ impl Editor {
                     };
                     self.vi_range(r, op);
                 } else {
-                    self.vi.reset(self.mode);
+                    self.reset_vi();
                 }
             }
             C::SwapCursorAndAnchor => self.buffer.swap_visual_ends(),

@@ -138,6 +138,50 @@ def vi_session(binary, directory):
     assert path.read_bytes() == 'first="한글"\r\nname=2+3'.encode()
 
 
+def file_browser_session(binary, directory):
+    base = directory / "browser"
+    scripts = base / "scripts"
+    scripts.mkdir(parents=True)
+    original = base / "start.tee"
+    original.write_text("return 0")
+    for number in range(1, 26):
+        (scripts / f"{number:02}.tee").write_text(f"return {number}")
+    with Terminal(binary, directory, "--standard", str(original.relative_to(directory)), env=SHELL_ENV) as t:
+        t.expect("F1 Help")
+        t.send("\x14")
+        t.expect("Shell focused")
+        t.send("\x07")
+        t.expect("Editor focused")
+        t.send("\x0f")
+        t.expect("Open file  ")
+        frame = t.expect("Open: ")
+        assert b"scripts/" in frame and b"> start.tee" in frame and b"Editor focused" not in frame
+        t.send("\x1b")
+        t.expect("Editor focused")
+        t.send("\x14")
+        t.expect("F1 Help")
+        t.send("\x0f\x1b[A\r")  # select scripts/ above the current file and enter it
+        t.expect("> 01.tee")
+        t.wheel("down", 6, 5)
+        t.expect("> 04.tee")
+        t.resize(8, 120)
+        t.process.send_signal(signal.SIGWINCH)
+        t.expect("> 04.tee")
+        t.expect("Open: ")
+        t.left("down", 6, 5)  # 05.tee in the five-row list after the resize
+        t.left("up", 6, 5)
+        chosen = scripts / "05.tee"
+        t.expect(f"Opened {chosen.resolve()}")
+        t.send("\x01")
+        t.paste("return 50")
+        t.send("\x13")
+        t.expect(f"Saved {chosen.resolve()}")
+        t.send("\x11")
+        t.exited()
+    assert chosen.read_text() == "return 50"
+    assert original.read_text() == "return 0"
+
+
 def vi_count_session(binary, directory):
     path = directory / "vi-counts.tee"
     lines = [f"v{n:02} = {n}".encode() for n in range(1, 46)]
@@ -160,6 +204,51 @@ def vi_count_session(binary, directory):
         t.send(":wq\r")
         t.exited()
     assert path.read_bytes() == b"\r\n".join(lines[:29] + lines[41:])
+
+
+def file_tabs_session(binary, directory):
+    root = directory / "tabs"
+    root.mkdir()
+    a, b, c = (root / name for name in ("a.tee", "b.tee", "세 번째.tee"))
+    for number, path in enumerate((a, b, c), 1):
+        path.write_text(f"return {number}")
+    with Terminal(binary, root, "--standard", a.name, b.name) as t:
+        t.expect("1 a.tee")
+        t.expect("2 b.tee")
+        t.expect("F1 Help")
+        t.send("\x01")
+        t.paste("return 10")
+        t.expect("1* a.tee")
+        t.send("\x1b[1;3C")  # Alt+Right
+        t.expect("EDIT  b.tee")
+        t.left("down", 3, 22)  # tab strip immediately above the status line
+        t.left("up", 3, 22)
+        t.expect("EDIT [+]  a.tee")
+        t.send("\x1b[18~")
+        t.expect("Result: 10")
+        t.send("\x1b[1;3C\x0f")
+        t.expect("Open: ")
+        t.send("\x1b[A\t")  # mark a.tee, which already has an unsaved tab
+        t.expect("a.tee [x]")
+        t.left("down", 6, 5, modifiers=16)  # Ctrl+click the third file
+        t.left("up", 6, 5, modifiers=16)
+        t.expect("세 번째.tee [x]")
+        t.send("\r")
+        t.expect("Run finished | Output")
+        t.expect("3 세 번째.tee")
+        t.send("\x1b[1;3D")  # wrap from the first tab to the last
+        t.expect("F1 Help")
+        t.send("\x01")
+        t.paste("return 30")
+        t.send("\x13")
+        t.expect("Saved ")
+        t.send("\x17")  # Ctrl+W closes only the saved third tab
+        t.expect("EDIT  b.tee")
+        t.send("\x11")
+        t.expect("Unsaved changes")
+        t.send("s")
+        t.exited()
+    assert (a.read_text(), b.read_text(), c.read_text()) == ("return 10", "return 2", "return 30")
 
 
 def vi_visual_session(binary, directory):
@@ -187,6 +276,139 @@ def vi_visual_session(binary, directory):
         t.send(":wq\r")
         t.exited()
     assert path.read_bytes() == b"value=7\r\nreturn value"
+
+
+def current_file_split_session(binary, directory):
+    path = directory / "shared-view.tee"
+    source = "\r\n".join([f"// row-{i:02}" for i in range(1, 41)] + ["return 1"])
+    path.write_bytes(source.encode())
+    with Terminal(binary, directory, "--standard", "--split", path.name, env={"NO_COLOR": "1"}) as t:
+        frame = t.expect("EDIT [Split Right]")
+        assert frame.count(b"row-01") == 2
+        t.send("\x1b[1;5F")  # Ctrl+End in the right pane
+        frame = t.expect("Ln 41  Col 9")
+        assert b"row-01" in frame and b"return 1" in frame
+        t.send("\x0c")
+        t.expect("EDIT [Split Left]")
+        t.expect("Ln 1  Col 1")
+        t.paste("// 추가\n")
+        t.expect("Ln 2  Col 1")
+        t.send("\x0c")
+        t.expect("EDIT [+] [Split Right]")
+        t.expect("Ln 42  Col 9")
+        t.send("\x13")
+        t.expect(f"Saved {path.name}")
+        t.send("\x1c")  # Legacy Ctrl+backslash
+        t.expect(f"EDIT  {path.name}")
+        t.expect("Ln 42  Col 9")
+        t.send("\x11")
+        t.exited()
+    assert path.read_bytes() == ("// 추가\r\n" + source).encode()
+
+
+def split_debug_session(binary, directory):
+    path = directory / "split-debug.tee"
+    path.write_text("x=1\nPRINT(x)\nreturn x")
+    with Terminal(binary, directory, "--vi", path.name, env=SHELL_ENV) as t:
+        t.expect("F1 Help")
+        t.send(":vsplit\r3G")
+        t.expect("VI NORMAL [Split Right]")
+        t.expect("Ln 3  Col 1")
+        t.send("\x1b[19~")  # F8
+        t.expect("line 1:1 (entry)")
+        t.send("\x14")
+        t.expect("Shell focused")
+        t.send("\x0c")  # Ctrl+L belongs to the focused shell.
+        t.expect("Debug [Split Right]")
+        t.send("\x07")
+        t.expect("Editor focused")
+        t.send("\x0c")
+        t.expect("Debug [Split Left]")
+        t.send("\x14")
+        t.expect("line 1:1 (entry)")
+        t.send("c")
+        t.expect("Debug session finished")
+        t.send("\x1b")
+        t.expect("Ctrl+L Switch pane")
+        t.send(":only\r")
+        t.expect(f"VI NORMAL  {path.name}")
+        t.send("\x11")
+        t.exited()
+
+
+def diff_session(binary, directory):
+    left = directory / "diff-left.tee"
+    right = directory / "diff-right.tee"
+    original = [f"// row-{i:02}" for i in range(60)] + ["return 1"]
+    revised = original.copy()
+    revised[1] = "// new first comment"
+    revised.insert(20, "// right only")
+    revised[-1] = "return 2"
+    left.write_text("\n".join(original) + "\n")
+    right.write_text("\n".join(revised) + "\n")
+    with Terminal(binary, directory, "--standard", "--diff", left.name, right.name, env={"NO_COLOR": "1"}) as t:
+        frame = t.expect("Diff   Change 1/3")
+        assert b"Left 1  diff-left.tee" in frame and b"Right 2  diff-right.tee" in frame
+        assert b"- // row-01" in frame and b"+ // new first comment" in frame
+        assert b"\x1b[38;" not in frame
+        t.send("n")
+        assert b"+ // right only" in t.expect("Diff   Change 2/3")
+        t.wheel("down", 75, 10)
+        t.expect("Diff   3 changes")
+        t.send("n")
+        frame = t.expect("Diff   Change 3/3")
+        assert b"- return 1" in frame and b"+ return 2" in frame
+        t.resize(8, 64)
+        t.process.send_signal(signal.SIGWINCH)
+        t.expect("Diff   Change 3/3")
+        t.send("N")
+        t.expect("Diff   Change 2/3")
+        t.send("\x1b")
+        t.expect("F1 Help")
+        t.paste("// unsaved\n")
+        t.send("\x04")
+        t.expect("Left 1*")
+        t.expect("- // unsaved")
+        t.send("\x13\x1b")  # Save is ignored inside the read-only comparison.
+        t.expect("F1 Help")
+        t.resize(24, 96)
+        t.process.send_signal(signal.SIGWINCH)
+        t.send("\x1b[19~")
+        t.expect("(entry)")
+        t.send("\x04")
+        t.expect("Diff   Change")
+        t.send("\x1b")
+        t.expect("(entry)")
+        t.send("\x11")
+        t.expect("Unsaved changes")
+        t.send("d")
+        t.exited()
+    assert left.read_text() == "\n".join(original) + "\n"
+    assert right.read_text() == "\n".join(revised) + "\n"
+
+
+def diff_browser_session(binary, directory):
+    root = directory / "compare"
+    root.mkdir()
+    a, b = root / "before.tee", root / "after.tee"
+    a.write_bytes("return 1\r\n".encode())
+    b.write_bytes(b"return 1")
+    with Terminal(binary, root, "--vi", a.name) as t:
+        t.expect("F1 Help")
+        t.send(":diff\r")
+        t.expect("Compare with")
+        t.expect("Compare: ")
+        t.paste(b.name)
+        t.send("\r")
+        frame = t.expect("Diff   Change 1/1")
+        assert b"\x1b[38;5;9m1 - return 1  [CRLF]" in frame
+        assert b"\x1b[38;5;10m1 + return 1  [no EOL]" in frame
+        t.send("q")
+        t.expect("VI NORMAL  before.tee")
+        t.send(":diff before.tee\r")
+        t.expect("Diff   No differences")
+        t.send("\x11")
+        t.exited()
 
 
 def debug_session(binary, directory):
@@ -642,9 +864,9 @@ def terminal_selection_session(binary, directory):
         t.expect("Open: ")
         t.paste(path.name)
         t.send("\r")
-        t.expect("Opened capture.tee")
+        t.expect(f"Opened {path.resolve()}")
         t.send("\x01\x16\x13")  # select all, paste internally, save
-        t.expect("Saved capture.tee")
+        t.expect(f"Saved {path.resolve()}")
         t.send("\x11")
         t.exited()
     assert path.read_bytes() == selected.replace("\n", "\r\n").encode()
@@ -784,6 +1006,12 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/flatcode").resolve()
     with tempfile.TemporaryDirectory() as temp:
         standard_session(binary, Path(temp))
+        file_browser_session(binary, Path(temp))
+        file_tabs_session(binary, Path(temp))
+        current_file_split_session(binary, Path(temp))
+        split_debug_session(binary, Path(temp))
+        diff_session(binary, Path(temp))
+        diff_browser_session(binary, Path(temp))
         vi_session(binary, Path(temp))
         vi_count_session(binary, Path(temp))
         vi_visual_session(binary, Path(temp))
@@ -798,4 +1026,4 @@ if __name__ == "__main__":
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
-    print("All 15 terminal sessions passed.")
+    print("All 21 terminal sessions passed.")
