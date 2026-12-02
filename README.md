@@ -76,9 +76,11 @@ ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Al
 
 소스에서 드래그하고 놓거나 선택 영역에서 `Ctrl+C`를 누르면 코드가 시스템 클립보드와 편집기 클립보드에 일반 텍스트로 복사됩니다. 복사할 때 탭과 줄바꿈을 보존하고 색상·커서 이동 등의 터미널 제어 코드를 제거합니다. 드래그 중 `Esc`를 누르면 취소됩니다. 편집기에서는 `Ctrl+V` 또는 vi 명령 모드의 `p`로 붙여넣으세요. 다른 앱에서 복사한 텍스트는 일반 모드 또는 vi 입력 모드에서 터미널의 붙여넣기 키로 입력하세요.
 
-**ETX·X11에서 붙여넣기** — Flatcode를 실행하는 호스트에 `xclip` 또는 `xsel`이 있고 `DISPLAY`가 ETX 세션의 X 서버를 가리키면 SSH 접속 중에도 시스템 `CLIPBOARD`에 복사합니다. 드래그 후 상태줄에 `Copied (X11 clipboard)`가 뜨면 터미널에서 우클릭 → **붙여넣기**를 사용하세요. GNOME 터미널의 단축키는 `Ctrl+Shift+V`입니다. 같은 세션의 다른 셸에서 `xclip -selection clipboard -out` 또는 `xsel --clipboard --output`으로 복사된 내용을 확인할 수 있습니다. [GNOME 터미널 붙여넣기](https://help.gnome.org/gnome-terminal/txt-copy-paste.html)
+**ETX·X11에서 붙여넣기** — 편집기에서 드래그하고 놓으면 Flatcode가 ETX 세션의 X11 클립보드에 텍스트를 제공합니다. 별도로 설치할 복사 도구는 없습니다. 상태줄에 `Copied (X11 clipboard)`가 뜨면 같은 세션의 터미널에서 우클릭 → **붙여넣기(P)** 또는 `Ctrl+Shift+V`를 사용하세요. 편집기를 닫아도 다음 복사나 X11 세션 종료 전까지 붙여넣을 수 있습니다.
 
-상태줄에 `OSC 52`가 표시되면 Flatcode가 터미널에 클립보드 쓰기를 요청한 것입니다. 이 경우 터미널에서 OSC 52 쓰기를 허용해야 다른 앱에도 붙여넣을 수 있습니다. X11 복사를 사용하려면 같은 셸에서 `echo "$DISPLAY"`와 `command -v xclip || command -v xsel`을 확인하세요.
+**터미널 메뉴로 복사하기** — MATE 터미널의 **복사(C)** 는 터미널 자체에서 선택한 화면 텍스트에 적용됩니다. 이 메뉴를 쓰려면 `Shift`를 누른 채 드래그한 뒤 우클릭 → **복사(C)** 를 선택하세요. 일반 드래그는 Flatcode가 처리하며 버튼을 놓는 순간 복사합니다. [터미널의 마우스 선택 방법](https://help.gnome.org/gnome-terminal/txt-select-text.html)
+
+상태줄에 `OSC 52 requested`가 보이면 편집기 내부 복사는 완료됐고, 시스템 클립보드 쓰기는 터미널에 요청한 상태입니다. ETX에서는 Flatcode를 실행한 셸에서 `echo "$DISPLAY"`를 확인하고 `xdpyinfo >/dev/null`로 같은 X 서버에 접속할 수 있는지 검사하세요. 인증 오류가 나오면 해당 ETX 세션의 Xauthority 설정을 확인하세요.
 
 코드를 잠시 비활성화하려면 범위를 선택하고 `Ctrl+/`를 누르세요. 들여쓰기 뒤에 `// `를 붙이고 빈 줄은 건너뜁니다. 이미 모든 줄이 주석이면 한 겹을 벗깁니다. 코드와 설명 주석이 섞인 범위에서도 같은 키를 두 번 누르면 원문으로 돌아옵니다. vi 명령 모드에서는 `:comment`로 코드 줄에만 주석을 추가하고 `:uncomment`로 주석을 한 겹 해제할 수 있습니다.
 
@@ -214,4 +216,4 @@ python3 tests/terminal.py
 
 `cargo test`는 편집·저장 동작과 실제 런타임의 실행·디버깅을 검사합니다. 마지막 명령은 빌드된 실행 파일에 가상 터미널로 키를 보내 편집과 디버깅, 셸 탐색과 명령 중단, 창 크기 변경, 종료 후 터미널 복원을 확인합니다.
 
-Linux에서 `xvfb-run -a python3 -B tests/terminal.py ./dist/flatcode --x11`을 실행하면 전용 X 서버에서 드래그 복사를 검사합니다. 별도의 `xclip` 또는 `xsel` 프로세스가 에디터 실행 중과 종료 후에 각각 `CLIPBOARD`를 읽습니다.
+`cargo test --locked --test x11_clipboard -- --ignored`는 전용 Xvfb 서버를 띄웁니다. Flatcode의 `PATH`에서 복사 도구를 제외하고 별도 X11 클라이언트로 한글, 여러 줄, 대용량 텍스트를 편집기 실행 중과 종료 후에 읽습니다. 읽기 검증에는 `xclip`, `xsel` 또는 X Toolkit 개발 파일(Linux의 libXt, macOS의 XQuartz)을 사용합니다. Linux 배포 파일 자체를 검사할 때는 `xvfb-run -a python3 -B tests/terminal.py ./dist/flatcode --x11`을 실행하세요.

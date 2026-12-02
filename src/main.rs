@@ -44,6 +44,7 @@ Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
 Mouse wheel scrolls the pane under the pointer
 In Output, Ctrl+click an image path or drag it and press Enter (m for a new window)
 In the editor, click to move the caret and drag or Shift+click to select
+In MATE Terminal, hold Shift while dragging to use the terminal's Copy menu
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
 Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
@@ -209,6 +210,13 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().skip(1).eq([clipboard::x11::OWNER_ARG]) {
+        return if clipboard::x11::serve().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     match args(std::env::args_os().skip(1)) {
         Ok(Args::Help) => println!("{HELP}"),
         Ok(Args::Version) => println!(

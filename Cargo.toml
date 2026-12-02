@@ -17,5 +17,6 @@ vt100 = "0.18"
 vte = "0.15"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process", "stdio", "termios"] }
+rustix = { version = "1", features = ["event", "fs", "process", "stdio", "termios"] }
 rustix-openpty = "0.2"
+x11rb = "0.13"

@@ -1420,7 +1420,7 @@ def forwarded_x11_clipboard_session(binary, directory):
         tool.write_text('#!/bin/sh\nprintf "%s\\n" "${0##*/}" "$DISPLAY" "$@" > called\n'
                         '/bin/cat > selection\n')
         tool.chmod(0o755)
-    display = "localhost:10.0"
+    display = "localhost:invalid"  # Force native connection failure without touching a real display.
     env = {"PATH": str(helpers), "DISPLAY": display, "WAYLAND_DISPLAY": "some-other-session",
            "SSH_CONNECTION": "192.0.2.1 45678 192.0.2.2 22"}
     path = directory / "forwarded.tee"
@@ -1442,7 +1442,7 @@ def forwarded_x11_clipboard_session(binary, directory):
             (helpers / tool).write_text("#!/bin/sh\nexit 1\n")
             t.send("\x03")  # retry with the next backend
         t.expect_clipboard(expected)
-        t.expect("OSC 52 fallback")
+        t.expect("Copied in Flatcode (OSC 52 requested, check DISPLAY and XAUTHORITY)")
         t.send("\x01\x16\x13")  # the editor register still contains the same plain text
         t.expect("Saved")
         t.send("\x11")
@@ -1455,33 +1455,86 @@ def x11_clipboard_roundtrip(binary, directory):
     display = os.environ.get("DISPLAY")
     if not display:
         raise SystemExit("Run the X11 clipboard test under xvfb-run -a")
+    targets = ["UTF8_STRING", "TEXT", "text/plain;charset=utf-8"]
     if shutil.which("xclip"):
         selection = ["xclip", "-selection", "clipboard"]
-        read, write = [*selection, "-out"], [*selection, "-in"]
+        readers = [[*selection, "-out", "-target", target] for target in targets]
+        write = [*selection, "-in"]
     elif shutil.which("xsel"):
-        read, write = ["xsel", "--clipboard", "--output"], ["xsel", "--clipboard", "--input"]
+        readers = [["xsel", "--clipboard", "--output"]]
+        write = ["xsel", "--clipboard", "--input"]
     else:
-        raise SystemExit("The X11 clipboard test needs xclip or xsel")
-    subprocess.run(write, input=b"previous clipboard contents", stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, check=True, timeout=5)
+        reader = directory / "x11-paste"
+        flags = ["-I/opt/X11/include", "-L/opt/X11/lib"] if sys.platform == "darwin" else []
+        subprocess.run(["cc", str(Path(__file__).with_name("x11_paste.c")), *flags,
+                        "-lXt", "-lX11", "-o", str(reader)], check=True)
+        readers = [[str(reader), target] for target in [*targets, "--multiple"]]
+        write = None
+    if write:
+        subprocess.run(write, input=b"previous clipboard contents", stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=5)
     path = directory / "x11.tee"
     path.write_bytes("ETX 복사\r\n\t\x1b[31mred\x1b[0m".encode())
     expected = "ETX 복사\r\n\tred".encode()
-    with Terminal(binary, directory, "--standard", path.name, env={"DISPLAY": display}) as t:
+    # The editor must own CLIPBOARD itself. Only the independent reader has xclip/xsel.
+    env = {"DISPLAY": display, "PATH": str(directory / "no-helpers"), "XDG_SESSION_TYPE": "x11"}
+    with Terminal(binary, directory, "--standard", path.name, env=env) as t:
         t.expect("F1 Help")
         t.left("down", 4, 1)
         t.left("drag", 40, 2)
         t.left("up", 40, 2)
-        t.expect("Copied (X11 clipboard)")
-        copied = subprocess.check_output(read, timeout=5)
-        assert copied == expected
+        frame = t.expect("Copied (X11 clipboard)")
+        assert b"\x1b]52;" not in frame
+        for read in readers:
+            copied = subprocess.check_output(read, timeout=5)
+            assert copied == expected
         t.send("\x01")
         t.paste(copied.decode())  # bracketed paste from the outer terminal
         t.send("\x13\x11")
         t.expect("Saved")
         t.exited()
     assert path.read_bytes() == expected
-    assert subprocess.check_output(read, timeout=5) == expected
+    assert subprocess.check_output(readers[0], timeout=5) == expected
+
+    # Replace the old owner and exercise X11 incremental transfers from a second process.
+    large = ("ETX 한글\t" * 8 + "\n").encode() * 2400
+    path.write_bytes(large)
+    with Terminal(binary, directory, "--standard", path.name, env=env) as t:
+        t.expect("F1 Help")
+        t.send("\x01\x03")
+        t.expect("Copied (X11 clipboard)")
+        assert subprocess.check_output(readers[0], timeout=5) == large
+        t.send("\x11")
+        t.exited()
+    assert subprocess.check_output(readers[0], timeout=5) == large
+    if write:
+        subprocess.run(write, input=b"next owner", stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=True, timeout=5)
+        assert subprocess.check_output(readers[0], timeout=5) == b"next owner"
+
+
+def private_x11_clipboard_roundtrip(binary, directory):
+    authority = directory / "Xauthority"
+    # A wildcard Xauthority entry works with the free display number Xvfb chooses.
+    fields = [b"", b"", b"MIT-MAGIC-COOKIE-1", os.urandom(16)]
+    authority.write_bytes(b"\xff\xff" + b"".join(struct.pack("!H", len(f)) + f for f in fields))
+    with tempfile.TemporaryFile() as log:
+        server = subprocess.Popen(["Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-noreset",
+                                   "-screen", "0", "640x480x24", "-auth", str(authority)],
+                                  stdout=subprocess.PIPE, stderr=log)
+        try:
+            if not select.select([server.stdout], [], [], 10)[0]:
+                raise AssertionError("Xvfb startup timed out")
+            number = server.stdout.readline().strip()
+            if not number.isdigit():
+                log.seek(max(0, log.tell() - 512))
+                raise AssertionError("Xvfb could not open a display: " + log.read().decode(errors="replace"))
+            env = {**os.environ, "DISPLAY": f":{int(number)}", "XAUTHORITY": str(authority)}
+            subprocess.run([sys.executable, "-B", __file__, str(binary), "--x11"], env=env,
+                           check=True, timeout=45)
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
 
 
 def wheel_session(binary, directory):
@@ -1597,6 +1650,9 @@ def line_comment_session(binary, directory):
 if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/flatcode").resolve()
     with tempfile.TemporaryDirectory() as temp:
+        if sys.argv[2:] == ["--private-x11"]:
+            private_x11_clipboard_roundtrip(binary, Path(temp))
+            sys.exit(0)
         if sys.argv[2:] == ["--x11"]:
             x11_clipboard_roundtrip(binary, Path(temp))
             print("X11 clipboard round trip passed.")

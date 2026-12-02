@@ -5,6 +5,8 @@ use std::ops::Range;
 use std::process::{Command, Stdio};
 use vte::{Parser, Perform};
 
+pub mod x11;
+
 struct PlainText(String);
 
 impl Perform for PlainText {
@@ -95,16 +97,17 @@ pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
     }
     // ETX and SSH can supply a working X display even when SSH_TTY is set.
     if x11
-        && (copy_with("xclip", &["-selection", "clipboard", "-in"], text)
+        && (x11::copy(text).is_ok()
+            || copy_with("xclip", &["-selection", "clipboard", "-in"], text)
             || copy_with("xsel", &["--clipboard", "--input"], text))
     {
         return Ok(" (X11 clipboard)");
     }
     queue!(out, CopyToClipboard::to_clipboard_from(text))?;
     Ok(if x11 {
-        " (OSC 52 fallback, check DISPLAY and xclip/xsel)"
+        " in Flatcode (OSC 52 requested, check DISPLAY and XAUTHORITY)"
     } else {
-        " (terminal OSC 52)"
+        " in Flatcode (OSC 52 requested)"
     })
 }
 

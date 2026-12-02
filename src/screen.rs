@@ -39,6 +39,7 @@ const HELP: &[&str] = &[
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
+    "MATE Terminal: Shift+drag selects screen text for the terminal's Copy menu",
     "Ctrl+A  All (input mode)   Ctrl+C/X/V  Copy/cut/paste   Ctrl+Z/Y  Undo/redo",
     "Vi: v  Visual selection   Move to extend   y d c  Copy/delete/change   Esc  Cancel",
     "dw cw yw  Delete/change/copy word   ciw  Change inner word   f<char>  Find on line",
