@@ -1,4 +1,4 @@
-use super::{clear_row, text};
+use super::{clear_row, text, Frame};
 use crate::buffer::display_width;
 use crate::diff::{Diff, DiffLine};
 use crate::editor::{Document, Editor};
@@ -78,11 +78,11 @@ fn footer(diff: &Diff, tabs: usize) -> String {
     } else {
         ""
     };
-    format!("Diff   {summary}   Esc Edit   n/N Next/Prev{switch}   ↑↓/Wheel Scroll   ←→ Pan")
+    format!("Diff   {summary}   Esc Edit   n/N Next/Prev{switch}   ↑↓ Scroll   ←→ Pan")
 }
 
 pub(super) fn draw(
-    out: &mut impl Write,
+    out: &mut Frame,
     editor: &Editor,
     diff: &Diff,
     width: usize,
@@ -142,6 +142,6 @@ pub(super) fn draw(
         queue!(out, SetAttribute(Attribute::Reverse))?;
         text(out, &footer(diff, editor.tabs().len()), 0, width)?;
     }
-    queue!(out, SetAttribute(Attribute::Reset))?;
-    out.flush()
+    out.end_rows();
+    queue!(out, SetAttribute(Attribute::Reset))
 }

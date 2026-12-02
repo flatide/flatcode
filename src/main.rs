@@ -21,6 +21,8 @@ use crossterm::terminal::{
     self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use editor::{Editor, Mode};
+use screen::MouseMode;
+use std::env;
 use std::ffi::OsString;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
@@ -41,16 +43,16 @@ After a run, Esc edits with Output visible    Alt+O switches focus    F12 closes
 Ctrl+F7 run / Ctrl+F8 debug with options and arguments   Up/Down recall history
 Tab selects --show-shell, --result-only and -p JSON   Space toggles a checkbox
 Ctrl+T open / hide terminal    Ctrl+G switch input between editor and terminal
-Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
-Mouse wheel scrolls the pane under the pointer
-In Output, Ctrl+click an image path or drag it and press Enter (m for a new window)
-In the editor, click to move the caret and drag or Shift+click to select
+Alt+Up/Down resizes the terminal
+X11: drag, then right-click Copy. Alt+M switches to editor mouse controls.
+With editor mouse: click to move the caret, drag to select and copy, wheel to scroll a pane.
+In Output with editor mouse, Ctrl+click an image or drag its path and press Enter (m for a new window).
 Ctrl+V paste from the system clipboard    Vi p/P paste from the editor register
-Alt+M let the terminal select text for right-click Copy    Esc resume editing
+Set FLATCODE_MOUSE=terminal or FLATCODE_MOUSE=editor to choose the startup behavior.
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
 Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
-Ctrl+\\ split / unsplit current file    Ctrl+L switch pane    Wheel scrolls each pane
+Ctrl+\\ split / unsplit current file    Ctrl+L switch pane
 Ctrl+D compare files side by side    n/N next/previous change    Esc return";
 
 enum Files {
@@ -122,17 +124,55 @@ fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
 
 struct Terminal;
 
+fn preferred_mouse() -> MouseMode {
+    if let Ok(value) = env::var("FLATCODE_MOUSE") {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "terminal" => return MouseMode::Terminal,
+            "editor" => return MouseMode::Editor,
+            _ => {}
+        }
+    }
+    let present = |name| env::var_os(name).is_some_and(|v| !v.is_empty());
+    let x11 = match env::var("XDG_SESSION_TYPE").as_deref() {
+        Ok("x11") => true,
+        Ok("wayland") => false,
+        _ => {
+            // macOS GUI applications may inherit DISPLAY from XQuartz even in Terminal.app.
+            let ssh = ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
+                .into_iter()
+                .any(present);
+            present("DISPLAY")
+                && (ssh
+                    || !present("WAYLAND_DISPLAY")
+                        && (cfg!(target_os = "linux") || present("WINDOWID")))
+        }
+    };
+    if x11 {
+        MouseMode::Terminal
+    } else {
+        MouseMode::Editor
+    }
+}
+
+fn set_mouse(out: &mut impl Write, mode: MouseMode) -> io::Result<()> {
+    match mode {
+        MouseMode::Terminal => execute!(out, DisableMouseCapture),
+        MouseMode::Editor => execute!(out, EnableMouseCapture),
+    }
+}
+
 impl Terminal {
-    fn enter() -> io::Result<Self> {
+    fn enter(mouse: MouseMode) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let guard = Self;
+        let mut out = io::stdout().lock();
         execute!(
-            io::stdout(),
+            out,
             EnterAlternateScreen,
             DisableLineWrap,
-            EnableBracketedPaste,
-            EnableMouseCapture
+            EnableBracketedPaste
         )?;
+        set_mouse(&mut out, mouse)?;
         Ok(guard)
     }
 }
@@ -167,9 +207,10 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
         }
         Files::Diff(paths) => Editor::from_diff_paths(mode, paths)?,
     };
-    let _terminal = Terminal::enter()?;
+    let mouse = preferred_mouse();
+    let _terminal = Terminal::enter(mouse)?;
     let mut output = BufWriter::new(io::stdout().lock());
-    let mut view = screen::View::default();
+    let mut view = screen::View::new(mouse);
     let colors = std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty());
     let mut size = (0, 0);
     let mut redraw = true;
@@ -178,7 +219,7 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
         let update = editor.poll_execution() || shell_update;
         // A mouse release can arrive in the same poll as a resize notification.
         let current_size = terminal::size()?;
-        if redraw || (!view.terminal_selection && update) || current_size != size {
+        if redraw || (!view.selection_paused() && update) || current_size != size {
             size = current_size;
             editor.resize(size);
             view.draw(&mut output, &mut editor, size, colors)?;
@@ -192,12 +233,8 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
         redraw = match view.handle(&mut editor, event::read()?, size) {
             screen::Update::None => false,
             screen::Update::Redraw => true,
-            screen::Update::TerminalSelection(active) => {
-                if active {
-                    execute!(output, DisableMouseCapture)?;
-                } else {
-                    execute!(output, EnableMouseCapture)?;
-                }
+            screen::Update::Mouse(mode) => {
+                set_mouse(&mut output, mode)?;
                 true
             }
             screen::Update::Copy { text, pane, image } => {

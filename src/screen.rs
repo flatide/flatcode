@@ -23,8 +23,10 @@ use unicode_width::UnicodeWidthStr;
 use vte::ansi::Color as AnsiColor;
 
 mod diff;
+mod frame;
 mod output;
 mod source;
+use frame::Frame;
 use output::OutputSelection;
 use source::{SourceLayout, SourcePane};
 
@@ -36,15 +38,15 @@ const HELP: &[&str] = &[
     "F5  Replace all    Ctrl+K  Check syntax    Ctrl+D  Compare files side by side",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
-    "Wheel Scroll   Drag output/shell text Copy   Alt+Up/Down or drag title Resize",
-    "Output images: Ctrl+click open   Drag path, then Enter open / m new window",
+    "Editor mouse: wheel scrolls panes, drag copies text, drag the shell title to resize",
+    "Editor mouse in Output: Ctrl+click an image, or drag its path and press Enter / m",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
     "PgUp/PgDn Scroll   ←/→ Pan   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
-    "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
-    "Alt+M  Select with the terminal mouse, then right-click Copy   Esc  Resume editing",
+    "Editor mouse: click moves the caret, Shift+click extends the selection",
+    "X11: drag, then right-click Copy. Alt+M switches between terminal and editor mouse.",
     "Ctrl+A  All (input mode)   Ctrl+C/X  Copy/cut   Ctrl+V  System paste   Ctrl+Z/Y  Undo/redo",
     "Vi: v  Visual selection   Move to extend   y d c  Copy/delete/change   Esc  Cancel",
     "dw cw yw  Delete/change/copy word   ciw  Change inner word   f<char>  Find on line",
@@ -54,16 +56,25 @@ const HELP: &[&str] = &[
     "/  Find    n N  Repeat    :w  :wq  :q  :q!  :e path  :format  :check  :terminal",
 ];
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum MouseMode {
+    #[default]
+    Editor,
+    Terminal,
+}
+
 #[derive(Default)]
 pub struct View {
     drag: Option<MouseDrag>,
-    pub terminal_selection: bool,
+    preferred_mouse: MouseMode,
+    mouse: MouseMode,
+    previous_frame: Option<((u16, u16), Frame)>,
 }
 
 pub enum Update {
     None,
     Redraw,
-    TerminalSelection(bool),
+    Mouse(MouseMode),
     Copy {
         text: String,
         pane: &'static str,
@@ -253,7 +264,8 @@ fn highlighted_text(
     Ok(col.saturating_sub(left).min(width))
 }
 
-fn clear_row(out: &mut impl Write, row: usize) -> io::Result<()> {
+fn clear_row(out: &mut Frame, row: usize) -> io::Result<()> {
+    out.begin_row();
     queue!(
         out,
         MoveTo(0, row as u16),
@@ -337,7 +349,7 @@ impl TabBar {
         (index < self.end).then_some(index)
     }
 
-    fn draw(&self, out: &mut impl Write, editor: &Editor) -> io::Result<()> {
+    fn draw(&self, out: &mut Frame, editor: &Editor) -> io::Result<()> {
         clear_row(out, 0)?;
         for index in self.first..self.end {
             let doc = &editor.tabs()[index];
@@ -436,7 +448,7 @@ fn shell_style(cell: &Cell, colors: bool) -> ContentStyle {
 }
 
 fn draw_shell(
-    out: &mut impl Write,
+    out: &mut Frame,
     screen: &Grid<Cell>,
     selected: Option<Range<CellPosition>>,
     rows: &Range<usize>,
@@ -459,7 +471,7 @@ fn draw_shell(
     } else {
         "  |  Editor focused   Ctrl+G to shell"
     });
-    header.push_str("   Drag title or Alt+Up/Down to resize");
+    header.push_str("   Alt+Up/Down to resize");
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
     // Paint only the emulated cells. A child can clear or move within its own
@@ -503,11 +515,12 @@ fn draw_shell(
 }
 
 fn draw_execution(
-    out: &mut impl Write,
+    out: &mut Frame,
     run: &Execution,
     selection: Option<&OutputSelection>,
     pane: &Range<usize>,
     width: usize,
+    mouse: MouseMode,
 ) -> io::Result<()> {
     if pane.is_empty() {
         return Ok(());
@@ -533,7 +546,10 @@ fn draw_execution(
         if !run.focused {
             header.push_str("   Alt+O Focus   F12 Close");
         }
-        header.push_str("   Drag to copy   Ctrl+click image to open");
+        header.push_str(match mouse {
+            MouseMode::Terminal => "   Drag, then right-click Copy",
+            MouseMode::Editor => "   Drag to copy   Ctrl+click image to open",
+        });
     }
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
@@ -551,26 +567,51 @@ fn draw_execution(
 }
 
 impl View {
+    pub fn new(mouse: MouseMode) -> Self {
+        Self {
+            preferred_mouse: mouse,
+            mouse,
+            ..Self::default()
+        }
+    }
+
+    pub fn selection_paused(&self) -> bool {
+        self.preferred_mouse == MouseMode::Editor && self.mouse == MouseMode::Terminal
+    }
+
     pub fn handle(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> Update {
         let toggle_mouse = matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press
             && k.code == KeyCode::Char('m') && k.modifiers == KeyModifiers::ALT);
-        if self.terminal_selection {
+        if self.selection_paused() {
             if toggle_mouse
                 || matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press && k.code == KeyCode::Esc)
             {
-                self.terminal_selection = false;
-                return Update::TerminalSelection(false);
+                self.mouse = MouseMode::Editor;
+                return Update::Mouse(self.mouse);
             }
             return Update::None;
         }
         if toggle_mouse
-            && e.diff.is_none()
             && !e.shell_focused()
-            && matches!(e.panel, Panel::Editing)
+            && (self.preferred_mouse == MouseMode::Terminal
+                || (e.diff.is_none() && matches!(e.panel, Panel::Editing)))
         {
             self.drag = None;
-            self.terminal_selection = true;
-            return Update::TerminalSelection(true);
+            self.mouse = match self.mouse {
+                MouseMode::Editor => MouseMode::Terminal,
+                MouseMode::Terminal => MouseMode::Editor,
+            };
+            if self.preferred_mouse == MouseMode::Terminal {
+                e.message = match self.mouse {
+                    MouseMode::Editor => "Editor mouse: click to move, wheel to scroll",
+                    MouseMode::Terminal => "Terminal mouse: drag, then right-click Copy",
+                }
+                .into();
+            }
+            return Update::Mouse(self.mouse);
+        }
+        if self.mouse == MouseMode::Terminal && matches!(event, Event::Mouse(_)) {
+            return Update::None;
         }
         if e.diff.is_some() {
             self.drag = None;
@@ -957,6 +998,27 @@ impl View {
         size: (u16, u16),
         colors: bool,
     ) -> io::Result<()> {
+        let mut frame = Frame::default();
+        self.draw_frame(&mut frame, e, size, colors)?;
+        // The completion popup paints over source rows after the footer.
+        let incremental = self.mouse == MouseMode::Terminal && e.completion.is_none();
+        let previous = self
+            .previous_frame
+            .as_ref()
+            .filter(|(last_size, _)| incremental && *last_size == size)
+            .map(|(_, frame)| frame);
+        frame.present(out, previous)?;
+        self.previous_frame = incremental.then_some((size, frame));
+        Ok(())
+    }
+
+    fn draw_frame(
+        &mut self,
+        out: &mut Frame,
+        e: &mut Editor,
+        size: (u16, u16),
+        colors: bool,
+    ) -> io::Result<()> {
         let (width, height) = (usize::from(size.0), usize::from(size.1));
         if width == 0 || height == 0 {
             return Ok(());
@@ -1057,7 +1119,14 @@ impl View {
             panes.source.draw_row(out, e, y, source_run, colors)?;
         }
         if let Some(run) = run {
-            draw_execution(out, run, output_selection, &panes.execution, width)?;
+            draw_execution(
+                out,
+                run,
+                output_selection,
+                &panes.execution,
+                width,
+                self.mouse,
+            )?;
         }
         if let Some(screen) = screen {
             let selected = selection.and_then(|s| s.head.map(|head| s.range(head)));
@@ -1073,8 +1142,8 @@ impl View {
         }
         let prompt_hint = match &e.panel {
             Panel::Browser(browser) => Some(browser.listing_error.as_deref().unwrap_or(match browser.purpose {
-                BrowserPurpose::Open => "Up/Down Select   Tab Mark   Enter/Click Open   Left Parent   Type path   Esc Cancel",
-                BrowserPurpose::Compare => "Up/Down Select   Enter/Click Compare   Left Parent   Type path   Esc Cancel",
+                BrowserPurpose::Open => "Up/Down Select   Tab Mark   Enter Open   Left Parent   Type path   Esc Cancel",
+                BrowserPurpose::Compare => "Up/Down Select   Enter Compare   Left Parent   Type path   Esc Cancel",
             })),
             Panel::Arguments(_) => Some(if e.execution.as_deref().is_some_and(Execution::active) {
                 "Enter Restart current session   Tab Fields   Space Toggle   Up/Down History   Esc Cancel"
@@ -1112,8 +1181,13 @@ impl View {
                 Some(Side::Right) => " [Split Right]",
                 None => "",
             };
+            let mouse = if self.mouse == MouseMode::Terminal && !self.selection_paused() {
+                "  [Terminal mouse]"
+            } else {
+                ""
+            };
             let status = format!(
-                " {}{dirty}{split}  {name}",
+                " {}{dirty}{split}  {name}{mouse}",
                 focused_run.map_or(e.mode.label(), |r| r.kind.name())
             );
             let position = format!("  Ln {}  Col {} ", row + 1, col + 1);
@@ -1131,7 +1205,7 @@ impl View {
         clear_row(out, height - 1)?;
         let mut caret = None;
         match (live_shell.filter(|_| shell_focused), &e.panel, focused_run) {
-            _ if self.terminal_selection => {
+            _ if self.selection_paused() => {
                 text(
                     out,
                     "Esc Resume editing   Drag to select, then right-click Copy",
@@ -1149,6 +1223,8 @@ impl View {
                     out,
                     if !e.message.is_empty() {
                         &e.message
+                    } else if self.mouse == MouseMode::Terminal {
+                        "Ctrl+T Hide terminal   Drag, then right-click Copy   Shift+PgUp/PgDn Scroll"
                     } else {
                         "Ctrl+T Hide terminal   Drag to copy   Wheel / Shift+PgUp/PgDn Scroll   exit Close shell"
                     },
@@ -1173,9 +1249,9 @@ impl View {
                         "s Into  n Over  o Out  c Continue  b Break  Tab Output/Vars  x Stop"
                     }
                     State::Running | State::Stopping => {
-                        "F12/x Stop   F9 Breakpoint   Wheel/PgUp/PgDn Scroll"
+                        "F12/x Stop   F9 Breakpoint   PgUp/PgDn Scroll"
                     }
-                    _ => "Esc Edit   F12 Close Output   F7 Run   F8 Debug   Wheel/PgUp/PgDn Scroll",
+                    _ => "Esc Edit   F12 Close Output   F7 Run   F8 Debug   PgUp/PgDn Scroll",
                 };
                 text(
                     out,
@@ -1258,6 +1334,7 @@ impl View {
                 caret = source_cursor;
             }
         }
+        out.end_rows();
         queue!(out, SetAttribute(Attribute::Reset))?;
         if let Some((x, y)) = caret {
             let shape = if shell_focused || e.mode.vi_command() && matches!(e.panel, Panel::Editing)
@@ -1268,7 +1345,7 @@ impl View {
             };
             queue!(out, MoveTo(x as u16, y as u16), shape, Show)?;
         }
-        out.flush()
+        Ok(())
     }
 }
 
