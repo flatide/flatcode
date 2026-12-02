@@ -1,14 +1,15 @@
 use crate::buffer::display_width;
 use crate::image_viewer::OutputImages;
 use crate::language::script_source;
-use propertee_cli::{file_module_resolver::FileModuleResolver, java, stack, wiring};
+use propertee_cli::{args::Options, file_module_resolver::FileModuleResolver, java, stack, wiring};
+use propertee_core::ast::StmtKind;
 use propertee_core::coop::AbortHandle;
 use propertee_core::interp::{BreakReason, Breakpoints, DebugCommand, DebugFrame, Sink};
 use propertee_core::task::SimpleTaskRunner;
 use propertee_core::value::format;
-use propertee_core::{Engine, EngineError, HandlerOutcome, Obj, TeeError, Value};
+use propertee_core::{Engine, EngineError, HandlerOutcome, Outcome, TeeError, Value};
 use std::collections::{BTreeSet, VecDeque};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use std::thread::{self, JoinHandle};
 
 const OUTPUT_LINES: usize = 1000;
 const LINE_BYTES: usize = 8192;
+const DEBUG_RESULT_TAIL: &str = "<flatcode-result>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -178,10 +180,57 @@ fn sink(events: &SyncSender<Notice>, cancel: &AbortHandle, prefix: &'static str)
     })
 }
 
+// The task runner writes whole lines or pieces of a long line, including its final newline.
+struct ShellOutput {
+    sink: Sink,
+    pending: Vec<u8>,
+}
+
+impl Write for ShellOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            let line = part.strip_suffix(b"\n").unwrap_or(part);
+            let complete = line.len() < part.len();
+            // Once the clipped row is visible, discard further bytes up to its newline.
+            if self.pending.len() <= LINE_BYTES {
+                let keep = line.len().min(LINE_BYTES + 1 - self.pending.len());
+                self.pending.extend_from_slice(&line[..keep]);
+                if complete || self.pending.len() > LINE_BYTES {
+                    (self.sink)(&String::from_utf8_lossy(&self.pending));
+                }
+            }
+            if complete {
+                self.pending.clear();
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn emit_json_result(value: &Value, events: &SyncSender<Notice>) -> Result<(), TeeError> {
+    if let Some(found) = format::first_non_finite(value, "result")? {
+        let what = if found.path == "result" {
+            format!("the result is {}", found.number)
+        } else {
+            format!("the result contains {} at {}", found.number, found.path)
+        };
+        return Err(TeeError::new(format!(
+            "{what}, which JSON cannot represent"
+        )));
+    }
+    // Keep the entire JSON line, including when it is longer than an ordinary log row.
+    let _ = events.send(Notice::Line(format::json(value)?));
+    Ok(())
+}
+
 struct Request {
     kind: Kind,
     text: String,
-    args: Vec<String>,
+    options: Options,
     entry: String,
     root: PathBuf,
     breaks: BTreeSet<u32>,
@@ -194,20 +243,28 @@ impl Request {
         events: &SyncSender<Notice>,
         cancel: &AbortHandle,
         commands: Receiver<DebugCommand>,
-    ) -> Result<String, EngineError> {
-        let out = sink(events, cancel, "");
+    ) -> Result<Option<String>, EngineError> {
+        let out: Sink = if self.options.result_only {
+            Box::new(|_| {})
+        } else {
+            sink(events, cancel, "")
+        };
         let err = sink(events, cancel, "[stderr] ");
         if cancel.is_aborted() {
             return Err(EngineError::Aborted);
         }
         if self.kind == Kind::Run {
-            let exec = engine.start(&self.text, &Obj::new(), out, err)?;
+            let exec = engine.start(&self.text, &self.options.props, out, err)?;
             let abort = exec.abort_handle();
             let _link = cancel.on_abort(move || abort.abort());
             let result = exec.block_on()?.result()?;
-            return Ok(format!("Result: {}", inspect(&result)));
+            if self.options.result_only {
+                emit_json_result(&result, events)?;
+                return Ok(None);
+            }
+            return Ok(Some(format!("Result: {}", inspect(&result))));
         }
-        let mut session = engine.session(&Obj::new(), out, err);
+        let mut session = engine.session(&self.options.props, out, err);
         let abort = session.abort_handle();
         let _link = cancel.on_abort(move || abort.abort());
         let live = session.debug_breakpoints();
@@ -215,21 +272,44 @@ impl Request {
         if events.send(Notice::Attached(live)).is_err() {
             return Err(EngineError::Aborted);
         }
-        let (events, cancel) = (events.clone(), cancel.clone());
+        let (pauses, cancel) = (events.clone(), cancel.clone());
         let mut first = true;
         session.set_debug_handler(Some(Box::new(move |frame: &mut dyn DebugFrame| {
             if cancel.is_aborted() {
                 return DebugCommand::Quit;
             }
+            if frame.source_id() == DEBUG_RESULT_TAIL {
+                return DebugCommand::Continue;
+            }
             let pause = Pause::capture(frame, first);
             first = false;
-            if events.send(Notice::Pause(pause)).is_err() {
+            if pauses.send(Notice::Pause(pause)).is_err() {
                 return DebugCommand::Quit;
             }
             commands.recv().unwrap_or(DebugCommand::Quit)
         })));
-        session.eval_with(&self.text, true)?;
-        Ok("Debug session finished".into())
+        if !self.options.result_only {
+            session.eval_with(&self.text, true)?;
+            return Ok(Some("Debug session finished".into()));
+        }
+        let mut program = session.parse(&self.text)?;
+        if matches!(
+            program.stmts.last().map(|s| &s.kind),
+            Some(StmtKind::Expr { .. })
+        ) {
+            // A REPL session echoes a final expression as well as an explicit return. An inert
+            // final statement makes only an actual return produce a value, even in a nested block.
+            let tail = propertee_core::parser::parse("if false then\nend", DEBUG_RESULT_TAIL)?;
+            program.stmts.extend(tail.stmts);
+        }
+        let returned = session.eval_parsed(program, true)?;
+        let outcome = Outcome {
+            has_explicit_return: returned.is_some(),
+            return_value: returned.unwrap_or_else(Value::empty_object),
+            globals: session.globals(),
+        };
+        emit_json_result(&outcome.result()?, events)?;
+        Ok(None)
     }
 
     fn run(
@@ -241,9 +321,17 @@ impl Request {
         let result = FileModuleResolver::new(&self.root)
             .map_err(|msg| EngineError::Runtime(TeeError::new(msg)))
             .and_then(|resolver| {
+                let runner = if self.options.show_shell {
+                    SimpleTaskRunner::with_live(ShellOutput {
+                        sink: sink(&events, &cancel, "[stderr] "),
+                        pending: Vec::new(),
+                    })
+                } else {
+                    SimpleTaskRunner::new()
+                };
                 let engine = wiring::engine(
-                    Arc::new(SimpleTaskRunner::new()),
-                    std::mem::take(&mut self.args),
+                    Arc::new(runner),
+                    std::mem::take(&mut self.options.script_args),
                     &self.entry,
                     Arc::new(resolver),
                 );
@@ -252,8 +340,13 @@ impl Request {
         let error_location = |e: &TeeError| {
             Location::reported(e.source_id.as_deref().unwrap_or(&self.entry), e.line, e.col)
         };
+        let prefix = if self.options.result_only {
+            "[stderr] "
+        } else {
+            ""
+        };
         let end = match result {
-            Ok(summary) => Notice::End(State::Finished, Some(summary)),
+            Ok(summary) => Notice::End(State::Finished, summary),
             Err(
                 EngineError::Aborted
                 | EngineError::DebugQuit
@@ -264,14 +357,22 @@ impl Request {
             ) => Notice::End(State::Stopped, Some("Execution stopped".into())),
             Err(EngineError::Syntax(e)) => Notice::End(
                 State::Failed(Location::reported(&e.source_id, e.line, e.col)),
-                Some(e.message),
+                Some(format!("{prefix}{}", e.message)),
             ),
-            Err(EngineError::Runtime(e)) => {
-                Notice::End(State::Failed(error_location(&e)), Some(e.positioned()))
-            }
+            Err(EngineError::Runtime(e)) => Notice::End(
+                State::Failed(error_location(&e)),
+                Some(format!("{prefix}{}", e.positioned())),
+            ),
             // A handled failure was sent to stderr before the script's handler ran.
-            Err(EngineError::Handled { error, .. }) => {
-                Notice::End(State::Failed(error_location(&error)), None)
+            Err(EngineError::Handled { error, handler }) => {
+                let diagnostic = if self.options.result_only {
+                    emit_json_result(&handler.value(), &events)
+                        .err()
+                        .map(|e| format!("[stderr] {}", e.positioned()))
+                } else {
+                    None
+                };
+                Notice::End(State::Failed(error_location(&error)), diagnostic)
             }
         };
         let _ = events.send(end);
@@ -329,7 +430,7 @@ impl Execution {
         source: &str,
         path: Option<&Path>,
         breaks: &BTreeSet<u32>,
-        args: Vec<String>,
+        options: Options,
     ) -> io::Result<Self> {
         let path = path.map(java::absolute_normalized);
         let root = path
@@ -343,7 +444,7 @@ impl Execution {
         let request = Request {
             kind,
             text: script_source(source).into_owned(),
-            args,
+            options,
             entry: entry.clone(),
             root,
             breaks: breaks.clone(),
@@ -539,5 +640,31 @@ impl Execution {
             changed = true;
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_shell_handles_partial_utf8_and_shows_a_long_line_before_its_newline() {
+        let (events, received) = mpsc::sync_channel(4);
+        let mut shell = ShellOutput {
+            sink: sink(&events, &AbortHandle::new(), "[stderr] "),
+            pending: Vec::new(),
+        };
+        let word = "한글\r\n".as_bytes();
+        shell.write_all(&word[..1]).unwrap();
+        assert!(received.try_recv().is_err());
+        shell.write_all(&word[1..]).unwrap();
+        assert!(matches!(received.try_recv(), Ok(Notice::Line(s)) if s == "[stderr] 한글"));
+        shell.write_all(&vec![b'x'; LINE_BYTES * 2]).unwrap();
+        assert!(
+            matches!(received.try_recv(), Ok(Notice::Line(s)) if s.ends_with('…') && s.len() == LINE_BYTES + "[stderr] ".len())
+        );
+        shell.write_all(b"more\nnext\n").unwrap();
+        assert!(matches!(received.try_recv(), Ok(Notice::Line(s)) if s == "[stderr] next"));
+        assert!(received.try_recv().is_err());
     }
 }

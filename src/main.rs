@@ -37,7 +37,8 @@ The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 Alt+? or F1 help (:help in vi mode)    F2 switch mode    F4 format
 Tab complete    Ctrl+K check syntax
 F7 run     F8 debug / continue    F9 toggle breakpoint
-Ctrl+F7 run with arguments   Ctrl+F8 debug with arguments   Up/Down recall history
+Ctrl+F7 run / Ctrl+F8 debug with options and arguments   Up/Down recall history
+Tab selects --show-shell, --result-only and -p JSON   Space toggles a checkbox
 Ctrl+T open / hide terminal    Ctrl+G switch input between editor and terminal
 Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
 Mouse wheel scrolls the pane under the pointer

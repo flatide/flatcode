@@ -8,6 +8,7 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::style::Color;
+use propertee_cli::args::Options;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1539,6 +1540,73 @@ fn run_executes_the_unsaved_buffer_in_a_fresh_engine() {
     key(&mut e, KeyCode::F(7));
     let run = wait_execution(&mut e, |r| !r.active());
     assert!(matches!(run.state, State::Failed(Some(_))));
+}
+
+fn result_only_session(source: &str, kind: crate::execution::Kind) -> Box<Execution> {
+    let mut e = editor(source, Mode::Standard);
+    let options = Options {
+        result_only: true,
+        ..Options::default()
+    };
+    e.execution = Some(Box::new(
+        Execution::start(kind, source, None, &e.buffer.breakpoints, options).unwrap(),
+    ));
+    loop {
+        let run = wait_execution(&mut e, |r| {
+            !r.active() || matches!(r.state, State::Paused(_))
+        });
+        if let State::Paused(pause) = &run.state {
+            assert_eq!(
+                pause.at.source, run.entry,
+                "stepping must only show user code"
+            );
+            key(&mut e, KeyCode::F(10));
+        } else {
+            return e.execution.take().unwrap();
+        }
+    }
+}
+
+#[test]
+fn result_only_uses_script_results_even_when_debugging_a_trailing_expression() {
+    use crate::execution::Kind;
+    for kind in [Kind::Run, Kind::Debug] {
+        for (source, expected) in [
+            ("result = 10\nif true then\nreturn null\nend\n23", "null"),
+            ("result = [1, 2]\nPRINT(\"hidden\")\n23", "[1,2]"),
+            ("PRINT(\"hidden\")", "{}"),
+        ] {
+            let run = result_only_session(source, kind);
+            assert!(matches!(run.state, State::Finished), "{:?}", run.output);
+            assert_eq!(run.output.iter().collect::<Vec<_>>(), [expected]);
+        }
+    }
+    let large = format!("\"{}\"", "가".repeat(3000));
+    let run = result_only_session(&format!("return {large}"), Kind::Run);
+    assert_eq!(run.output.back(), Some(&large));
+}
+
+#[test]
+fn result_only_keeps_diagnostics_and_the_error_handlers_return_value() {
+    use crate::execution::Kind;
+    for kind in [Kind::Run, Kind::Debug] {
+        let run = result_only_session(
+            "onerror do\nPRINT(\"hidden\")\nreturn \"recovered\"\nend\nFAIL(\"oops\")",
+            kind,
+        );
+        assert!(matches!(run.state, State::Failed(Some(_))));
+        assert_eq!(run.output.len(), 2, "{:?}", run.output);
+        assert!(run.output[0].starts_with("[stderr]") && run.output[0].contains("oops"));
+        assert_eq!(run.output[1], "\"recovered\"");
+
+        let huge = format!("{}.0", "9".repeat(310));
+        let run = result_only_session(&format!("return [1, {huge}]"), kind);
+        assert!(matches!(run.state, State::Failed(_)));
+        assert_eq!(run.output.len(), 1);
+        assert!(
+            run.output[0].starts_with("[stderr]") && run.output[0].contains("Infinity at result.2")
+        );
+    }
 }
 
 #[test]

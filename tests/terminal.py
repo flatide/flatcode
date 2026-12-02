@@ -594,6 +594,100 @@ def argument_history_sessions(binary, directory):
     assert history.read_text().splitlines() == [edited, raw, r"one two three\ four", "wait"]
 
 
+def runtime_option_sessions(binary, directory):
+    script = directory / "options.tee"
+    gate = directory / "finish-options-shell"
+    shell = ("echo live-out; echo live-err >&2; i=0; "
+             "while [ ! -e finish-options-shell ] && [ $i -lt 100 ]; do sleep .05; i=$((i+1)); done; "
+             "printf tail")
+    script.write_text('PRINT("ordinary" + "-message")\n'
+                      f'r = SHELL({json.dumps(shell)})\n'
+                      'return {"props": _PROPS, "args": _ARGS, "ok": r.ok}')
+    state = directory / "options-state"
+    history = state / "flatcode/run-args.history"
+    history.parent.mkdir(parents=True)
+    legacy = "--result-only -p --show-shell"
+    history.write_text(legacy + "\n")
+    props = '{"label":"한 글","n":2}'
+    result = json.dumps({"props": json.loads(props), "args": legacy.split(), "ok": True},
+                        ensure_ascii=False, separators=(",", ":"))
+    run, debug = "\x1b[18;5~", "\x1b[19;5~"
+    env = {"XDG_STATE_HOME": str(state)}
+
+    with Terminal(binary, directory, "--standard", script.name, env=env) as t:
+        t.expect("F1 Help")
+        t.resize(24, 150)
+        t.process.send_signal(signal.SIGWINCH)
+        t.send(run)
+        t.expect("[ ] --show-shell")
+        t.expect("[ ] --result-only")
+        t.expect("Run args: ")
+        t.send("\x1b[A")
+        t.expect("Run args: " + legacy)
+        t.send("\t \t \t")
+        t.expect("> -p JSON: ")
+        t.paste("[]")
+        t.send("\r")
+        t.expect("-p value must be a JSON object")
+        assert history.read_text().splitlines() == [legacy]
+        t.send("\x7f\x7f")
+        t.paste(props)
+        t.send("\r")
+        # Both streams must arrive in Output before the shell can exit.
+        t.expect("[stderr] live-out")
+        t.expect("[stderr] live-err")
+        gate.touch()
+        t.expect("Run finished | Output")
+        frame = t.expect(result)
+        assert b"[stderr] tail" in frame and b"ordinary-message" not in frame and b"Result: " not in frame
+        t.send("\x11")
+        t.exited()
+
+    with Terminal(binary, directory, "--vi", script.name, env=env) as t:
+        t.expect("VI NORMAL")
+        t.resize(24, 150)
+        t.process.send_signal(signal.SIGWINCH)
+        t.send(debug)
+        t.expect("Debug args: ")
+        t.send("\x1b[A")
+        t.expect("[x] --show-shell")
+        t.expect("[x] --result-only")
+        t.expect("-p JSON: " + props)
+        t.expect("Debug args: " + legacy)
+        t.send("\r")
+        t.expect("line 1:1 (entry)")
+        t.send(run)
+        t.expect("Enter Restart current session")
+        t.send("\x1b[Z")  # Shift+Tab from the args field to -p
+        t.paste('{"n":1e999}')
+        t.send("\r")
+        t.expect("too large to represent")
+        t.send("\x1b")
+        t.expect("Debug paused | Variables")
+        t.send("\x1b[19~")
+        t.expect("Debug finished | Output")
+        frame = t.expect(result)
+        assert b"[stderr] live-err" in frame and b"ordinary-message" not in frame
+        assert len(history.read_text().splitlines()) == 2
+
+        t.send(run)
+        t.expect("Run args: ")
+        t.left("down", 7, 19)  # second option above two history entries, at 24 rows
+        t.left("up", 7, 19)
+        t.expect("> [x] --result-only")
+        t.send("\r")
+        t.expect("Run finished | Output")
+        frame = t.expect('{"props":{},"args":[],"ok":true}')
+        assert b"[stderr]" not in frame and b"ordinary-message" not in frame
+        assert len(history.read_text().splitlines()) == 3  # options-only launches are recalled, too
+        t.send("\x1b[18~")
+        t.expect("Run finished | Output")
+        frame = t.expect('Result: {"props":{},"args":[],"ok":true}')
+        assert b"ordinary-message" in frame and b"[stderr]" not in frame
+        t.send("\x11")
+        t.exited()
+
+
 def output_selection_session(binary, directory):
     path = directory / "copy-output.tee"
     lines = ["01234567.한e\u0301\tZ", "", "01234567END", *(f"more-{n:02}" for n in range(1, 15))]
@@ -1520,6 +1614,7 @@ if __name__ == "__main__":
         vi_visual_session(binary, Path(temp))
         debug_session(binary, Path(temp))
         argument_history_sessions(binary, Path(temp))
+        runtime_option_sessions(binary, Path(temp))
         output_selection_session(binary, Path(temp))
         debug_output_selection_session(binary, Path(temp))
         output_image_session(binary, Path(temp))
@@ -1535,4 +1630,4 @@ if __name__ == "__main__":
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 30 terminal sessions passed.")
+    print("All 32 terminal sessions passed.")

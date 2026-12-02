@@ -5,6 +5,7 @@ use crate::file::ScriptFile;
 use crate::language::{self, Completion, Syntax};
 use crate::shell::{self, Shell, ShellPane};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use propertee_cli::args::Options;
 use propertee_core::interp::DebugCommand;
 use std::borrow::Cow;
 use std::mem;
@@ -19,7 +20,7 @@ mod compare;
 mod tabs;
 mod vi;
 use arguments::ArgumentHistory;
-pub use arguments::ArgumentPrompt;
+pub use arguments::{ArgumentField, ArgumentPrompt, ArgumentRow};
 pub use browser::{BrowserPurpose, FileBrowser};
 use vi::{Operator, ViInput};
 
@@ -52,7 +53,6 @@ pub enum Action {
 }
 
 pub enum PromptKind {
-    Arguments(ArgumentPrompt),
     SaveAs(Option<Action>),
     Find { forward: bool },
     ReplaceFind,
@@ -63,10 +63,6 @@ pub enum PromptKind {
 impl PromptKind {
     pub fn label(&self) -> &'static str {
         match self {
-            PromptKind::Arguments(prompt) => match prompt.kind {
-                Kind::Run => "Run args: ",
-                Kind::Debug => "Debug args: ",
-            },
             PromptKind::SaveAs(_) => "Save as: ",
             PromptKind::Find { forward: true } => "Find: ",
             PromptKind::Find { forward: false } => "Find backward: ",
@@ -130,6 +126,7 @@ pub enum Panel {
     Editing,
     Help,
     Browser(FileBrowser),
+    Arguments(ArgumentPrompt),
     Prompt(PromptKind, Input),
     Confirm(Action),
 }
@@ -351,7 +348,7 @@ impl Document {
         };
     }
 
-    fn launch(&mut self, kind: Kind, args: Vec<String>) {
+    fn launch(&mut self, kind: Kind, options: Options) {
         self.reset_pending_input();
         self.found = None;
         // Finish cancelling the old worker before the new script can produce side effects.
@@ -361,7 +358,7 @@ impl Document {
             self.buffer.text(),
             self.file.path.as_deref(),
             &self.buffer.breakpoints,
-            args,
+            options,
         ) {
             Ok(run) => self.execution = Some(Box::new(run)),
             Err(e) => self.message = format!("Could not start {}: {e}", kind.name()),
@@ -396,11 +393,11 @@ impl Document {
             KeyCode::Esc if !run.active() => return,
             KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => run.stop(),
             KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
-                self.launch(Kind::Run, Vec::new());
+                self.launch(Kind::Run, Options::default());
                 return;
             }
             KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
-                self.launch(Kind::Debug, Vec::new());
+                self.launch(Kind::Debug, Options::default());
                 return;
             }
             KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
@@ -567,10 +564,9 @@ impl Editor {
                 match &mut doc.panel {
                     Panel::Editing if doc.execution.is_some() => {}
                     Panel::Editing if doc.mode.vi_command() => doc.message.clear(),
-                    // Keep words separated when pasting whitespace into the single-line argument field.
-                    Panel::Prompt(PromptKind::Arguments(_), input) => {
+                    Panel::Arguments(prompt) => {
                         doc.message.clear();
-                        input.insert(&text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " "));
+                        prompt.paste(&text);
                     }
                     Panel::Prompt(_, input) => input.insert(&text),
                     Panel::Browser(browser) => {
@@ -835,7 +831,6 @@ impl Editor {
 
     fn submit(&mut self, kind: PromptKind, input: Input) {
         match kind {
-            PromptKind::Arguments(prompt) => self.submit_arguments(prompt, input),
             PromptKind::Find { forward } => {
                 if !input.value.is_empty() {
                     self.search = input.value
@@ -899,8 +894,8 @@ impl Editor {
             ("comment", "") => self.buffer.comment_lines(LineComment::Add),
             ("uncomment", "") => self.buffer.comment_lines(LineComment::Remove),
             ("terminal", "") => self.toggle_shell(),
-            ("run", "") => self.launch(Kind::Run, Vec::new()),
-            ("debug", "") => self.launch(Kind::Debug, Vec::new()),
+            ("run", "") => self.launch(Kind::Run, Options::default()),
+            ("debug", "") => self.launch(Kind::Debug, Options::default()),
             ("break", "") => self.breakpoint(),
             ("help", "") => self.panel = Panel::Help,
             ("", "") => {}
@@ -1067,19 +1062,19 @@ impl Editor {
                 }
                 return;
             }
-            Panel::Prompt(mut kind, mut input) => {
-                if let PromptKind::Arguments(prompt) = &mut kind {
-                    self.message.clear();
-                    if matches!(k.code, KeyCode::Up | KeyCode::Down) {
-                        prompt.navigate(
-                            k.code == KeyCode::Up,
-                            &self.argument_history.entries,
-                            &mut input,
-                        );
-                        self.panel = Panel::Prompt(kind, input);
-                        return;
+            Panel::Arguments(mut prompt) => {
+                self.message.clear();
+                match k.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => self.submit_arguments(prompt),
+                    _ => {
+                        prompt.key(k, &self.argument_history.entries);
+                        self.panel = Panel::Arguments(prompt);
                     }
                 }
+                return;
+            }
+            Panel::Prompt(kind, mut input) => {
                 match k.code {
                     KeyCode::Esc => {}
                     KeyCode::Enter => self.submit(kind, input),
@@ -1190,8 +1185,8 @@ impl Editor {
             KeyCode::F(4) => self.format(),
             KeyCode::F(5) => self.prompt(PromptKind::ReplaceFind, String::new()),
             KeyCode::F(6) => self.prompt(PromptKind::SaveAs(None), String::new()),
-            KeyCode::F(7) => self.launch(Kind::Run, Vec::new()),
-            KeyCode::F(8) => self.launch(Kind::Debug, Vec::new()),
+            KeyCode::F(7) => self.launch(Kind::Run, Options::default()),
+            KeyCode::F(8) => self.launch(Kind::Debug, Options::default()),
             KeyCode::F(9) => self.breakpoint(),
             KeyCode::Char('F' | 'f')
                 if k.modifiers.contains(KeyModifiers::ALT)

@@ -1,6 +1,8 @@
 use crate::buffer::{cell_width, display_width, Side};
-use crate::editor::{BrowserPurpose, Editor, FileBrowser, Input, Panel, PromptKind};
-use crate::execution::{pane_height, Execution, State, Tab};
+use crate::editor::{
+    ArgumentField, ArgumentPrompt, ArgumentRow, BrowserPurpose, Editor, FileBrowser, Input, Panel,
+};
+use crate::execution::{pane_height, Execution, Kind, State, Tab};
 use crate::language::Completion;
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
 use crossterm::event::{
@@ -31,7 +33,7 @@ const HELP: &[&str] = &[
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Wheel Scroll   Drag output/shell text Copy   Alt+Up/Down or drag title Resize",
     "Output images: Ctrl+click open   Drag path, then Enter open / m new window",
-    "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 With arguments   F9 Break   F12 Stop",
+    "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
     "Run pane: Up/Down source, PgUp/PgDn scroll, Left/Right pan, Esc stop/back",
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
@@ -559,7 +561,11 @@ impl View {
             }
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && mouse.column < size.0
-                && e.select_argument_at(usize::from(mouse.row), panes.execution.start)
+                && e.select_argument_at(
+                    usize::from(mouse.row),
+                    panes.execution.start,
+                    size.1.checked_sub(1) == Some(mouse.row),
+                )
             {
                 return Update::Redraw;
             }
@@ -900,6 +906,7 @@ impl View {
         let row = b.row();
         let col = b.column();
         let source_cursor = active.cursor(&b.view, row, col, body);
+        let mut props_caret = None;
         queue!(out, Hide)?;
         for y in 0..body {
             clear_row(out, y)?;
@@ -913,15 +920,35 @@ impl View {
                 }
                 continue;
             }
-            if let Panel::Prompt(PromptKind::Arguments(prompt), _) = &e.panel {
+            if let Panel::Arguments(prompt) = &e.panel {
                 let entries = &e.argument_history.entries;
-                if let Some(i) = prompt.entry_at(entries.len(), body, y) {
-                    let marker = if prompt.selected == Some(i) {
-                        "> "
-                    } else {
-                        "  "
-                    };
-                    text(out, &format!("{marker}{}", entries[i]), 0, width)?;
+                if let Some(row) = prompt.row_at(entries.len(), body, y) {
+                    match row {
+                        ArgumentRow::History(i) => {
+                            let marker = if prompt.selected == Some(i) {
+                                "> "
+                            } else {
+                                "  "
+                            };
+                            let label = ArgumentPrompt::history_label(&entries[i]);
+                            text(out, &format!("{marker}{label}"), 0, width)?;
+                        }
+                        ArgumentRow::Option(ArgumentField::Props)
+                            if prompt.field == ArgumentField::Props =>
+                        {
+                            let x = input_line(out, "> -p JSON: ", &prompt.values.props, width)?;
+                            props_caret = Some((x, y));
+                        }
+                        ArgumentRow::Option(field) => {
+                            let marker = if prompt.field == field { "> " } else { "  " };
+                            text(
+                                out,
+                                &format!("{marker}{}", prompt.option_label(field)),
+                                0,
+                                width,
+                            )?;
+                        }
+                    }
                     continue;
                 }
             }
@@ -950,10 +977,10 @@ impl View {
                 BrowserPurpose::Open => "Up/Down Select   Tab Mark   Enter/Click Open   Left Parent   Type path   Esc Cancel",
                 BrowserPurpose::Compare => "Up/Down Select   Enter/Click Compare   Left Parent   Type path   Esc Cancel",
             })),
-            Panel::Prompt(PromptKind::Arguments(_), _) => Some(if e.execution.as_deref().is_some_and(Execution::active) {
-                "Enter Restart current session   Up/Down or click History   Esc Cancel"
+            Panel::Arguments(_) => Some(if e.execution.as_deref().is_some_and(Execution::active) {
+                "Enter Restart current session   Tab Fields   Space Toggle   Up/Down History   Esc Cancel"
             } else {
-                "Enter Start   Up/Down or click History   Esc Cancel"
+                "Enter Start   Tab Fields   Space Toggle   Up/Down History   Esc Cancel"
             }),
             _ => None,
         };
@@ -1069,6 +1096,27 @@ impl View {
             }
             (None, Panel::Prompt(kind, input), None) => {
                 caret = Some((input_line(out, kind.label(), input, width)?, height - 1));
+            }
+            (None, Panel::Arguments(prompt), None) => {
+                let label = match prompt.kind {
+                    Kind::Run => "Run args: ",
+                    Kind::Debug => "Debug args: ",
+                };
+                if body == 0 && prompt.field == ArgumentField::Props {
+                    caret = Some((
+                        input_line(out, "-p JSON: ", &prompt.values.props, width)?,
+                        height - 1,
+                    ));
+                } else if body == 0 && prompt.field != ArgumentField::Args {
+                    text(out, &prompt.option_label(prompt.field), 0, width)?;
+                } else {
+                    let x = input_line(out, label, &prompt.values.args, width)?;
+                    caret = if prompt.field == ArgumentField::Args {
+                        Some((x, height - 1))
+                    } else {
+                        props_caret
+                    };
+                }
             }
             (None, Panel::Browser(browser), None) => {
                 let label = match browser.purpose {
