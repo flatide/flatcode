@@ -42,9 +42,13 @@ impl Drop for Scratch {
 }
 
 fn editor(text: &str, mode: Mode) -> Editor {
+    editor_for(None, text, mode)
+}
+
+fn editor_for(name: Option<&str>, text: &str, mode: Mode) -> Editor {
     Editor::new(
         ScriptFile {
-            path: None,
+            path: name.map(PathBuf::from),
             original: Some(text.into()),
         },
         mode,
@@ -80,6 +84,19 @@ fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
 fn prompt_value(e: &mut Editor, s: &Path) {
     paste(e, s.to_str().unwrap());
     key(e, KeyCode::Enter);
+}
+
+fn rendered(
+    view: &mut View,
+    e: &mut Editor,
+    (width, height): (u16, u16),
+    colors: bool,
+) -> vt100::Screen {
+    let mut frame = Vec::new();
+    view.draw(&mut frame, e, (width, height), colors).unwrap();
+    let mut terminal = vt100::Parser::new(height.try_into().unwrap(), width.try_into().unwrap(), 0);
+    terminal.process(&frame);
+    terminal.screen().clone()
 }
 
 #[test]
@@ -168,7 +185,7 @@ fn handler_keywords_and_thread_builtins_are_highlighted_and_completed() {
 
 #[test]
 fn accepting_completion_replaces_the_whole_token_and_undo_restores_it() {
-    let mut e = editor("PRIold()", Mode::Standard);
+    let mut e = editor_for(Some("item.tee"), "PRIold()", Mode::Standard);
     e.buffer.go(3, false);
     key(&mut e, KeyCode::Tab);
     assert!(e.completion.is_some());
@@ -236,14 +253,14 @@ fn formatting_monitor_and_member_access_keeps_the_same_parse() {
 fn format_and_check_follow_the_runtimes_handler_rules() {
     let source = "onerror error do\nPRINT(error.message)\nend\nfunction on() do\nonstop stop do\nreturn stop.message\nend\nend\non ()";
     let expected = "onerror error do\n    PRINT(error.message)\nend\nfunction on() do\n    onstop stop do\n        return stop.message\n    end\nend\non()";
-    let mut e = editor(source, Mode::Standard);
+    let mut e = editor_for(Some("handler.tee"), source, Mode::Standard);
     key(&mut e, KeyCode::F(4));
     assert_eq!(e.buffer.text(), expected);
     ctrl(&mut e, 'k');
     assert_eq!(e.message, "Syntax OK");
 
     for old in ["on error do\nend", "function f() do\non stop do\nend\nend"] {
-        let mut e = editor(old, Mode::Standard);
+        let mut e = editor_for(Some("handler.tee"), old, Mode::Standard);
         ctrl(&mut e, 'k');
         assert!(e.message.starts_with("syntax error at "), "{}", e.message);
     }
@@ -255,7 +272,7 @@ fn format_and_check_follow_the_runtimes_handler_rules() {
             "at the end of a function",
         ),
     ] {
-        let mut e = editor(source, Mode::Standard);
+        let mut e = editor_for(Some("handler.tee"), source, Mode::Standard);
         ctrl(&mut e, 'k');
         assert!(e.message.contains(reason), "{}", e.message);
         assert_eq!(e.buffer.cursor(), source.find(handler).unwrap());
@@ -295,9 +312,74 @@ fn syntax_check_uses_unsaved_text_without_running_or_saving_it() {
 }
 
 #[test]
+fn plain_text_skips_the_syntax_checker_formatter_and_completions() {
+    for name in [
+        None,
+        Some("README"),
+        Some("notes.txt"),
+        Some("backup.tee.bak"),
+        Some("a.jsonl"),
+    ] {
+        let mut e = editor_for(name, "if true then\r\nPRI", Mode::Standard);
+        assert!(e.syntax.is_none());
+
+        ctrl(&mut e, 'a');
+        let selection = e.buffer.selection();
+        ctrl(&mut e, 'k');
+        assert_eq!(e.message, "Syntax checking is off for plain text");
+        assert_eq!(e.buffer.selection(), selection);
+        key(&mut e, KeyCode::F(4));
+        assert_eq!(e.buffer.revision, 0);
+        assert_eq!(e.buffer.text(), "if true then\r\nPRI");
+
+        modified(&mut e, KeyCode::End, KeyModifiers::CONTROL);
+        key(&mut e, KeyCode::Tab);
+        assert!(e.completion.is_none());
+        assert_eq!(e.buffer.line(1), "PRI ");
+        modified(&mut e, KeyCode::Home, KeyModifiers::CONTROL);
+        key(&mut e, KeyCode::End);
+        key(&mut e, KeyCode::Enter);
+        assert_eq!(e.buffer.text(), "if true then\r\n\r\nPRI ");
+    }
+}
+
+#[test]
+fn save_as_changes_syntax_only_after_a_successful_save() {
+    let dir = Scratch::new();
+    let mut e = Editor::new(ScriptFile::default(), Mode::Standard);
+    paste(&mut e, "return 7");
+    ctrl(&mut e, 's');
+    prompt_value(&mut e, &dir.path("example.TEE"));
+    ctrl(&mut e, 'k');
+    assert_eq!(e.message, "Syntax OK");
+
+    let existing = dir.path("occupied.txt");
+    fs::write(&existing, "keep").unwrap();
+    key(&mut e, KeyCode::F(6));
+    prompt_value(&mut e, &existing);
+    assert!(e.syntax.is_some());
+    assert_eq!(fs::read_to_string(existing).unwrap(), "keep");
+
+    key(&mut e, KeyCode::F(6));
+    prompt_value(&mut e, &dir.path("example.txt"));
+    assert!(e.syntax.is_none());
+    assert_eq!(e.buffer.text(), "return 7");
+    ctrl(&mut e, 'a');
+    paste(&mut e, r#"{"key":true}"#);
+    key(&mut e, KeyCode::F(6));
+    prompt_value(&mut e, &dir.path("config.JsOn"));
+    ctrl(&mut e, 'k');
+    assert_eq!(e.message, "Syntax OK");
+    ctrl(&mut e, 'n');
+    assert!(e.syntax.is_none());
+    e.select_tab(0);
+    assert!(e.syntax.is_some());
+}
+
+#[test]
 fn syntax_check_locates_the_first_error_and_rechecks_the_correction() {
     let text = "x=\"첫째\r둘째\"\r\n\tvalue = \"🙂\" + )";
-    let mut e = editor(text, Mode::ViNormal);
+    let mut e = editor_for(Some("broken.tee"), text, Mode::ViNormal);
     typed(&mut e, ":check");
     key(&mut e, KeyCode::Enter);
     assert!(
@@ -318,7 +400,7 @@ fn syntax_check_locates_the_first_error_and_rechecks_the_correction() {
         ("x=1\ny=@", 6),
         ("x=1\ne\u{301}=2", 4), // cursor on the grapheme containing the invalid accent
     ] {
-        let mut e = editor(source, Mode::Standard);
+        let mut e = editor_for(Some("broken.tee"), source, Mode::Standard);
         ctrl(&mut e, 'k');
         assert!(e.message.starts_with("syntax error at "), "{}", e.message);
         assert_eq!(e.buffer.cursor(), at);
@@ -327,7 +409,7 @@ fn syntax_check_locates_the_first_error_and_rechecks_the_correction() {
 
 #[test]
 fn newline_and_paste_use_the_documents_line_ending() {
-    let mut e = editor("if true then\r\nend", Mode::Standard);
+    let mut e = editor_for(Some("indent.tee"), "if true then\r\nend", Mode::Standard);
     key(&mut e, KeyCode::End);
     key(&mut e, KeyCode::Enter);
     paste(&mut e, "x\ny");
@@ -999,29 +1081,33 @@ fn opening_a_file_keeps_an_explicitly_split_untitled_tab() {
 
 #[test]
 fn completion_menu_fits_inside_the_focused_split() {
-    let mut e = editor(
+    let mut e = editor_for(
+        Some("complete.tee"),
         "                  PRI\nreference\nreference",
         Mode::Standard,
     );
+    ctrl(&mut e, 'n');
+    e.select_tab(0);
     key(&mut e, KeyCode::End);
     ctrl(&mut e, '4');
     ctrl(&mut e, 'l');
     key(&mut e, KeyCode::Tab);
     assert!(e.completion.is_some());
-    let mut frame = Vec::new();
-    View::default()
-        .draw(&mut frame, &mut e, (49, 9), false)
-        .unwrap();
-    let mut parser = vt100::Parser::new(9u16.try_into().unwrap(), 49u16.try_into().unwrap(), 0);
-    parser.process(&frame);
-    let screen = parser.screen();
-    for row in [1, 2] {
+    let mut view = View::default();
+    let screen = rendered(&mut view, &mut e, (49, 9), false);
+    assert!(screen
+        .contents_between(0, 0, 0, 49)
+        .contains("1 complete.tee"));
+    for row in [2, 3] {
         assert!(screen.contents_between(row, 0, row, 24).contains("PRINT"));
         assert_eq!(screen.contents_between(row, 24, row, 25), "│");
         assert!(screen
             .contents_between(row, 25, row, 49)
             .contains("reference"));
     }
+    let short = rendered(&mut view, &mut e, (49, 4), false);
+    assert!(short.contents_between(0, 0, 0, 49).contains("2 [untitled]"));
+    assert_eq!(short.cursor_position().0, 1);
 }
 
 #[test]
@@ -1161,12 +1247,9 @@ fn split_diff_clips_each_side_and_renders_markers_without_color() {
 #[test]
 fn switching_tabs_restores_a_scrolled_view_even_if_the_caret_is_off_screen() {
     fn top_line(view: &mut View, e: &mut Editor, size: (u16, u16)) -> String {
-        let mut frame = Vec::new();
-        view.draw(&mut frame, e, size, false).unwrap();
-        let mut terminal =
-            vt100::Parser::new(size.1.try_into().unwrap(), size.0.try_into().unwrap(), 0);
-        terminal.process(&frame);
-        terminal.screen().contents_between(0, 0, 0, size.0)
+        let screen = rendered(view, e, size, false);
+        let row = e.body_rows(size.1).start as u16;
+        screen.contents_between(row, 0, row, size.0)
     }
     let lines = (0..35)
         .map(|i| format!("source row {i}\n"))
@@ -1308,7 +1391,11 @@ fn save_through_a_symlink_preserves_the_link_mode_and_mixed_endings() {
 
 #[test]
 fn viewport_clips_wide_text_and_never_replays_file_controls() {
-    let mut e = editor("1234567한글\t👩‍💻\n\x1b]0;injected\x07\nPRI", Mode::Standard);
+    let mut e = editor_for(
+        Some("wide.tee"),
+        "1234567한글\t👩‍💻\n\x1b]0;injected\x07\nPRI",
+        Mode::Standard,
+    );
     let mut view = View::default();
     let buffer = &mut e.buffer;
     buffer.go(buffer.text().len(), false);
@@ -1457,7 +1544,7 @@ fn commenting_the_current_line_tracks_the_caret_and_keeps_empty_line_breakpoints
 
 #[test]
 fn newline_dedents_else_and_end_as_a_single_edit() {
-    let mut e = editor("if true then\n    else", Mode::Standard);
+    let mut e = editor_for(Some("indent.tee"), "if true then\n    else", Mode::Standard);
     modified(&mut e, KeyCode::End, KeyModifiers::CONTROL);
     key(&mut e, KeyCode::Enter);
     assert_eq!(e.buffer.text(), "if true then\nelse\n    ");

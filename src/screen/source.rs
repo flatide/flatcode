@@ -8,9 +8,11 @@ use crossterm::style::{
     Attribute, Color, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
 };
 use std::io::{self, Write};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct SourceLayout {
+    pub rows: Range<usize>,
     first: SourcePane,
     second: Option<SourcePane>,
 }
@@ -24,7 +26,7 @@ pub(super) struct SourcePane {
 }
 
 impl SourceLayout {
-    pub fn new(buffer: &Buffer, width: usize) -> Self {
+    pub fn new(buffer: &Buffer, width: usize, rows: Range<usize>) -> Self {
         let digits = buffer.rows().to_string().len();
         let pane = |side, x, width| SourcePane {
             side,
@@ -35,11 +37,13 @@ impl SourceLayout {
         if buffer.split_side().is_some() && width >= 3 {
             let divider = (width - 1) / 2;
             Self {
+                rows,
                 first: pane(Side::Left, 0, divider),
                 second: Some(pane(Side::Right, divider + 1, width - divider - 1)),
             }
         } else {
             Self {
+                rows,
                 first: pane(buffer.split_side().unwrap_or(Side::Left), 0, width),
                 second: None,
             }
@@ -61,8 +65,9 @@ impl SourceLayout {
             .find(|pane| (pane.x..pane.x + pane.width).contains(&usize::from(x)))
     }
 
-    pub fn follow(&self, buffer: &mut Buffer, height: usize) {
+    pub fn follow(&self, buffer: &mut Buffer) {
         // Keep the reference pane anchored when the terminal or lower panels resize.
+        let height = self.rows.len();
         let pane = self.active(buffer);
         if height == 0 || pane.width == 0 {
             return;
@@ -98,7 +103,8 @@ impl SourceLayout {
         run: Option<&Execution>,
         colors: bool,
     ) -> io::Result<()> {
-        self.first.draw_row(out, e, y, run, colors)?;
+        let row = y - self.rows.start;
+        self.first.draw_row(out, e, row, run, colors)?;
         if let Some(right) = self.second {
             queue!(
                 out,
@@ -107,7 +113,7 @@ impl SourceLayout {
                 Print("│"),
                 MoveTo(right.x as u16, y as u16)
             )?;
-            right.draw_row(out, e, y, run, colors)?;
+            right.draw_row(out, e, row, run, colors)?;
         }
         Ok(())
     }
@@ -119,16 +125,20 @@ impl SourcePane {
         view: &BufferView,
         row: usize,
         column: usize,
-        height: usize,
+        rows: &Range<usize>,
     ) -> Option<(usize, usize)> {
         let y = row.checked_sub(view.viewport.top)?;
         let col = column.checked_sub(view.viewport.left)?;
-        (y < height && col < self.width - self.gutter).then_some((self.x + self.gutter + col, y))
+        (y < rows.len() && col < self.width - self.gutter)
+            .then_some((self.x + self.gutter + col, rows.start + y))
     }
 
-    pub fn offset(&self, buffer: &Buffer, cell: CellPosition, rows: usize) -> usize {
+    pub fn offset(&self, buffer: &Buffer, cell: CellPosition, rows: &Range<usize>) -> usize {
         let viewport = &buffer.view_on(self.side).viewport;
-        let row = viewport.top + usize::from(cell.0).min(rows.saturating_sub(1));
+        let row = viewport.top
+            + usize::from(cell.0)
+                .saturating_sub(rows.start)
+                .min(rows.len().saturating_sub(1));
         if row >= buffer.rows() {
             return buffer.text().len();
         }
@@ -164,7 +174,9 @@ impl SourcePane {
             if colors {
                 queue!(
                     out,
-                    SetForegroundColor(if b.row_at(view.cursor()) == row {
+                    SetForegroundColor(if e.syntax.is_none() {
+                        Color::White
+                    } else if b.row_at(view.cursor()) == row {
                         Color::Cyan
                     } else {
                         Color::DarkGrey
@@ -194,7 +206,7 @@ impl SourcePane {
             )?;
             queue!(out, SetAttribute(Attribute::Reset))?;
         }
-        let background = (colors && marked).then_some(if failed {
+        let background = (colors && e.syntax.is_some() && marked).then_some(if failed {
             Color::DarkRed
         } else {
             Color::DarkBlue
@@ -211,7 +223,16 @@ impl SourcePane {
         background: Option<Color>,
     ) -> io::Result<()> {
         let start = e.buffer.start(row);
-        let spans = &e.syntax.tokens;
+        let spans = e
+            .syntax
+            .as_ref()
+            .filter(|_| colors)
+            .map_or(&[][..], |s| s.tokens.as_slice());
+        let base_color = if colors && e.syntax.is_none() {
+            Color::White
+        } else {
+            Color::Reset
+        };
         let mut token = spans.partition_point(|t| t.piece.end <= start);
         let view = e.buffer.view_on(self.side);
         let selection = view.selection(&e.buffer).or_else(|| e.found.clone());
@@ -233,11 +254,7 @@ impl SourcePane {
                 while spans.get(token).is_some_and(|t| t.piece.end <= at) {
                     token += 1;
                 }
-                let color = if colors {
-                    spans.get(token).map_or(Color::Reset, |t| t.color)
-                } else {
-                    Color::Reset
-                };
+                let color = spans.get(token).map_or(base_color, |t| t.color);
                 let selected = selection.as_ref().is_some_and(|r| r.contains(&at));
                 if (color, selected) != previous {
                     queue!(

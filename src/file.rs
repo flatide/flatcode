@@ -34,6 +34,13 @@ pub fn path_key(path: &Path) -> PathBuf {
 }
 
 impl ScriptFile {
+    pub fn supports_syntax(&self) -> bool {
+        self.path
+            .as_deref()
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tee") || ext.eq_ignore_ascii_case("json"))
+    }
+
     pub fn open(path: PathBuf) -> io::Result<Self> {
         let original = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => Some(fs::read_to_string(&path)?),

@@ -2,7 +2,6 @@
 //! Keeping counts outside the parser lets one counted edit share a register and undo record.
 
 use super::{printable, Clipboard, Document, Editor, Mode, PromptKind};
-use crate::language;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use reedline::{
     Direction, EditCommand, EditMode, Granularity, MotionTarget, PromptEditMode, PromptViMode,
@@ -489,7 +488,7 @@ impl Editor {
                 let row = b.row();
                 if edit == C::InsertNewlineBelow {
                     b.go(b.end(row), false);
-                    language::insert_newline(b);
+                    self.insert_newline();
                 } else {
                     let at = b.start(row);
                     let line = b.line(row);

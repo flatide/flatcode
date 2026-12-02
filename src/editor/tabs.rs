@@ -2,6 +2,7 @@ use super::{Action, Document, Editor, Mode, Panel};
 use crate::file::{path_key, ScriptFile};
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 impl Editor {
@@ -161,11 +162,10 @@ impl Editor {
         }
     }
 
-    pub fn tab_bar_visible(&self, height: u16) -> bool {
-        self.tabs.len() > 1 && height >= 4 && !matches!(self.panel, Panel::Browser(_) | Panel::Help)
-    }
-
-    pub fn body_rows(&self, height: u16) -> usize {
-        usize::from(height.saturating_sub(2)) - usize::from(self.tab_bar_visible(height))
+    pub fn body_rows(&self, height: u16) -> Range<usize> {
+        let tabs = self.tabs.len() > 1
+            && height >= 4
+            && !matches!(self.panel, Panel::Browser(_) | Panel::Help);
+        usize::from(tabs)..usize::from(height.saturating_sub(2))
     }
 }

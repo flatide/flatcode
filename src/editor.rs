@@ -140,7 +140,7 @@ enum Clipboard {
 pub struct Document {
     pub buffer: Buffer,
     pub file: ScriptFile,
-    pub syntax: Syntax,
+    pub syntax: Option<Syntax>,
     pub mode: Mode,
     pub panel: Panel,
     pub execution: Option<Box<Execution>>,
@@ -219,7 +219,7 @@ impl Document {
             buffer.begin_visual();
         }
         Self {
-            syntax: Syntax::new(buffer.text()),
+            syntax: file.supports_syntax().then(|| Syntax::new(buffer.text())),
             buffer,
             file,
             mode,
@@ -330,6 +330,10 @@ impl Document {
     }
 
     fn format(&mut self) {
+        if self.syntax.is_none() {
+            self.message = "Formatting is off for plain text".into();
+            return;
+        }
         self.message = match language::format_buffer(&mut self.buffer) {
             Ok(true) => "Formatted".into(),
             Ok(false) => "Already formatted".into(),
@@ -338,6 +342,10 @@ impl Document {
     }
 
     fn check_syntax(&mut self) {
+        if self.syntax.is_none() {
+            self.message = "Syntax checking is off for plain text".into();
+            return;
+        }
         self.message = match language::check_syntax(self.buffer.text()) {
             Ok(()) => "Syntax OK".into(),
             Err(e) => {
@@ -346,6 +354,15 @@ impl Document {
                 e.message
             }
         };
+    }
+
+    fn insert_newline(&mut self) {
+        if self.syntax.is_some() {
+            language::insert_newline(&mut self.buffer);
+        } else {
+            let newline = self.buffer.newline().to_owned();
+            self.buffer.insert(&newline);
+        }
     }
 
     fn launch(&mut self, kind: Kind, options: Options) {
@@ -434,7 +451,8 @@ impl Document {
         }
         if let Some(c) = self
             .syntax
-            .complete(self.buffer.text(), self.buffer.cursor())
+            .as_ref()
+            .and_then(|syntax| syntax.complete(self.buffer.text(), self.buffer.cursor()))
         {
             match c.choices.len() {
                 0 => self.message = "No completions".into(),
@@ -585,7 +603,9 @@ impl Editor {
         }
         if tab == (self.active, self.tabs.len()) && self.buffer.revision != revision {
             let doc = &mut self.tabs[self.active];
-            doc.syntax.refresh(doc.buffer.text());
+            if let Some(syntax) = &mut doc.syntax {
+                syntax.refresh(doc.buffer.text());
+            }
             self.found = None;
         }
         if self.mode == Mode::ViNormal {
@@ -675,7 +695,10 @@ impl Editor {
     }
 
     pub fn shell_height(&self, window_height: u16) -> usize {
-        shell::pane_height(self.body_rows(window_height), self.preferred_shell_rows)
+        shell::pane_height(
+            self.body_rows(window_height).len(),
+            self.preferred_shell_rows,
+        )
     }
 
     pub fn preferred_shell_rows(&self) -> Option<usize> {
@@ -683,7 +706,7 @@ impl Editor {
     }
 
     pub fn set_shell_height(&mut self, requested: usize) {
-        let body = self.body_rows(self.size.1);
+        let body = self.body_rows(self.size.1).len();
         let rows = shell::pane_height(body, Some(requested));
         if rows != self.shell_height(self.size.1) {
             self.set_shell_preference(Some(rows));
@@ -783,7 +806,13 @@ impl Editor {
         };
         let result = self.check_save_path(&path).and_then(|()| {
             let doc = &mut self.tabs[self.active];
-            doc.file.save(path.clone(), doc.buffer.text())
+            doc.file.save(path.clone(), doc.buffer.text())?;
+            let enabled = doc.file.supports_syntax();
+            if enabled != doc.syntax.is_some() {
+                doc.syntax = enabled.then(|| Syntax::new(doc.buffer.text()));
+                doc.completion = None;
+            }
+            Ok(())
         });
         match result {
             Ok(()) => {
@@ -1208,7 +1237,7 @@ impl Editor {
             KeyCode::Tab if shift => b.indent_lines(true),
             KeyCode::Tab => self.complete(true),
             KeyCode::BackTab => b.indent_lines(true),
-            KeyCode::Enter => language::insert_newline(b),
+            KeyCode::Enter => doc.insert_newline(),
             KeyCode::Backspace => b.delete(true),
             KeyCode::Delete => b.delete(false),
             KeyCode::Char(c) if printable(k) => b.type_char(c),

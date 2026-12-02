@@ -240,6 +240,40 @@ def vi_count_session(binary, directory):
     assert path.read_bytes() == b"\r\n".join(lines[:29] + lines[41:])
 
 
+def file_syntax_session(binary, directory):
+    source = 'PRINT("한글", 7) // note'
+    with Terminal(binary, directory, "--standard", env={"NO_COLOR": ""}) as t:
+        def save_as(name):
+            t.expect("Save as: ")
+            t.paste(name)
+            t.send("\r")
+
+        t.expect("F1 Help")
+        t.paste(source)
+        t.expect("\x1b[38;5;15m" + source)  # the whole unnamed line is white
+        t.send("\x0b")
+        t.expect("Syntax checking is off for plain text")
+        t.send("\x13")
+        save_as("colored.TEE")
+        t.expect("\x1b[38;5;14mPRINT")
+        t.expect('\x1b[38;5;10m"한글"')
+        t.expect("Saved colored.TEE")
+        t.send("\x1b[17~")  # F6, same text under another extension
+        save_as("colored.JsOn")
+        t.expect("Saved colored.JsOn")
+        t.send("\x0b")
+        t.expect("Syntax OK")  # .json keeps the existing ProperTee checker
+        t.send("\x1b[17~")
+        save_as("plain.log")
+        t.expect("\x1b[38;5;15m" + source)
+        t.expect("Saved plain.log")
+        t.send("\x0b")
+        t.expect("Syntax checking is off for plain text")
+        t.send("\x11")
+        t.exited()
+    assert (directory / "plain.log").read_text() == source
+
+
 def file_tabs_session(binary, directory):
     root = directory / "tabs"
     root.mkdir()
@@ -247,16 +281,23 @@ def file_tabs_session(binary, directory):
     for number, path in enumerate((a, b, c), 1):
         path.write_text(f"return {number}")
     with Terminal(binary, root, "--standard", a.name, b.name) as t:
-        t.expect("1 a.tee")
+        t.expect("\x1b[1;1H\x1b[0m\x1b[2K\x1b[7m1 a.tee")
         t.expect("2 b.tee")
         t.expect("F1 Help")
+        t.left("down", 6, 2)  # first source row below the tabs
+        t.left("up", 6, 2)
+        t.expect("Ln 1  Col 3")
+        t.wheel("down", 4, 1)
+        t.expect("EDIT  b.tee")
+        t.wheel("up", 4, 1)
+        t.expect("EDIT  a.tee")
         t.send("\x01")
         t.paste("return 10")
         t.expect("1* a.tee")
         t.send("\x1b[1;3C")  # Alt+Right
         t.expect("EDIT  b.tee")
-        t.left("down", 3, 22)  # tab strip immediately above the status line
-        t.left("up", 3, 22)
+        t.left("down", 3, 1)
+        t.left("up", 3, 1)
         t.expect("EDIT [+]  a.tee")
         t.send("\x1b[18~")
         t.expect("Result: 10")
@@ -268,8 +309,8 @@ def file_tabs_session(binary, directory):
         t.left("up", 6, 5, modifiers=16)
         t.expect("세 번째.tee [x]")
         t.send("\r")
-        t.expect("Run finished | Output")
         t.expect("3 세 번째.tee")
+        t.expect("Run finished | Output")
         t.send("\x1b[1;3D")  # wrap from the first tab to the last
         t.expect("F1 Help")
         t.send("\x01")
@@ -1705,6 +1746,7 @@ if __name__ == "__main__":
         help_shortcut_session(binary, Path(temp))
         file_browser_session(binary, Path(temp))
         file_tabs_session(binary, Path(temp))
+        file_syntax_session(binary, Path(temp))
         current_file_split_session(binary, Path(temp))
         split_debug_session(binary, Path(temp))
         diff_session(binary, Path(temp))
@@ -1731,4 +1773,4 @@ if __name__ == "__main__":
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 33 terminal sessions passed.")
+    print("All 34 terminal sessions passed.")
