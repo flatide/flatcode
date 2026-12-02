@@ -181,6 +181,7 @@ fn sink(events: &SyncSender<Notice>, cancel: &AbortHandle, prefix: &'static str)
 struct Request {
     kind: Kind,
     text: String,
+    args: Vec<String>,
     entry: String,
     root: PathBuf,
     breaks: BTreeSet<u32>,
@@ -232,7 +233,7 @@ impl Request {
     }
 
     fn run(
-        self,
+        mut self,
         events: SyncSender<Notice>,
         cancel: AbortHandle,
         commands: Receiver<DebugCommand>,
@@ -242,7 +243,7 @@ impl Request {
             .and_then(|resolver| {
                 let engine = wiring::engine(
                     Arc::new(SimpleTaskRunner::new()),
-                    Vec::new(),
+                    std::mem::take(&mut self.args),
                     &self.entry,
                     Arc::new(resolver),
                 );
@@ -328,6 +329,7 @@ impl Execution {
         source: &str,
         path: Option<&Path>,
         breaks: &BTreeSet<u32>,
+        args: Vec<String>,
     ) -> io::Result<Self> {
         let path = path.map(java::absolute_normalized);
         let root = path
@@ -341,6 +343,7 @@ impl Execution {
         let request = Request {
             kind,
             text: script_source(source).into_owned(),
+            args,
             entry: entry.clone(),
             root,
             breaks: breaks.clone(),

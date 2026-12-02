@@ -71,7 +71,7 @@ impl ScriptFile {
     }
 }
 
-fn temporary_file(dir: &Path, replacing: bool) -> io::Result<(PathBuf, File)> {
+pub(crate) fn temporary_file(dir: &Path, private: bool) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -81,7 +81,7 @@ fn temporary_file(dir: &Path, replacing: bool) -> io::Result<(PathBuf, File)> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(if replacing { 0o600 } else { 0o666 });
+            options.mode(if private { 0o600 } else { 0o666 });
         }
         match options.open(&path) {
             Ok(file) => return Ok((path, file)),

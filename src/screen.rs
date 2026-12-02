@@ -1,5 +1,5 @@
 use crate::buffer::{cell_width, display_width, Side};
-use crate::editor::{BrowserPurpose, Editor, FileBrowser, Input, Panel};
+use crate::editor::{BrowserPurpose, Editor, FileBrowser, Input, Panel, PromptKind};
 use crate::execution::{pane_height, Execution, State, Tab};
 use crate::language::Completion;
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
@@ -31,7 +31,7 @@ const HELP: &[&str] = &[
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Wheel Scroll   Drag output/shell text Copy   Alt+Up/Down or drag title Resize",
     "Output images: Ctrl+click open   Drag path, then Enter open / m new window",
-    "F7  Run    F8  Debug / continue    F9  Toggle breakpoint    F12  Stop",
+    "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 With arguments   F9 Break   F12 Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
     "Run pane: Up/Down source, PgUp/PgDn scroll, Left/Right pan, Esc stop/back",
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
@@ -557,6 +557,12 @@ impl View {
                 }
                 return Update::Redraw;
             }
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && mouse.column < size.0
+                && e.select_argument_at(usize::from(mouse.row), panes.execution.start)
+            {
+                return Update::Redraw;
+            }
             let delta = match mouse.kind {
                 MouseEventKind::ScrollUp => -3,
                 MouseEventKind::ScrollDown => 3,
@@ -907,6 +913,18 @@ impl View {
                 }
                 continue;
             }
+            if let Panel::Prompt(PromptKind::Arguments(prompt), _) = &e.panel {
+                let entries = &e.argument_history.entries;
+                if let Some(i) = prompt.entry_at(entries.len(), body, y) {
+                    let marker = if prompt.selected == Some(i) {
+                        "> "
+                    } else {
+                        "  "
+                    };
+                    text(out, &format!("{marker}{}", entries[i]), 0, width)?;
+                    continue;
+                }
+            }
             panes.source.draw_row(out, e, y, run, colors)?;
         }
         if let Some(run) = run {
@@ -927,19 +945,32 @@ impl View {
         if e.tab_bar_visible(size.1) {
             TabBar::new(e, width).draw(out, e, panes.terminal.end)?;
         }
-        if let Panel::Browser(browser) = &e.panel {
+        let prompt_hint = match &e.panel {
+            Panel::Browser(browser) => Some(browser.listing_error.as_deref().unwrap_or(match browser.purpose {
+                BrowserPurpose::Open => "Up/Down Select   Tab Mark   Enter/Click Open   Left Parent   Type path   Esc Cancel",
+                BrowserPurpose::Compare => "Up/Down Select   Enter/Click Compare   Left Parent   Type path   Esc Cancel",
+            })),
+            Panel::Prompt(PromptKind::Arguments(_), _) => Some(if e.execution.as_deref().is_some_and(Execution::active) {
+                "Enter Restart current session   Up/Down or click History   Esc Cancel"
+            } else {
+                "Enter Start   Up/Down or click History   Esc Cancel"
+            }),
+            _ => None,
+        };
+        if let Some(hint) = prompt_hint {
             if height >= 2 {
                 clear_row(out, total_body)?;
                 queue!(out, SetAttribute(Attribute::Reverse))?;
-                let hint = if e.message.is_empty() {
-                    browser.listing_error.as_deref().unwrap_or(match browser.purpose {
-                        BrowserPurpose::Open => "Up/Down Select   Tab Mark   Enter/Click Open   Left Parent   Type path   Esc Cancel",
-                        BrowserPurpose::Compare => "Up/Down Select   Enter/Click Compare   Left Parent   Type path   Esc Cancel",
-                    })
-                } else {
-                    &e.message
-                };
-                text(out, hint, 0, width)?;
+                text(
+                    out,
+                    if e.message.is_empty() {
+                        hint
+                    } else {
+                        &e.message
+                    },
+                    0,
+                    width,
+                )?;
             }
         } else if height >= 2 {
             clear_row(out, total_body)?;

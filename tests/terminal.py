@@ -500,6 +500,100 @@ def debug_session(binary, directory):
     assert path.read_bytes() == original
 
 
+def argument_history_sessions(binary, directory):
+    script = directory / "args.tee"
+    script.write_text('PRINT("passed", LEN(_ARGS), JOIN(_ARGS, "|"))\nreturn LEN(_ARGS)')
+    state = directory / ".local/state"
+    history = state / "flatcode/run-args.history"
+    run, debug = "\x1b[18;5~", "\x1b[19;5~"
+    up, down = "\x1b[A", "\x1b[B"
+    raw = '''--input "검사 결과.png" '' one\\ two '$HOME' '*' '''
+    output = "passed 6 --input|검사 결과.png||one two|$HOME|*"
+    edited = raw + "extra"
+    with Terminal(binary, directory, "--standard", script.name, env={"XDG_STATE_HOME": str(state)}) as t:
+        t.expect("F1 Help")
+        t.send(run)
+        t.expect("Run args: ")
+        t.paste(raw)
+        t.send("\r")
+        t.expect(output)
+        t.expect("Result: 6")
+        assert history.read_text().splitlines() == [raw]
+
+        t.send(debug)  # from a finished run, using the same history
+        t.expect("Debug args: ")
+        t.paste("draft")
+        t.send(up)
+        t.expect("Debug args: " + raw)
+        t.send(down)
+        t.expect("Debug args: draft")
+        t.send(up)
+        t.paste("extra")
+        t.send("\r")
+        t.expect("line 1:1 (entry)")
+        t.send(run)  # opening or canceling a prompt must leave the debug session paused
+        t.expect("Enter Restart current session")
+        t.paste('"incomplete')
+        t.send("\r")
+        t.expect("Unclosed quote or trailing backslash")
+        t.expect('Run args: "incomplete')
+        t.send("\x1b")
+        t.expect("Debug paused | Variables")
+        t.send("\x1b[19~")  # unmodified F8 continues the same session and arguments
+        t.expect("passed 7 --input|검사 결과.png||one two|$HOME|*|extra")
+        t.expect("Debug session finished")
+        t.send("\x1b[18~")
+        t.expect("Result: 0")
+        t.send("\x11")
+        t.exited()
+    assert history.read_text().splitlines() == [raw, edited]
+
+    # A fresh editor uses the default HOME-based path, and a different script sees both entries.
+    other = directory / "other-args.tee"
+    other.write_text('if JOIN(_ARGS, "") == "wait" then\n'
+                     '    PRINT("waiting" + "-for-restart")\n    SLEEP(60000)\nend\n' + script.read_text())
+    with Terminal(binary, directory, "--vi", other.name, env={"HOME": str(directory), "XDG_STATE_HOME": ""}) as t:
+        t.expect("VI NORMAL")
+        t.send(debug)
+        t.expect("Debug args: ")
+        t.send("\r")  # confirm empty input without adding it to history
+        t.expect("line 1:1 (entry)")
+        t.send(run)
+        t.expect("Enter Restart current session")
+        t.expect("Run args: ")
+        t.left("down", 5, 21)  # older of the two visible history entries
+        t.left("up", 5, 21)
+        t.expect("Run args: " + raw)
+        t.send("\r")
+        t.expect(output)
+        t.expect("Result: 6")
+        assert history.read_text().splitlines() == [edited, raw]
+        t.send(run)
+        t.expect("Run args: ")
+        t.paste("one\ttwo\nthree\\")
+        t.send("\r")
+        t.expect("Unclosed quote or trailing backslash")
+        t.paste(" four")
+        t.send("\r")
+        t.expect("passed 3 one|two|three four")
+        t.expect("Result: 3")
+        t.send(run)
+        t.expect("Run args: ")
+        t.paste("wait")
+        t.send("\r")
+        t.expect("waiting-for-restart")
+        t.send(debug)
+        t.expect("Enter Restart current session")
+        t.send("\r")  # cancel the sleeping worker before starting the debugger
+        t.expect("line 1:1 (entry)")
+        t.send("\x1b[19~")
+        t.expect("passed 0")
+        t.expect("Debug session finished")
+        t.send("\x11")
+        t.exited()
+    assert history.read_text().splitlines() == [edited, raw, r"one two three\ four", "wait"]
+
+
 def output_selection_session(binary, directory):
     path = directory / "copy-output.tee"
     lines = ["01234567.한e\u0301\tZ", "", "01234567END", *(f"more-{n:02}" for n in range(1, 15))]
@@ -1425,6 +1519,7 @@ if __name__ == "__main__":
         vi_count_session(binary, Path(temp))
         vi_visual_session(binary, Path(temp))
         debug_session(binary, Path(temp))
+        argument_history_sessions(binary, Path(temp))
         output_selection_session(binary, Path(temp))
         debug_output_selection_session(binary, Path(temp))
         output_image_session(binary, Path(temp))
@@ -1440,4 +1535,4 @@ if __name__ == "__main__":
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 28 terminal sessions passed.")
+    print("All 30 terminal sessions passed.")

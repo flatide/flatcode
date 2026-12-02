@@ -13,10 +13,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod arguments;
 mod browser;
 mod compare;
 mod tabs;
 mod vi;
+use arguments::ArgumentHistory;
+pub use arguments::ArgumentPrompt;
 pub use browser::{BrowserPurpose, FileBrowser};
 use vi::{Operator, ViInput};
 
@@ -49,6 +52,7 @@ pub enum Action {
 }
 
 pub enum PromptKind {
+    Arguments(ArgumentPrompt),
     SaveAs(Option<Action>),
     Find { forward: bool },
     ReplaceFind,
@@ -59,6 +63,10 @@ pub enum PromptKind {
 impl PromptKind {
     pub fn label(&self) -> &'static str {
         match self {
+            PromptKind::Arguments(prompt) => match prompt.kind {
+                Kind::Run => "Run args: ",
+                Kind::Debug => "Debug args: ",
+            },
             PromptKind::SaveAs(_) => "Save as: ",
             PromptKind::Find { forward: true } => "Find: ",
             PromptKind::Find { forward: false } => "Find backward: ",
@@ -73,6 +81,15 @@ impl PromptKind {
 pub struct Input {
     pub value: String,
     pub cursor: usize,
+}
+
+impl From<String> for Input {
+    fn from(value: String) -> Self {
+        Self {
+            cursor: value.len(),
+            value,
+        }
+    }
 }
 
 impl Input {
@@ -144,6 +161,7 @@ pub struct Editor {
     pub diff: Option<Diff>,
     pub shell: Option<Shell>,
     pub quit: bool,
+    pub argument_history: ArgumentHistory,
     clipboard: Clipboard,
     clipboard_pending: bool,
     size: (u16, u16),
@@ -265,13 +283,7 @@ impl Document {
     }
 
     fn prompt(&mut self, kind: PromptKind, value: String) {
-        self.panel = Panel::Prompt(
-            kind,
-            Input {
-                cursor: value.len(),
-                value,
-            },
-        );
+        self.panel = Panel::Prompt(kind, Input::from(value));
     }
 
     fn browse(&mut self, purpose: BrowserPurpose) {
@@ -339,14 +351,17 @@ impl Document {
         };
     }
 
-    fn launch(&mut self, kind: Kind) {
+    fn launch(&mut self, kind: Kind, args: Vec<String>) {
         self.reset_pending_input();
         self.found = None;
+        // Finish cancelling the old worker before the new script can produce side effects.
+        self.execution = None;
         match Execution::start(
             kind,
             self.buffer.text(),
             self.file.path.as_deref(),
             &self.buffer.breakpoints,
+            args,
         ) {
             Ok(run) => self.execution = Some(Box::new(run)),
             Err(e) => self.message = format!("Could not start {}: {e}", kind.name()),
@@ -381,11 +396,11 @@ impl Document {
             KeyCode::Esc if !run.active() => return,
             KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => run.stop(),
             KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
-                self.launch(Kind::Run);
+                self.launch(Kind::Run, Vec::new());
                 return;
             }
             KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
-                self.launch(Kind::Debug);
+                self.launch(Kind::Debug, Vec::new());
                 return;
             }
             KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
@@ -452,6 +467,7 @@ impl Editor {
             diff: None,
             shell: None,
             quit: false,
+            argument_history: ArgumentHistory::user(),
             clipboard: Clipboard::Text(String::new()),
             clipboard_pending: false,
             size: (80, 24),
@@ -551,6 +567,11 @@ impl Editor {
                 match &mut doc.panel {
                     Panel::Editing if doc.execution.is_some() => {}
                     Panel::Editing if doc.mode.vi_command() => doc.message.clear(),
+                    // Keep words separated when pasting whitespace into the single-line argument field.
+                    Panel::Prompt(PromptKind::Arguments(_), input) => {
+                        doc.message.clear();
+                        input.insert(&text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " "));
+                    }
                     Panel::Prompt(_, input) => input.insert(&text),
                     Panel::Browser(browser) => {
                         doc.message.clear();
@@ -814,6 +835,7 @@ impl Editor {
 
     fn submit(&mut self, kind: PromptKind, input: Input) {
         match kind {
+            PromptKind::Arguments(prompt) => self.submit_arguments(prompt, input),
             PromptKind::Find { forward } => {
                 if !input.value.is_empty() {
                     self.search = input.value
@@ -877,8 +899,8 @@ impl Editor {
             ("comment", "") => self.buffer.comment_lines(LineComment::Add),
             ("uncomment", "") => self.buffer.comment_lines(LineComment::Remove),
             ("terminal", "") => self.toggle_shell(),
-            ("run", "") => self.launch(Kind::Run),
-            ("debug", "") => self.launch(Kind::Debug),
+            ("run", "") => self.launch(Kind::Run, Vec::new()),
+            ("debug", "") => self.launch(Kind::Debug, Vec::new()),
             ("break", "") => self.breakpoint(),
             ("help", "") => self.panel = Panel::Help,
             ("", "") => {}
@@ -1045,7 +1067,19 @@ impl Editor {
                 }
                 return;
             }
-            Panel::Prompt(kind, mut input) => {
+            Panel::Prompt(mut kind, mut input) => {
+                if let PromptKind::Arguments(prompt) = &mut kind {
+                    self.message.clear();
+                    if matches!(k.code, KeyCode::Up | KeyCode::Down) {
+                        prompt.navigate(
+                            k.code == KeyCode::Up,
+                            &self.argument_history.entries,
+                            &mut input,
+                        );
+                        self.panel = Panel::Prompt(kind, input);
+                        return;
+                    }
+                }
                 match k.code {
                     KeyCode::Esc => {}
                     KeyCode::Enter => self.submit(kind, input),
@@ -1057,6 +1091,17 @@ impl Editor {
                 return;
             }
             Panel::Editing => {
+                if k.modifiers == KeyModifiers::CONTROL && matches!(k.code, KeyCode::F(7 | 8)) {
+                    if k.kind == KeyEventKind::Press {
+                        let kind = if k.code == KeyCode::F(7) {
+                            Kind::Run
+                        } else {
+                            Kind::Debug
+                        };
+                        self.prompt_arguments(kind);
+                    }
+                    return;
+                }
                 if ctrl
                     && k.code == KeyCode::Char('c')
                     && self.execution.is_some()
@@ -1145,8 +1190,8 @@ impl Editor {
             KeyCode::F(4) => self.format(),
             KeyCode::F(5) => self.prompt(PromptKind::ReplaceFind, String::new()),
             KeyCode::F(6) => self.prompt(PromptKind::SaveAs(None), String::new()),
-            KeyCode::F(7) => self.launch(Kind::Run),
-            KeyCode::F(8) => self.launch(Kind::Debug),
+            KeyCode::F(7) => self.launch(Kind::Run, Vec::new()),
+            KeyCode::F(8) => self.launch(Kind::Debug, Vec::new()),
             KeyCode::F(9) => self.breakpoint(),
             KeyCode::Char('F' | 'f')
                 if k.modifiers.contains(KeyModifiers::ALT)

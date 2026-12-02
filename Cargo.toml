@@ -10,6 +10,7 @@ crossterm = { version = "0.29", features = ["osc52"] }
 propertee-cli = { version = "0.5.1", path = "../propertee-rust/crates/propertee-cli" }
 propertee-core = { version = "0.5.1", path = "../propertee-rust/crates/propertee-core" }
 reedline = "0.53"
+shlex = "2"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 vt100 = "0.18"
