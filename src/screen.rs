@@ -11,6 +11,7 @@ use crossterm::style::{Attribute, Color, ContentStyle, SetAttribute, SetStyle};
 use crossterm::terminal::{Clear, ClearType};
 use std::io::{self, Write};
 use std::ops::Range;
+use std::path::PathBuf;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -28,8 +29,8 @@ const HELP: &[&str] = &[
     "F5  Replace all    Ctrl+K  Check syntax    Ctrl+D  Compare files side by side",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
-    "Wheel / trackpad  Scroll pane under pointer    Drag in Output or terminal  Copy",
-    "Drag terminal title or Alt+Up/Down  Resize terminal",
+    "Wheel Scroll   Drag output/shell text Copy   Alt+Up/Down or drag title Resize",
+    "Output images: Ctrl+click open   Drag path, then Enter open / m new window",
     "F7  Run    F8  Debug / continue    F9  Toggle breakpoint    F12  Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
     "Run pane: Up/Down source, PgUp/PgDn scroll, Left/Right pan, Esc stop/back",
@@ -53,7 +54,12 @@ pub struct View {
 pub enum Update {
     None,
     Redraw,
-    Copy { text: String, pane: &'static str },
+    Copy {
+        text: String,
+        pane: &'static str,
+        image: Option<PathBuf>,
+    },
+    OpenImage(PathBuf),
 }
 
 // (row, column) sorts in reading order, including for a backwards drag.
@@ -468,7 +474,7 @@ fn draw_execution(
         }
     }
     if output {
-        header.push_str("   Drag to copy");
+        header.push_str("   Drag to copy   Ctrl+click image to open");
     }
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
@@ -671,11 +677,19 @@ impl View {
                     return Update::Redraw;
                 }
                 if panes.execution.contains(&row) {
-                    let Some(selection) = e.visible_execution().and_then(|run| {
-                        OutputSelection::begin(run, &panes.execution, width, pointer)
-                    }) else {
+                    let Some(run) = &mut e.execution else {
                         return Update::None;
                     };
+                    let Some(selection) = OutputSelection::begin(
+                        run,
+                        &panes.execution,
+                        width,
+                        pointer,
+                        mouse.modifiers.contains(KeyModifiers::CONTROL),
+                    ) else {
+                        return Update::None;
+                    };
+                    run.images.selected = None;
                     self.drag = Some(MouseDrag::Output(selection));
                     e.message.clear();
                     return Update::Redraw;
@@ -749,6 +763,7 @@ impl View {
                             return Update::Copy {
                                 text,
                                 pane: "Terminal",
+                                image: None,
                             };
                         }
                     }
@@ -960,7 +975,9 @@ impl View {
         let mut caret = None;
         match (shell.filter(|_| shell_focused), &e.panel, run) {
             _ if output_selection.is_some() || selection.is_some() => {
-                text(out, "Release to copy   Esc Cancel", 0, width)?;
+                let hint =
+                    output_selection.map_or("Release to copy   Esc Cancel", OutputSelection::hint);
+                text(out, hint, 0, width)?;
             }
             (Some(screen), _, _) => {
                 text(
@@ -982,6 +999,11 @@ impl View {
                 }
             }
             (None, _, Some(run)) => {
+                let used = if run.images.selected.is_some() {
+                    text(out, "Enter Open image   m New window   ", 0, width)?
+                } else {
+                    0
+                };
                 let hint = match run.state {
                     State::Paused(_) => {
                         "s Into  n Over  o Out  c Continue  b Break  Tab Output/Vars  x Stop"
@@ -999,7 +1021,7 @@ impl View {
                         &e.message
                     },
                     0,
-                    width,
+                    width - used,
                 )?;
                 caret = source_cursor;
             }

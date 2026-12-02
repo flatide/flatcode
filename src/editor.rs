@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 
 mod browser;
@@ -230,6 +231,9 @@ impl Document {
 
     fn reset_pending_input(&mut self) {
         self.completion = None;
+        if let Some(run) = &mut self.execution {
+            run.images.selected = None;
+        }
         self.vi.reset(self.mode);
         self.buffer.end_typing();
         self.message.clear();
@@ -363,6 +367,15 @@ impl Document {
         let page = execution::pane_height(body).saturating_sub(1).max(1);
         let limit = run.rows().saturating_sub(page);
         match key.code {
+            KeyCode::Enter | KeyCode::Char('m')
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && run.tab == Tab::Output =>
+            {
+                if let Some(path) = run.images.selected.take() {
+                    self.message = run.images.open(path, key.code == KeyCode::Char('m'));
+                }
+            }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => run.stop(),
             KeyCode::Char(_) if !printable(key) => {}
             KeyCode::Esc if !run.active() => return,
@@ -604,7 +617,17 @@ impl Editor {
         }
     }
 
-    pub fn copy_output_text(&mut self, text: String, pane: &str) {
+    pub fn copy_output_text(&mut self, text: String, pane: &str, image: Option<PathBuf>) {
+        if image.is_some() {
+            self.focus_shell(false);
+        }
+        if let Some(run) = &mut self.execution {
+            // A breakpoint can switch to Variables while the output snapshot is being dragged.
+            if image.is_some() && run.tab != Tab::Output {
+                run.show(Tab::Output);
+            }
+            run.images.selected = image;
+        }
         self.clipboard = Clipboard::Output(text);
         self.clipboard_pending = true;
         self.message = format!("{pane} selection copied");
@@ -756,10 +779,14 @@ impl Editor {
         }
     }
 
-    pub fn execution_active(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|doc| doc.execution.as_ref().is_some_and(|run| run.active()))
+    pub fn poll_interval(&self) -> Option<Duration> {
+        let mut runs = self.tabs.iter().filter_map(|doc| doc.execution.as_deref());
+        if self.shell.is_some() || runs.clone().any(Execution::active) {
+            Some(Duration::from_millis(30))
+        } else {
+            runs.any(|run| run.images.busy())
+                .then_some(Duration::from_millis(250))
+        }
     }
 
     pub fn poll_execution(&mut self) -> bool {
@@ -775,6 +802,10 @@ impl Editor {
                         doc.buffer.go_to_source(at.line, at.column);
                     }
                 }
+                redraw |= index == self.active && self.diff.is_none();
+            }
+            if let Some(message) = run.images.poll_error() {
+                doc.message = message;
                 redraw |= index == self.active && self.diff.is_none();
             }
         }

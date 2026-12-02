@@ -17,6 +17,7 @@ pub(super) struct OutputSelection {
     left: usize,
     anchor: Position,
     head: Option<Position>,
+    open_on_click: bool,
 }
 
 impl OutputSelection {
@@ -25,6 +26,7 @@ impl OutputSelection {
         pane: &Range<usize>,
         width: u16,
         at: CellPosition,
+        open_on_click: bool,
     ) -> Option<Self> {
         let (row, col) = at;
         let body = pane.start + 1..pane.end;
@@ -42,6 +44,7 @@ impl OutputSelection {
             left: run.left,
             anchor: (row, run.left + usize::from(col)),
             head: None,
+            open_on_click,
         })
     }
 
@@ -114,10 +117,14 @@ impl OutputSelection {
     pub fn copy(&self) -> Option<Update> {
         let head = self.head?;
         let mut text = String::new();
+        let mut image = None;
         for row in self.anchor.0.min(head.0)..=self.anchor.0.max(head.0) {
             let line = &self.lines[row];
             let bytes = self.selected_bytes(row);
             let selected = &line[bytes.start..bytes.end.min(line.len())];
+            if self.anchor.0 == head.0 {
+                image = crate::image_viewer::selected_path(selected).map(ToOwned::to_owned);
+            }
             text.extend(selected.chars().map(|ch| {
                 if ch.is_control() && ch != '\t' {
                     '�'
@@ -132,12 +139,30 @@ impl OutputSelection {
         (!text.is_empty()).then_some(Update::Copy {
             text,
             pane: "Output",
+            image,
         })
+    }
+
+    pub fn hint(&self) -> &'static str {
+        if self.open_on_click && self.head.is_none() {
+            "Release on image to open   Drag to copy   Esc Cancel"
+        } else {
+            "Release to copy   Esc Cancel"
+        }
     }
 
     pub fn release(&mut self, at: CellPosition) -> Update {
         if self.head.is_some() || self.position(at) != self.anchor {
             self.extend(at);
+        } else if self.open_on_click
+            && (self.pane.start + 1..self.pane.end).contains(&usize::from(at.0))
+            && at.1 < self.width
+        {
+            let line = &self.lines[self.anchor.0];
+            let byte = grapheme_at_column(line, self.anchor.1).start;
+            if let Some(path) = crate::image_viewer::path_at(line, byte) {
+                return Update::OpenImage(path.to_owned());
+            }
         }
         self.copy().unwrap_or(Update::Redraw)
     }

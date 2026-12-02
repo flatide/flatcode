@@ -2,6 +2,7 @@
 
 import base64
 import fcntl
+import json
 import os
 from pathlib import Path
 import pty
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import termios
 import time
+import unicodedata
 
 
 class Terminal:
@@ -587,6 +589,136 @@ def debug_output_selection_session(binary, directory):
         t.left("up", 4, 22)
         t.send("\x03")  # Ctrl+C without a selection still stops debugging
         t.expect("Debug stopped | Output")
+        t.send("\x11")
+        t.exited()
+
+
+def output_image_session(binary, directory):
+    viewer_dir = directory / "image-viewer-bin"
+    viewer_dir.mkdir()
+    viewer = viewer_dir / "flateyes"
+    viewer.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys, time
+from pathlib import Path
+with open("viewer-calls", "a") as log:
+    print(json.dumps([sys.argv[1:], os.environ["DISPLAY"], os.environ["XAUTHORITY"]]), file=log)
+print("viewer stdout is private", flush=True)
+if Path(sys.argv[-1]).name == "broken.png":
+    sys.exit("image decoder failed")
+if "--multi" not in sys.argv and sys.argv[-1].endswith(".PNG"):
+    end = time.monotonic() + 6
+    while not Path("close-viewer").exists() and time.monotonic() < end:
+        time.sleep(.02)
+""")
+    viewer.chmod(0o755)
+    launcher = viewer_dir / "portable viewer"
+    launcher.symlink_to(viewer)
+    display, auth = "localhost:23.0", str(directory / "test-xauthority")
+    env = {"PATH": str(viewer_dir), "DISPLAY": display, "XAUTHORITY": auth,
+           "FLATCODE_IMAGE_VIEWER": str(launcher)}
+    calls = directory / "viewer-calls"
+    expected = []
+
+    def expect_call(*args):
+        expected.append([[str(arg) for arg in args], display, auth])
+        deadline = time.monotonic() + 4
+        records = []
+        while time.monotonic() < deadline:
+            records = calls.read_text().splitlines() if calls.exists() else []
+            if len(records) >= len(expected):
+                break
+            time.sleep(.02)
+        assert [json.loads(row) for row in records] == expected
+
+    def cells(value):
+        return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in value)
+
+    first = directory / "첫 그림 $rev;1.PNG"
+    second = directory / "다음.webp"
+    broken = directory / "broken.png"
+    missing = directory / "missing.png"
+    for path in (first, second, broken):
+        path.touch()
+    prefix = f'결과=({first}), 다음="'
+    lines = [prefix + str(second) + '".', str(first), str(broken), str(missing)]
+    script = directory / "open-images.tee"
+    script.write_text("".join(f"PRINT({json.dumps(line, ensure_ascii=False)})\n" for line in lines) + "return 7")
+    with Terminal(binary, directory, "--standard", script.name, env=env) as t:
+        t.expect("F1 Help")
+        t.resize(24, cells(lines[0]) + 20)
+        t.process.send_signal(signal.SIGWINCH)
+        t.send("\x1b[18~")
+        t.expect("Run finished | Output")
+        t.expect("Result: 7")
+        t.left("down", 1, 14)
+        t.left("up", cells(str(first)), 14)
+        t.expect_clipboard(str(first))
+        t.expect("Enter Open image")
+        assert not calls.exists()
+        t.send("\r")
+        t.expect("Opening image")
+        expect_call(first)
+        # The first viewer is still open. A Ctrl+drag copies, and m requests an independent window.
+        t.left("down", cells(str(first)), 14, 16)
+        t.left("drag", 1, 14, 16)
+        t.left("up", 1, 14)
+        t.expect_clipboard(str(first))
+        t.expect("m New window")
+        t.send("m")
+        t.expect("Opening image")
+        expect_call("--multi", first)
+        (directory / "close-viewer").touch()
+        t.send("\x1b[C")  # pan by eight cells
+        t.expect("Esc Edit")
+        col = cells(prefix + str(second.parent) + "/") + 2 - 8  # second cell of 다
+        t.left("down", col, 13, 16)
+        t.left("up", col, 13)  # some terminals omit the modifier on release
+        t.expect("Opening image")
+        expect_call(second)
+        t.left("down", 5, 16, 16)
+        t.left("up", 5, 16)
+        t.expect("Cannot open image:")
+        assert b"viewer stdout is private" not in t.expect("missing.png")
+        t.left("down", 5, 15, 16)
+        t.left("up", 5, 15)
+        t.expect("Cannot open image: image decoder failed")
+        expect_call(broken)
+        launcher.unlink()
+        t.left("down", col, 13, 16)
+        t.left("up", col, 13)
+        t.expect("Cannot open image: viewer ")
+        t.send("\x11")
+        t.exited()
+
+    # Use PATH's flateyes. Evict the original output and pause at a breakpoint during the drag.
+    env["FLATCODE_IMAGE_VIEWER"] = ""
+    advance = directory / "advance-images"
+    script.write_text(f'PRINT({json.dumps(str(second.parent) + "/", ensure_ascii=False)} + '
+                      f'{json.dumps(second.name, ensure_ascii=False)})\n'
+                      'loop FILE_EXISTS("advance-images") == false infinite do\n    SLEEP(10)\nend\n'
+                      'loop i in [1..1010] infinite do\n    PRINT(i)\nend\ndebug\nreturn 9')
+    with Terminal(binary, directory, "--vi", script.name, env=env) as t:
+        t.expect("VI NORMAL")
+        t.resize(24, cells(str(second)) + 70)
+        t.process.send_signal(signal.SIGWINCH)
+        t.send("\x1b[19~")
+        t.expect("line 1:1 (entry)")
+        t.send("c")
+        t.expect("Debug running | Output")
+        t.expect(str(second))
+        t.left("down", 1, 13)
+        t.left("drag", cells(str(second)), 13)
+        t.expect("Release to copy")
+        advance.touch()
+        t.expect("Debug paused | Output")
+        t.left("up", cells(str(second)), 13)
+        t.expect_clipboard(str(second))
+        t.expect("Enter Open image")
+        t.send("\r")
+        t.expect("Opening image")
+        expect_call(second)
+        t.send("c")
+        t.expect("Debug session finished")
         t.send("\x11")
         t.exited()
 
@@ -1295,6 +1427,7 @@ if __name__ == "__main__":
         debug_session(binary, Path(temp))
         output_selection_session(binary, Path(temp))
         debug_output_selection_session(binary, Path(temp))
+        output_image_session(binary, Path(temp))
         stop_session(binary, Path(temp))
         shell_session(binary, Path(temp))
         debug_shell_focus_session(binary, Path(temp))
@@ -1307,4 +1440,4 @@ if __name__ == "__main__":
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 26 terminal sessions passed.")
+    print("All 28 terminal sessions passed.")

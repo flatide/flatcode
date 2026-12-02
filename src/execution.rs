@@ -1,4 +1,5 @@
 use crate::buffer::display_width;
+use crate::image_viewer::OutputImages;
 use crate::language::script_source;
 use propertee_cli::{file_module_resolver::FileModuleResolver, java, stack, wiring};
 use propertee_core::coop::AbortHandle;
@@ -314,6 +315,7 @@ pub struct Execution {
     pub state: State,
     // A mouse selection can keep this history while the worker appends new lines.
     pub output: Arc<VecDeque<String>>,
+    pub images: OutputImages,
     pub tab: Tab,
     pub scroll: usize, // output counts from the bottom, variables from the top
     pub left: usize,
@@ -356,6 +358,7 @@ impl Execution {
             entry,
             state: State::Running,
             output: Arc::default(),
+            images: OutputImages::default(),
             tab: Tab::Output,
             scroll: 0,
             left: 0,
@@ -425,6 +428,9 @@ impl Execution {
     }
 
     pub fn show(&mut self, tab: Tab) {
+        if tab != self.tab {
+            self.images.selected = None;
+        }
         self.tab = tab;
         self.scroll = 0;
         self.left = 0;

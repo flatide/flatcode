@@ -4,6 +4,7 @@ mod diff;
 mod editor;
 mod execution;
 mod file;
+mod image_viewer;
 mod language;
 mod screen;
 mod shell;
@@ -24,7 +25,6 @@ use std::ffi::OsString;
 use std::io::{self, BufWriter, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 const HELP: &str = "flatcode — full-screen ProperTee editor
 Usage: flatcode [--vi | --standard] [--split] [--] [FILE ...]
@@ -40,6 +40,7 @@ F7 run     F8 debug / continue    F9 toggle breakpoint
 Ctrl+T open / hide terminal    Ctrl+G switch input between editor and terminal
 Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
 Mouse wheel scrolls the pane under the pointer
+In Output, Ctrl+click an image path or drag it and press Enter (m for a new window)
 In the editor, click to move the caret and drag or Shift+click to select
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
@@ -177,17 +178,23 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
             editor.resize(size);
             view.draw(&mut output, &mut editor, size, colors)?;
         }
-        if (editor.execution_active() || editor.shell.is_some())
-            && !event::poll(Duration::from_millis(30))?
-        {
-            redraw = false;
-            continue;
+        if let Some(timeout) = editor.poll_interval() {
+            if !event::poll(timeout)? {
+                redraw = false;
+                continue;
+            }
         }
         redraw = match view.handle(&mut editor, event::read()?, size) {
             screen::Update::None => false,
             screen::Update::Redraw => true,
-            screen::Update::Copy { text, pane } => {
-                editor.copy_output_text(text, pane);
+            screen::Update::Copy { text, pane, image } => {
+                editor.copy_output_text(text, pane, image);
+                true
+            }
+            screen::Update::OpenImage(path) => {
+                if let Some(run) = editor.execution.as_mut() {
+                    editor.message = run.images.open(path, false);
+                }
                 true
             }
         };
