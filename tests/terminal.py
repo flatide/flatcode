@@ -347,7 +347,8 @@ def vi_visual_session(binary, directory):
         t.send("c")
         t.expect("Debug session finished")
         t.send("\x1b")
-        t.expect("F1 Help")
+        frame = t.expect("F1 Help").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"Debug finished | Output" in frame and b"Debug session finished" in frame
         t.send(":wq\r")
         t.exited()
     assert path.read_bytes() == b"value=7\r\nreturn value"
@@ -771,9 +772,16 @@ def output_selection_session(binary, directory):
         t.left("up", 1, 13)  # plain click
         assert b"\x1b]52;" not in t.expect("Esc Edit")
         t.send("\x1b")
-        t.expect("F1 Help")
+        frame = t.expect("F1 Help").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"Run finished | Output" in frame
         t.send("\x01\x16\x13")  # paste the same selection into a CRLF document
-        t.expect(f"Saved {path.name}")
+        frame = t.expect(f"Saved {path.name}").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"Run finished | Output" in frame
+        t.send("\x1bo")
+        t.expect("Esc Edit")
+        t.send("\x1b[24~")  # F12 explicitly closes completed output
+        frame = t.expect("F1 Help").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"Run finished | Output" not in frame
         t.send("\x11")
         t.exited()
     assert path.read_bytes() == selected.replace("\n", "\r\n").encode()
@@ -970,7 +978,8 @@ def stop_session(binary, directory):
         t.expect("Run stopped | Output")
         t.expect("Execution stopped")
         t.send("\x1b")
-        t.expect("VI NORMAL")
+        frame = t.expect("VI NORMAL").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"Run stopped | Output" in frame
         t.send(":q!\r")
         t.exited()
 
@@ -1496,6 +1505,55 @@ def local_clipboard_session(binary, directory):
         t.exited()
     assert (directory / "clipboard.txt").read_text() == "local-복사"
 
+    paste = helper_dir / ("pbpaste" if sys.platform == "darwin" else "wl-paste")
+    paste.write_text("#!/bin/sh\n/bin/cat clipboard.txt\n")
+    paste.chmod(0o755)
+    clipboard = directory / "clipboard.txt"
+    with Terminal(binary, directory, "--standard", source.name, env=env) as t:
+        t.expect("F1 Help")
+        for external in ["first\t외부\n", "changed\r\n다시\rthird\n"]:
+            clipboard.write_bytes(external.encode())
+            t.send("\x01\x16\x13")  # use the latest desktop text, replacing the whole buffer
+            t.expect(f"Saved {source.name}")
+            assert source.read_bytes() == external.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n").encode()
+        t.send("\x1a\x13")
+        t.expect(f"Saved {source.name}")
+        assert source.read_bytes() == "first\t외부\r\n".encode()
+        clipboard.write_bytes(b"")
+        t.send("\x01\x16")
+        t.expect("System clipboard contains no text")
+        t.send("\x03")  # leave a different, nonempty register for the timeout case
+        t.expect_clipboard("first\t외부\r\n")
+        paste.write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+        t.send("\x16")
+        t.expect("Could not read system clipboard")
+        t.send("Z\x13\x11")  # empty and stalled clipboards both kept the selection
+        t.expect(f"Saved {source.name}")
+        t.exited()
+    assert source.read_bytes() == b"Z"
+
+
+def terminal_copy_menu_session(binary, directory):
+    path = directory / "menu.txt"
+    path.write_text("pick me")
+    with Terminal(binary, directory, "--standard", path.name) as t:
+        t.expect("F1 Help")
+        t.send("\x1bm")
+        frame = t.expect("Drag to select, then right-click Copy")
+        assert b"\x1b[?1006l" in frame and b"\x1b[?1000l" in frame
+        t.left("down", 7, 1)  # even a stray input report should leave the frame alone
+        t.send("x")
+        t.send("\x1b")
+        frame = t.expect("F1 Help")
+        assert b"\x1b[?1006h" in frame and b"\x1b[?1000h" in frame
+        assert b"Esc Resume editing" not in frame and b"\x1b]52;" not in frame
+        t.left("down", 4, 1)
+        t.left("up", 8, 1)
+        t.expect_clipboard("pick")
+        t.send("\x13\x11")
+        t.exited()
+    assert path.read_text() == "pick me"
+
 
 def forwarded_x11_clipboard_session(binary, directory):
     helpers = directory / "x11-bin"
@@ -1573,9 +1631,7 @@ def x11_clipboard_roundtrip(binary, directory):
         for read in readers:
             copied = subprocess.check_output(read, timeout=5)
             assert copied == expected
-        t.send("\x01")
-        t.paste(copied.decode())  # bracketed paste from the outer terminal
-        t.send("\x13\x11")
+        t.send("\x01\x16\x13\x11")
         t.expect("Saved")
         t.exited()
     assert path.read_bytes() == expected
@@ -1592,10 +1648,41 @@ def x11_clipboard_roundtrip(binary, directory):
         t.send("\x11")
         t.exited()
     assert subprocess.check_output(readers[0], timeout=5) == large
-    if write:
-        subprocess.run(write, input=b"next owner", stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=True, timeout=5)
-        assert subprocess.check_output(readers[0], timeout=5) == b"next owner"
+    # A fresh editor has an empty internal register. Ctrl+V must receive the
+    # previous process's large selection over X11 INCR without xclip or xsel.
+    incoming = directory / "incoming.txt"
+    with Terminal(binary, directory, "--standard", incoming.name, env=env) as t:
+        t.expect("F1 Help")
+        t.send("\x16\x13")
+        t.expect(f"Saved {incoming.name}")
+        assert incoming.read_bytes() == large
+        if write:
+            subprocess.run(write, input=b"next owner", stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=True, timeout=5)
+            t.send("\x01\x16\x13")
+            t.expect(f"Saved {incoming.name}")
+            assert incoming.read_bytes() == b"next owner"
+        else:
+            # An independent Xt owner offers just one type. An image must not
+            # replace a selection with stale text, even with a populated register.
+            for target, value in [("STRING", b"caf\xe9"), ("image/png", b"image")]:
+                t.send("\x01\x03")
+                t.expect("Copied (X11 clipboard)")
+                owner = subprocess.Popen([reader, "--own", target, value], stdout=subprocess.PIPE)
+                try:
+                    assert select.select([owner.stdout], [], [], 5)[0]
+                    assert owner.stdout.readline().strip() == b"ready"
+                    t.send("\x16")
+                    if target == "image/png":
+                        t.expect("System clipboard contains no text")
+                    t.send("\x13")
+                    t.expect(f"Saved {incoming.name}")
+                    assert incoming.read_bytes() == "café".encode()
+                finally:
+                    owner.terminate()
+                    owner.wait(timeout=5)
+        t.send("\x11")
+        t.exited()
 
 
 def private_x11_clipboard_roundtrip(binary, directory):
@@ -1771,6 +1858,7 @@ if __name__ == "__main__":
         editor_mouse_session(binary, Path(temp))
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
+        terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 34 terminal sessions passed.")
+    print("All 35 terminal sessions passed.")

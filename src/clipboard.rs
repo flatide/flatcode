@@ -1,11 +1,17 @@
 use crossterm::{clipboard::CopyToClipboard, queue};
+use rustix::process::{kill_process_group, Pid, Signal};
 use std::env;
 use std::io::{self, Write};
 use std::ops::Range;
+use std::os::fd::OwnedFd;
+use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use vte::{Parser, Perform};
 
 pub mod x11;
+
+pub const READ_ARG: &str = "--read-system-clipboard";
 
 struct PlainText(String);
 
@@ -54,12 +60,16 @@ pub fn source_text(source: &str, range: Range<usize>) -> String {
     text.0
 }
 
-fn copy_with(program: &str, args: &[&str], text: &str) -> bool {
+fn clipboard_command(program: &str, args: &[&str]) -> Command {
     let mut command = Command::new(program);
+    command.args(args);
     #[cfg(target_os = "macos")]
     command.env("LC_ALL", "en_US.UTF-8");
-    let Ok(mut child) = command
-        .args(args)
+    command
+}
+
+fn copy_with(program: &str, args: &[&str], text: &str) -> bool {
+    let Ok(mut child) = clipboard_command(program, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -76,22 +86,31 @@ fn copy_with(program: &str, args: &[&str], text: &str) -> bool {
     child.wait().is_ok_and(|s| s.success()) && written
 }
 
-pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
-    let has_env = |name| env::var_os(name).is_some_and(|v| !v.is_empty());
-    let ssh = ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
+fn has_env(name: &str) -> bool {
+    env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+fn local_session() -> bool {
+    !["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
         .into_iter()
-        .any(has_env);
+        .any(has_env)
+}
+
+#[cfg(target_os = "linux")]
+fn use_wayland() -> bool {
+    has_env("WAYLAND_DISPLAY")
+        && !(has_env("DISPLAY") && env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11"))
+}
+
+pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
     let x11 = has_env("DISPLAY");
-    if !ssh {
+    if local_session() {
         #[cfg(target_os = "macos")]
         if copy_with("pbcopy", &[], text) {
             return Ok(" (macOS clipboard)");
         }
         #[cfg(target_os = "linux")]
-        if has_env("WAYLAND_DISPLAY")
-            && !(x11 && env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11"))
-            && copy_with("wl-copy", &["--type", "text/plain;charset=utf-8"], text)
-        {
+        if use_wayland() && copy_with("wl-copy", &["--type", "text/plain;charset=utf-8"], text) {
             return Ok(" (Wayland clipboard)");
         }
     }
@@ -109,6 +128,77 @@ pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
     } else {
         " in Flatcode (OSC 52 requested)"
     })
+}
+
+fn read_with(program: &str, args: &[&str]) -> io::Result<String> {
+    let output = clipboard_command(program, args)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        #[cfg(target_os = "linux")]
+        if program == "wl-paste" {
+            let error = String::from_utf8_lossy(&output.stderr);
+            if error.contains("Nothing is copied")
+                || error.contains("not available as requested type")
+            {
+                return Ok(String::new());
+            }
+        }
+        return Err(io::Error::other("clipboard helper failed"));
+    }
+    String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+pub fn read_desktop() -> io::Result<String> {
+    if local_session() {
+        #[cfg(target_os = "macos")]
+        if let Ok(text) = read_with("pbpaste", &["-Prefer", "txt"]) {
+            return Ok(text);
+        }
+        #[cfg(target_os = "linux")]
+        if use_wayland() {
+            if let Ok(text) = read_with("wl-paste", &["--no-newline", "--type", "text"]) {
+                return Ok(text);
+            }
+        }
+    }
+    if has_env("DISPLAY") {
+        if let Ok(text) = x11::read() {
+            return Ok(text);
+        }
+        return read_with("xclip", &["-selection", "clipboard", "-out"])
+            .or_else(|_| read_with("xsel", &["--clipboard", "--output"]));
+    }
+    Err(io::ErrorKind::NotConnected.into())
+}
+
+// An X11 owner or desktop helper may stop responding. Keep the whole request
+// in a process group so even a stalled display connection can be cancelled.
+pub fn read() -> io::Result<String> {
+    if !local_session() && !has_env("DISPLAY") {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut child = Command::new(env::current_exe()?)
+        .arg(READ_ARG)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(writer))
+        .stderr(Stdio::null())
+        .spawn()?;
+    let text = io::read_to_string(reader).inspect_err(|_| {
+        if kill_process_group(Pid::from_child(&child), Signal::KILL).is_err() {
+            let _ = child.kill();
+        }
+    });
+    let status = child.wait()?;
+    let text = text?;
+    if status.success() {
+        Ok(text)
+    } else {
+        Err(io::ErrorKind::NotConnected.into())
+    }
 }
 
 #[cfg(test)]

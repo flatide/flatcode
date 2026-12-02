@@ -419,6 +419,7 @@ pub struct Execution {
     pub output: Arc<VecDeque<String>>,
     pub images: OutputImages,
     pub tab: Tab,
+    pub focused: bool, // Receives editor-side keys while the result pane has focus.
     pub scroll: usize, // output counts from the bottom, variables from the top
     pub left: usize,
     worker: Option<Worker>,
@@ -464,6 +465,7 @@ impl Execution {
             output: Arc::default(),
             images: OutputImages::default(),
             tab: Tab::Output,
+            focused: true,
             scroll: 0,
             left: 0,
             worker: Some(Worker {
@@ -596,6 +598,19 @@ impl Execution {
         self.left = (self.left + 8).min(width.saturating_sub(1));
     }
 
+    fn finish(&mut self, state: State, summary: Option<&str>) {
+        self.state = state;
+        if self.tab != Tab::Output {
+            self.show(Tab::Output);
+        }
+        if let Some(summary) = summary {
+            for line in summary.split('\n') {
+                self.line(clipped(line));
+            }
+        }
+        self.worker.take();
+    }
+
     // A bounded batch keeps input responsive during an output-heavy run.
     pub fn poll(&mut self, breaks: &BTreeSet<u32>) -> bool {
         let mut changed = false;
@@ -619,21 +634,12 @@ impl Execution {
                     self.show(Tab::Variables);
                 }
                 Ok(Notice::Pause(_)) => {}
-                Ok(Notice::End(state, summary)) => {
-                    self.state = state;
-                    self.show(Tab::Output);
-                    if let Some(summary) = summary {
-                        for line in summary.split('\n') {
-                            self.line(clipped(line));
-                        }
-                    }
-                    self.worker.take();
-                }
+                Ok(Notice::End(state, summary)) => self.finish(state, summary.as_deref()),
                 Err(TryRecvError::Disconnected) => {
-                    self.state = State::Failed(None);
-                    self.show(Tab::Output);
-                    self.line("Runtime worker exited unexpectedly".into());
-                    self.worker.take();
+                    self.finish(
+                        State::Failed(None),
+                        Some("Runtime worker exited unexpectedly"),
+                    );
                 }
                 Err(TryRecvError::Empty) => break,
             }

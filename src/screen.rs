@@ -40,12 +40,12 @@ const HELP: &[&str] = &[
     "Output images: Ctrl+click open   Drag path, then Enter open / m new window",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
-    "Run pane: Up/Down source, PgUp/PgDn scroll, Left/Right pan, Esc stop/back",
+    "PgUp/PgDn Scroll   ←/→ Pan   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
-    "MATE Terminal: Shift+drag selects screen text for the terminal's Copy menu",
-    "Ctrl+A  All (input mode)   Ctrl+C/X/V  Copy/cut/paste   Ctrl+Z/Y  Undo/redo",
+    "Alt+M  Select with the terminal mouse, then right-click Copy   Esc  Resume editing",
+    "Ctrl+A  All (input mode)   Ctrl+C/X  Copy/cut   Ctrl+V  System paste   Ctrl+Z/Y  Undo/redo",
     "Vi: v  Visual selection   Move to extend   y d c  Copy/delete/change   Esc  Cancel",
     "dw cw yw  Delete/change/copy word   ciw  Change inner word   f<char>  Find on line",
     "h j k l  Move   w b  Words   0 ^ $  Line   gg G  File   12G/12<Enter>  Line 12",
@@ -57,11 +57,13 @@ const HELP: &[&str] = &[
 #[derive(Default)]
 pub struct View {
     drag: Option<MouseDrag>,
+    pub terminal_selection: bool,
 }
 
 pub enum Update {
     None,
     Redraw,
+    TerminalSelection(bool),
     Copy {
         text: String,
         pane: &'static str,
@@ -528,6 +530,9 @@ fn draw_execution(
         }
     }
     if output {
+        if !run.focused {
+            header.push_str("   Alt+O Focus   F12 Close");
+        }
         header.push_str("   Drag to copy   Ctrl+click image to open");
     }
     let used = text(out, &header, 0, width)?;
@@ -547,6 +552,26 @@ fn draw_execution(
 
 impl View {
     pub fn handle(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> Update {
+        let toggle_mouse = matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press
+            && k.code == KeyCode::Char('m') && k.modifiers == KeyModifiers::ALT);
+        if self.terminal_selection {
+            if toggle_mouse
+                || matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press && k.code == KeyCode::Esc)
+            {
+                self.terminal_selection = false;
+                return Update::TerminalSelection(false);
+            }
+            return Update::None;
+        }
+        if toggle_mouse
+            && e.diff.is_none()
+            && !e.shell_focused()
+            && matches!(e.panel, Panel::Editing)
+        {
+            self.drag = None;
+            self.terminal_selection = true;
+            return Update::TerminalSelection(true);
+        }
         if e.diff.is_some() {
             self.drag = None;
             if matches!(event, Event::Mouse(mouse) if !matches!(mouse.kind,
@@ -554,7 +579,11 @@ impl View {
             {
                 return Update::None;
             }
-            e.handle(event, crate::diff::Diff::page(size.1));
+            e.handle(
+                event,
+                crate::diff::Diff::page(size.1),
+                crate::clipboard::read,
+            );
             return Update::Redraw;
         }
         let panes = PaneLayout::new(e, size);
@@ -684,10 +713,12 @@ impl View {
         }
         let previous = (e.active_tab(), e.tabs().len(), e.buffer.split_side());
         let source_was_hidden = matches!(e.panel, Panel::Browser(_) | Panel::Help);
-        e.handle(
-            event,
-            (panes.source.rows.len() + panes.execution.len()).max(1),
-        );
+        let page = if e.focused_execution().is_some() {
+            panes.execution.len().saturating_sub(1)
+        } else {
+            panes.source.rows.len()
+        };
+        e.handle(event, page.max(1), crate::clipboard::read);
         if previous == (e.active_tab(), e.tabs().len(), e.buffer.split_side())
             && !source_was_hidden
             && e.diff.is_none()
@@ -744,6 +775,10 @@ impl View {
                     return Update::Redraw;
                 }
                 if panes.execution.contains(&row) {
+                    if e.execution.as_ref().is_some_and(|r| !r.active()) {
+                        e.focus_shell(false);
+                        e.focus_output(true);
+                    }
                     let Some(run) = &mut e.execution else {
                         return Update::None;
                     };
@@ -754,7 +789,7 @@ impl View {
                         pointer,
                         mouse.modifiers.contains(KeyModifiers::CONTROL),
                     ) else {
-                        return Update::None;
+                        return Update::Redraw;
                     };
                     run.images.selected = None;
                     self.drag = Some(MouseDrag::Output(selection));
@@ -937,6 +972,8 @@ impl View {
         }
         let active = panes.source.active(&e.buffer);
         let run = e.visible_execution();
+        let source_run = e.execution_for_source();
+        let focused_run = e.focused_execution();
         let live_shell = e.visible_shell();
         let stale_drag = match &self.drag {
             Some(MouseDrag::Output(selection)) => {
@@ -1017,7 +1054,7 @@ impl View {
                     continue;
                 }
             }
-            panes.source.draw_row(out, e, y, run, colors)?;
+            panes.source.draw_row(out, e, y, source_run, colors)?;
         }
         if let Some(run) = run {
             draw_execution(out, run, output_selection, &panes.execution, width)?;
@@ -1077,7 +1114,7 @@ impl View {
             };
             let status = format!(
                 " {}{dirty}{split}  {name}",
-                run.map_or(e.mode.label(), |r| r.kind.name())
+                focused_run.map_or(e.mode.label(), |r| r.kind.name())
             );
             let position = format!("  Ln {}  Col {} ", row + 1, col + 1);
             let room = if width >= 32 {
@@ -1093,7 +1130,15 @@ impl View {
         }
         clear_row(out, height - 1)?;
         let mut caret = None;
-        match (live_shell.filter(|_| shell_focused), &e.panel, run) {
+        match (live_shell.filter(|_| shell_focused), &e.panel, focused_run) {
+            _ if self.terminal_selection => {
+                text(
+                    out,
+                    "Esc Resume editing   Drag to select, then right-click Copy",
+                    0,
+                    width,
+                )?;
+            }
             _ if output_selection.is_some() || selection.is_some() => {
                 let hint =
                     output_selection.map_or("Release to copy   Esc Cancel", OutputSelection::hint);
@@ -1130,7 +1175,7 @@ impl View {
                     State::Running | State::Stopping => {
                         "F12/x Stop   F9 Breakpoint   Wheel/PgUp/PgDn Scroll"
                     }
-                    _ => "Esc Edit   F7 Run   F8 Debug   F9 Breakpoint   Wheel/PgUp/PgDn Scroll",
+                    _ => "Esc Edit   F12 Close Output   F7 Run   F8 Debug   Wheel/PgUp/PgDn Scroll",
                 };
                 text(
                     out,

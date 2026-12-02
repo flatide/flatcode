@@ -56,7 +56,9 @@ fn editor_for(name: Option<&str>, text: &str, mode: Mode) -> Editor {
 }
 
 fn modified(e: &mut Editor, code: KeyCode, modifiers: KeyModifiers) {
-    e.handle(Event::Key(KeyEvent::new(code, modifiers)), 10);
+    e.handle(Event::Key(KeyEvent::new(code, modifiers)), 10, || {
+        Err(std::io::ErrorKind::NotConnected.into())
+    });
 }
 
 fn key(e: &mut Editor, code: KeyCode) {
@@ -71,7 +73,17 @@ fn typed(e: &mut Editor, s: &str) {
     }
 }
 fn paste(e: &mut Editor, s: &str) {
-    e.handle(Event::Paste(s.into()), 10)
+    e.handle(Event::Paste(s.into()), 10, || {
+        panic!("bracketed paste queried the desktop")
+    })
+}
+
+fn system_paste(e: &mut Editor, value: &str) {
+    e.handle(
+        Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+        10,
+        || Ok(value.into()),
+    );
 }
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
     Event::Mouse(MouseEvent {
@@ -438,6 +450,50 @@ fn standard_selection_clipboard_and_wrapping_search() {
 }
 
 #[test]
+fn system_paste_replaces_the_selection_once_and_preserves_it_for_an_empty_clipboard() {
+    let mut e = editor("first\r\nold", Mode::Standard);
+    ctrl(&mut e, 'c');
+    assert_eq!(e.take_system_copy().as_deref(), Some("first\r\n"));
+    key(&mut e, KeyCode::Down);
+    modified(&mut e, KeyCode::End, KeyModifiers::SHIFT);
+    let selected = e.buffer.selection().unwrap();
+    system_paste(&mut e, "");
+    assert_eq!(e.buffer.selection(), Some(selected));
+    assert_eq!(e.buffer.text(), "first\r\nold");
+    system_paste(&mut e, "한글\tA\nB\rC\r\n");
+    assert_eq!(e.buffer.text(), "first\r\n한글\tA\r\nB\r\nC\r\n");
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), "first\r\nold");
+    ctrl(&mut e, 'x');
+    assert_eq!(e.take_system_copy().as_deref(), Some("old\r\n"));
+}
+
+#[test]
+fn vi_system_paste_accepts_literal_text_and_preserves_the_yank_register() {
+    let mut e = editor("abc", Mode::ViNormal);
+    typed(&mut e, "yyvl");
+    system_paste(&mut e, "");
+    assert!(e.mode == Mode::ViVisual);
+    system_paste(&mut e, "12dd");
+    assert!(e.mode == Mode::ViNormal);
+    assert_eq!(e.buffer.text(), "12ddc");
+    typed(&mut e, "p");
+    assert_eq!(e.buffer.text(), "12ddc\nabc");
+    typed(&mut e, "i");
+    system_paste(&mut e, ":q!");
+    assert_eq!(e.buffer.text(), "12ddc\n:q!abc");
+    assert!(!e.quit);
+}
+
+#[test]
+fn copying_the_current_line_only_publishes_visible_source_text() {
+    let mut e = editor("\x1b]0;title\npayload\x07visible\r\nnext", Mode::Standard);
+    key(&mut e, KeyCode::Down);
+    ctrl(&mut e, 'c');
+    assert_eq!(e.take_system_copy().as_deref(), Some("visible\r\n"));
+}
+
+#[test]
 fn vi_edits_whole_lines_including_an_unterminated_last_line() {
     let mut e = editor("first\r\nlast", Mode::ViNormal);
     typed(&mut e, "Gyyggp");
@@ -686,7 +742,7 @@ fn visual_yank_of_mouse_selection_publishes_plain_source_once() {
     let mut e = editor(source, Mode::ViNormal);
     e.select_source(source.len() - 1, 1);
     typed(&mut e, "vy");
-    assert_eq!(e.take_system_copy(), Some("한"));
+    assert_eq!(e.take_system_copy().as_deref(), Some("한"));
     assert_eq!(e.take_system_copy(), None);
     assert_eq!(e.buffer.text(), source);
 }
@@ -1629,6 +1685,68 @@ fn run_executes_the_unsaved_buffer_in_a_fresh_engine() {
     assert!(matches!(run.state, State::Failed(Some(_))));
 }
 
+#[test]
+fn finished_output_survives_editing_and_tab_switches_until_replaced_or_closed() {
+    let mut e = editor("return 42", Mode::Standard);
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| !r.active());
+    key(&mut e, KeyCode::Esc);
+    assert!(e.focused_execution().is_none());
+    ctrl(&mut e, 'a');
+    system_paste(&mut e, "return 7");
+    assert_eq!(e.buffer.text(), "return 7");
+    ctrl(&mut e, 'f');
+    assert_eq!(
+        e.visible_execution().unwrap().output.back().unwrap(),
+        "Result: 42"
+    );
+    key(&mut e, KeyCode::Esc);
+    ctrl(&mut e, 'n');
+    assert!(e.visible_execution().is_none());
+    modified(&mut e, KeyCode::Left, KeyModifiers::ALT);
+    assert!(e.focused_execution().is_none());
+    assert_eq!(
+        e.visible_execution().unwrap().output.back().unwrap(),
+        "Result: 42"
+    );
+    modified(&mut e, KeyCode::Char('o'), KeyModifiers::ALT);
+    assert!(e.focused_execution().is_some());
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert_eq!(run.output.iter().collect::<Vec<_>>(), ["Result: 7"]);
+    key(&mut e, KeyCode::Esc);
+    key(&mut e, KeyCode::F(12));
+    assert!(e.visible_execution().is_none());
+    assert_eq!(e.buffer.text(), "return 7");
+}
+
+#[test]
+fn editing_after_an_error_keeps_the_diagnostic_without_marking_changed_source() {
+    let mut e = editor("x = 1\nFAIL(\"old error\")", Mode::Standard);
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Failed(Some(_))));
+    assert!(e.execution_for_source().is_some());
+    let mut view = View::default();
+    let size = (80, 18);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    view.handle(&mut e, mouse(down, 0, 0), size);
+    view.handle(&mut e, mouse(up, 0, 0), size);
+    assert!(e.focused_execution().is_none());
+    typed(&mut e, "//");
+    assert!(e.buffer.text().starts_with("//"));
+    assert!(e.execution_for_source().is_none());
+    let screen = rendered(&mut view, &mut e, size, false).contents();
+    assert!(screen.contains("Run failed | Output"));
+    assert!(screen.contains("old error"));
+    view.handle(&mut e, mouse(down, 0, 8), size); // output title
+    view.handle(&mut e, mouse(up, 0, 8), size);
+    assert!(e.focused_execution().is_some());
+    key(&mut e, KeyCode::F(12));
+    assert!(e.execution.is_none());
+}
+
 fn result_only_session(source: &str, kind: crate::execution::Kind) -> Box<Execution> {
     let mut e = editor(source, Mode::Standard);
     let options = Options {
@@ -2133,6 +2251,31 @@ fn output_history_keeps_the_latest_lines_and_the_typed_result() {
     assert_eq!(run.output.len(), 1000);
     assert_eq!(run.output[0], "61");
     assert_eq!(run.output[999], "Result: \"42\"");
+}
+
+#[test]
+fn finishing_a_run_preserves_the_output_position_being_read() {
+    let dir = Scratch::new();
+    let finish = dir.path("finish");
+    let script = format!(
+        concat!(
+            "loop i in [1..20] infinite do\n  PRINT(\"long output line\", i)\nend\n",
+            "loop FILE_EXISTS({:?}) == false infinite do\n  SLEEP(10)\nend\nreturn 9"
+        ),
+        finish
+    );
+    let mut e = editor(&script, Mode::Standard);
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| r.output.len() == 20);
+    key(&mut e, KeyCode::PageUp);
+    key(&mut e, KeyCode::Right);
+    let run = e.focused_execution().unwrap();
+    let position = (run.first_row(10), run.left);
+    assert!(run.scroll > 0 && run.left > 0);
+    fs::write(finish, "").unwrap();
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert_eq!((run.first_row(10), run.left), position);
+    assert_eq!(run.output.back().unwrap(), "Result: 9");
 }
 
 #[test]

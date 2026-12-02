@@ -49,6 +49,19 @@ x11rb::atom_manager! {
     }
 }
 
+impl Atoms {
+    fn text_targets(&self) -> [Atom; 6] {
+        [
+            self.UTF8_STRING,
+            self.MIME_UTF8,
+            self.MIME_UTF8_UPPER,
+            self.MIME_TEXT,
+            self.TEXT,
+            AtomEnum::STRING.into(),
+        ]
+    }
+}
+
 struct Owner<'a> {
     conn: RustConnection,
     atoms: Atoms,
@@ -58,6 +71,100 @@ struct Owner<'a> {
     chunk: usize,
     // INCR transfers advance independently, even if two clients paste at the same time.
     transfers: HashMap<(Window, Atom), (Atom, usize)>,
+}
+
+fn selection_window(conn: &RustConnection, screen: usize) -> Result<Window, Box<dyn Error>> {
+    let window = conn.generate_id()?;
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        window,
+        conn.setup().roots[screen].root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?;
+    Ok(window)
+}
+
+// The requestor deletes each property after reading it. For INCR this tells
+// the owner to send the next chunk, with an empty chunk marking the end.
+fn read_target(
+    conn: &RustConnection,
+    window: Window,
+    atoms: &Atoms,
+    target: Atom,
+) -> Result<Option<String>, Box<dyn Error>> {
+    conn.convert_selection(window, atoms.CLIPBOARD, target, target, x11rb::CURRENT_TIME)?;
+    conn.flush()?;
+    loop {
+        if let Event::SelectionNotify(e) = conn.wait_for_event()? {
+            if e.requestor == window && e.selection == atoms.CLIPBOARD && e.target == target {
+                if e.property != target {
+                    return Ok(None);
+                }
+                break;
+            }
+        }
+    }
+    let read_property = || {
+        conn.get_property(true, window, target, AtomEnum::ANY, 0, u32::MAX)?
+            .reply()
+    };
+    let mut property = read_property()?;
+    let bytes = if property.type_ == atoms.INCR {
+        let mut bytes = Vec::new();
+        let mut chunk_type = None;
+        loop {
+            if !matches!(conn.wait_for_event()?, Event::PropertyNotify(e)
+                if e.window == window && e.atom == target && e.state == Property::NEW_VALUE)
+            {
+                continue;
+            }
+            property = read_property()?;
+            if property.format != 8
+                || property.bytes_after != 0
+                || *chunk_type.get_or_insert(property.type_) != property.type_
+            {
+                return Ok(None);
+            }
+            if property.value.is_empty() {
+                break bytes;
+            }
+            bytes.extend_from_slice(&property.value);
+        }
+    } else {
+        property.value
+    };
+    if property.format != 8
+        || property.bytes_after != 0
+        || !atoms.text_targets().contains(&property.type_)
+    {
+        return Ok(None);
+    }
+    Ok(if property.type_ == AtomEnum::STRING.into() {
+        Some(bytes.into_iter().map(char::from).collect())
+    } else {
+        String::from_utf8(bytes).ok()
+    })
+}
+
+pub(super) fn read() -> Result<String, Box<dyn Error>> {
+    let (conn, screen) = RustConnection::connect(None)?;
+    let atoms = Atoms::new(&conn)?.reply()?;
+    if conn.get_selection_owner(atoms.CLIPBOARD)?.reply()?.owner != NONE {
+        let window = selection_window(&conn, screen)?;
+        for target in atoms.text_targets() {
+            if let Some(text) = read_target(&conn, window, &atoms, target)? {
+                return Ok(text);
+            }
+        }
+    }
+    Ok(String::new())
 }
 
 impl Owner<'_> {
@@ -271,22 +378,8 @@ pub fn serve() -> Result<(), Box<dyn Error>> {
     rustix::process::setsid()?;
     let text = io::read_to_string(io::stdin().lock())?;
     let (conn, screen) = RustConnection::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let window = conn.generate_id()?;
+    let window = selection_window(&conn, screen)?;
     let atoms = Atoms::new(&conn)?.reply()?;
-    conn.create_window(
-        COPY_DEPTH_FROM_PARENT,
-        window,
-        root,
-        0,
-        0,
-        1,
-        1,
-        0,
-        WindowClass::INPUT_ONLY,
-        0,
-        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-    )?;
     // A PropertyNotify supplies the server's time for ownership and TIMESTAMP requests.
     conn.change_property8(
         PropMode::REPLACE,

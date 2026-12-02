@@ -361,7 +361,7 @@ impl Editor {
                 }
             }
             let (from, to) = (b.row(), b.row_at(dest));
-            self.copy_lines(from.min(to), from.abs_diff(to) + 1, op);
+            self.copy_lines(from.min(to), from.abs_diff(to) + 1, op, false);
         } else {
             let at = b.cursor();
             let inclusive = matches!(
@@ -454,6 +454,7 @@ impl Editor {
                             first,
                             self.buffer.row_at(r.end - 1) - first + 1,
                             Operator::Delete,
+                            false,
                         );
                     } else {
                         self.vi_range(r, Operator::Delete);
@@ -479,7 +480,7 @@ impl Editor {
             }
             C::SwapCursorAndAnchor => self.buffer.swap_visual_ends(),
             C::PasteCutBufferAfter | C::PasteCutBufferBefore => {
-                self.paste_clipboard(n, edit == C::PasteCutBufferBefore)
+                self.paste_register(n, edit == C::PasteCutBufferBefore)
             }
             C::Undo => self.buffer.undo(n),
             C::InsertChar(c) => self.buffer.type_char(c),

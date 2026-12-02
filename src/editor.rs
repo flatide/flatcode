@@ -1,6 +1,6 @@
 use crate::buffer::{Buffer, LineComment, Side, TAB_STOP};
 use crate::diff::Diff;
-use crate::execution::{self, Execution, Kind, Tab};
+use crate::execution::{Execution, Kind, Tab};
 use crate::file::ScriptFile;
 use crate::language::{self, Completion, Syntax};
 use crate::shell::{self, Shell, ShellPane};
@@ -8,6 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use propertee_cli::args::Options;
 use propertee_core::interp::DebugCommand;
 use std::borrow::Cow;
+use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
 use std::path::{Path, PathBuf};
@@ -137,6 +138,15 @@ enum Clipboard {
     Output(String),
 }
 
+impl Clipboard {
+    fn plain_text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(text) | Self::Output(text) => Cow::Borrowed(text),
+            Self::Lines { text, separator } => Cow::Owned(format!("{text}{separator}")),
+        }
+    }
+}
+
 pub struct Document {
     pub buffer: Buffer,
     pub file: ScriptFile,
@@ -144,6 +154,7 @@ pub struct Document {
     pub mode: Mode,
     pub panel: Panel,
     pub execution: Option<Box<Execution>>,
+    execution_revision: u64,
     pub completion: Option<Completion>,
     pub message: String,
     pub found: Option<Range<usize>>,
@@ -225,6 +236,7 @@ impl Document {
             mode,
             panel: Panel::Editing,
             execution: None,
+            execution_revision: 0,
             completion: None,
             message: String::new(),
             found: None,
@@ -239,9 +251,32 @@ impl Document {
     }
 
     pub fn visible_execution(&self) -> Option<&Execution> {
+        self.execution.as_deref().filter(|run| {
+            matches!(self.panel, Panel::Editing)
+                || !run.active() && matches!(self.panel, Panel::Prompt(..) | Panel::Confirm(_))
+        })
+    }
+
+    pub fn execution_for_source(&self) -> Option<&Execution> {
+        self.visible_execution()
+            .filter(|_| self.execution_revision == self.buffer.revision)
+    }
+
+    pub fn focused_execution(&self) -> Option<&Execution> {
         self.execution
             .as_deref()
-            .filter(|_| matches!(self.panel, Panel::Editing))
+            .filter(|r| r.focused && matches!(self.panel, Panel::Editing))
+    }
+
+    pub fn focus_output(&mut self, focused: bool) {
+        if let Some(run) = self
+            .execution
+            .as_mut()
+            .filter(|r| !r.active() && r.focused != focused)
+        {
+            run.focused = focused;
+            self.reset_pending_input();
+        }
     }
 
     fn reset_pending_input(&mut self) {
@@ -252,6 +287,42 @@ impl Document {
         self.vi.reset(self.mode);
         self.buffer.end_typing();
         self.message.clear();
+    }
+
+    fn accepts_paste(&self) -> bool {
+        match &self.panel {
+            Panel::Editing => self.focused_execution().is_none(),
+            Panel::Arguments(prompt) => {
+                matches!(prompt.field, ArgumentField::Args | ArgumentField::Props)
+            }
+            Panel::Browser(_) | Panel::Prompt(..) => true,
+            Panel::Help | Panel::Confirm(_) => false,
+        }
+    }
+
+    fn paste_text(&mut self, text: &str, explicit: bool) {
+        self.buffer.end_typing();
+        self.vi.reset(self.mode);
+        self.completion = None;
+        if !self.accepts_paste() {
+            return;
+        }
+        self.message.clear();
+        if text.is_empty() {
+            return;
+        }
+        match &mut self.panel {
+            Panel::Arguments(prompt) => prompt.paste(text),
+            Panel::Browser(browser) => browser.input.insert(text),
+            Panel::Prompt(_, input) => input.insert(text),
+            Panel::Editing if explicit || !self.mode.vi_command() => {
+                self.finish_visual(true);
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                self.buffer
+                    .insert(&text.replace('\n', self.buffer.newline()));
+            }
+            _ => {}
+        }
     }
 
     pub fn set_split(&mut self, open: bool) {
@@ -369,7 +440,7 @@ impl Document {
         self.reset_pending_input();
         self.found = None;
         // Finish cancelling the old worker before the new script can produce side effects.
-        self.execution = None;
+        self.execution.take_if(|r| r.active());
         match Execution::start(
             kind,
             self.buffer.text(),
@@ -377,7 +448,10 @@ impl Document {
             &self.buffer.breakpoints,
             options,
         ) {
-            Ok(run) => self.execution = Some(Box::new(run)),
+            Ok(run) => {
+                self.execution = Some(Box::new(run));
+                self.execution_revision = self.buffer.revision;
+            }
             Err(e) => self.message = format!("Could not start {}: {e}", kind.name()),
         }
     }
@@ -391,9 +465,33 @@ impl Document {
         self.message = format!("Breakpoint {action} at line {}", self.buffer.row() + 1);
     }
 
-    fn execution_key(&mut self, mut run: Box<Execution>, key: KeyEvent, body: usize) {
+    fn execution_key(&mut self, key: KeyEvent, page: usize) -> bool {
+        let Some(run) = self.execution.as_deref_mut() else {
+            return false;
+        };
+        if !run.active() {
+            match (key.modifiers, key.code) {
+                (KeyModifiers::ALT, KeyCode::Char('o')) => {
+                    if key.kind == KeyEventKind::Press {
+                        let focus = !run.focused;
+                        self.focus_output(focus);
+                    }
+                    return true;
+                }
+                (KeyModifiers::NONE, KeyCode::F(12)) => {
+                    if key.kind == KeyEventKind::Press {
+                        self.execution = None;
+                        self.reset_pending_input();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if !run.focused {
+            return false;
+        }
         self.message.clear();
-        let page = execution::pane_height(body).saturating_sub(1).max(1);
         let limit = run.rows().saturating_sub(page);
         match key.code {
             KeyCode::Enter | KeyCode::Char('m')
@@ -407,15 +505,13 @@ impl Document {
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => run.stop(),
             KeyCode::Char(_) if !printable(key) => {}
-            KeyCode::Esc if !run.active() => return,
+            KeyCode::Esc if !run.active() => self.focus_output(false),
             KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => run.stop(),
             KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
-                self.launch(Kind::Run, Options::default());
-                return;
+                self.launch(Kind::Run, Options::default())
             }
             KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
-                self.launch(Kind::Debug, Options::default());
-                return;
+                self.launch(Kind::Debug, Options::default())
             }
             KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
             KeyCode::F(10) | KeyCode::Char('n') => run.resume(DebugCommand::StepOver),
@@ -439,7 +535,7 @@ impl Document {
             KeyCode::Right => run.pan_right(page),
             _ => {}
         }
-        self.execution = Some(run);
+        true
     }
 
     fn complete(&mut self, indent: bool) {
@@ -490,7 +586,12 @@ impl Editor {
         }
     }
 
-    pub fn handle(&mut self, event: Event, page: usize) {
+    pub fn handle(
+        &mut self,
+        event: Event,
+        page: usize,
+        read_clipboard: impl FnOnce() -> io::Result<String>,
+    ) {
         if let Event::Resize(width, height) = event {
             self.resize((width, height));
             return;
@@ -573,32 +674,16 @@ impl Editor {
         let tab = (self.active, self.tabs.len());
         let revision = self.buffer.revision;
         match event {
-            Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k, page),
-            Event::Paste(text) => {
-                let doc = &mut self.tabs[self.active];
-                doc.buffer.end_typing();
-                doc.vi.reset(doc.mode);
-                doc.completion = None;
-                match &mut doc.panel {
-                    Panel::Editing if doc.execution.is_some() => {}
-                    Panel::Editing if doc.mode.vi_command() => doc.message.clear(),
-                    Panel::Arguments(prompt) => {
-                        doc.message.clear();
-                        prompt.paste(&text);
-                    }
-                    Panel::Prompt(_, input) => input.insert(&text),
-                    Panel::Browser(browser) => {
-                        doc.message.clear();
-                        browser.input.insert(&text);
-                    }
-                    Panel::Editing => {
-                        doc.message.clear();
-                        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                        doc.buffer.insert(&text.replace('\n', doc.buffer.newline()));
-                    }
-                    _ => {}
-                }
+            Event::Key(k)
+                if k.kind != KeyEventKind::Release
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && k.code == KeyCode::Char('v')
+                    && self.accepts_paste() =>
+            {
+                self.paste_system(read_clipboard());
             }
+            Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k, page),
+            Event::Paste(text) => self.paste_text(&text, false),
             _ => {}
         }
         if tab == (self.active, self.tabs.len()) && self.buffer.revision != revision {
@@ -642,6 +727,7 @@ impl Editor {
 
     pub fn select_source(&mut self, anchor: usize, head: usize) {
         self.focus_shell(false);
+        self.focus_output(false);
         self.finish_visual(false);
         self.reset_pending_input();
         self.found = None;
@@ -670,14 +756,8 @@ impl Editor {
         self.message = format!("{pane} selection copied");
     }
 
-    pub fn take_system_copy(&mut self) -> Option<&str> {
-        if !mem::take(&mut self.clipboard_pending) {
-            return None;
-        }
-        match &self.clipboard {
-            Clipboard::Text(text) | Clipboard::Output(text) => Some(text),
-            Clipboard::Lines { .. } => None,
-        }
+    pub fn take_system_copy(&mut self) -> Option<Cow<'_, str>> {
+        mem::take(&mut self.clipboard_pending).then(|| self.clipboard.plain_text())
     }
 
     fn copy_source_range(&mut self, range: Range<usize>) {
@@ -947,11 +1027,12 @@ impl Editor {
                 } else {
                     Operator::Yank
                 },
+                true,
             );
         }
     }
 
-    fn copy_lines(&mut self, row: usize, count: usize, op: Operator) {
+    fn copy_lines(&mut self, row: usize, count: usize, op: Operator, to_system: bool) {
         let doc = &mut self.tabs[self.active];
         let b = &mut doc.buffer;
         let tail = b.rows() - 1;
@@ -963,14 +1044,21 @@ impl Editor {
         };
         let last = row.saturating_add(count - 1).min(limit);
         let start = b.start(row);
-        let separator = if row > 0 {
+        let separator = if to_system && last + 1 < b.rows() {
+            &b.text()[b.end(last)..b.start(last + 1)]
+        } else if row > 0 {
             &b.text()[b.end(row - 1)..start]
         } else {
             b.newline()
         };
-        self.clipboard_pending = false;
+        let range = start..b.end(last);
+        self.clipboard_pending = to_system;
         self.clipboard = Clipboard::Lines {
-            text: b.text()[start..b.end(last)].to_owned(),
+            text: if to_system {
+                crate::clipboard::source_text(b.text(), range)
+            } else {
+                b.text()[range].to_owned()
+            },
             separator: separator.to_owned(),
         };
         if op == Operator::Change {
@@ -996,7 +1084,7 @@ impl Editor {
         .into();
     }
 
-    fn paste_clipboard(&mut self, count: usize, before: bool) {
+    fn paste_register(&mut self, count: usize, before: bool) {
         let doc = &mut self.tabs[self.active];
         let b = &mut doc.buffer;
         let line_put = matches!(self.clipboard, Clipboard::Lines { .. }) && b.selection().is_none();
@@ -1055,6 +1143,32 @@ impl Editor {
             b.replace(range, &value, end);
             if vi_text {
                 b.go(b.previous(b.cursor()), false);
+            }
+        }
+    }
+
+    fn paste_system(&mut self, result: io::Result<String>) {
+        let doc = &mut self.tabs[self.active];
+        match result {
+            Ok(text) => {
+                doc.paste_text(&text, true);
+                if text.is_empty() {
+                    doc.message = "System clipboard contains no text".into();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => {
+                let text = self.clipboard.plain_text();
+                doc.paste_text(&text, true);
+                doc.message = if text.is_empty() {
+                    "System clipboard unavailable. Use terminal Paste"
+                } else {
+                    "Pasted Flatcode copy (system clipboard unavailable)"
+                }
+                .into();
+            }
+            Err(_) => {
+                doc.paste_text("", true);
+                doc.message = "Could not read system clipboard. Use terminal Paste".into();
             }
         }
     }
@@ -1128,13 +1242,13 @@ impl Editor {
                 }
                 if ctrl
                     && k.code == KeyCode::Char('c')
-                    && self.execution.is_some()
+                    && self.focused_execution().is_some()
                     && self.copy_source_selection()
                 {
                     return;
                 }
-                if let Some(run) = self.execution.take() {
-                    return self.execution_key(run, k, page);
+                if self.execution_key(k, page) {
+                    return;
                 }
             }
         }
@@ -1175,7 +1289,6 @@ impl Editor {
                 KeyCode::Char('y' | 'r') => doc.buffer.redo(1),
                 KeyCode::Char('c') => self.copy(false, 1),
                 KeyCode::Char('x') => self.copy(true, 1),
-                KeyCode::Char('v') => self.paste_clipboard(1, false),
                 KeyCode::Char('a') if doc.mode != Mode::ViNormal => {
                     doc.buffer.go(0, false);
                     doc.buffer.go(doc.buffer.text().len(), true);

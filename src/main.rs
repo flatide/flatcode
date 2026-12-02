@@ -22,7 +22,7 @@ use crossterm::terminal::{
 };
 use editor::{Editor, Mode};
 use std::ffi::OsString;
-use std::io::{self, BufWriter, IsTerminal};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -37,6 +37,7 @@ The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 Alt+? or F1 help (:help in vi mode)    F2 switch mode    F4 format
 Tab complete    Ctrl+K check syntax
 F7 run     F8 debug / continue    F9 toggle breakpoint
+After a run, Esc edits with Output visible    Alt+O switches focus    F12 closes Output
 Ctrl+F7 run / Ctrl+F8 debug with options and arguments   Up/Down recall history
 Tab selects --show-shell, --result-only and -p JSON   Space toggles a checkbox
 Ctrl+T open / hide terminal    Ctrl+G switch input between editor and terminal
@@ -44,7 +45,8 @@ Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
 Mouse wheel scrolls the pane under the pointer
 In Output, Ctrl+click an image path or drag it and press Enter (m for a new window)
 In the editor, click to move the caret and drag or Shift+click to select
-In MATE Terminal, hold Shift while dragging to use the terminal's Copy menu
+Ctrl+V paste from the system clipboard    Vi p/P paste from the editor register
+Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
 Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
@@ -176,7 +178,7 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
         let update = editor.poll_execution() || shell_update;
         // A mouse release can arrive in the same poll as a resize notification.
         let current_size = terminal::size()?;
-        if redraw || update || current_size != size {
+        if redraw || (!view.terminal_selection && update) || current_size != size {
             size = current_size;
             editor.resize(size);
             view.draw(&mut output, &mut editor, size, colors)?;
@@ -190,6 +192,14 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
         redraw = match view.handle(&mut editor, event::read()?, size) {
             screen::Update::None => false,
             screen::Update::Redraw => true,
+            screen::Update::TerminalSelection(active) => {
+                if active {
+                    execute!(output, DisableMouseCapture)?;
+                } else {
+                    execute!(output, EnableMouseCapture)?;
+                }
+                true
+            }
             screen::Update::Copy { text, pane, image } => {
                 editor.copy_output_text(text, pane, image);
                 true
@@ -202,7 +212,7 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
             }
         };
         if let Some(text) = editor.take_system_copy() {
-            let destination = clipboard::copy(&mut output, text)?;
+            let destination = clipboard::copy(&mut output, &text)?;
             editor.message.push_str(destination);
         }
     }
@@ -210,6 +220,16 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().skip(1).eq([clipboard::READ_ARG]) {
+        return if clipboard::read_desktop()
+            .and_then(|s| io::stdout().lock().write_all(s.as_bytes()))
+            .is_ok()
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if std::env::args_os().skip(1).eq([clipboard::x11::OWNER_ARG]) {
         return if clipboard::x11::serve().is_ok() {
             ExitCode::SUCCESS
