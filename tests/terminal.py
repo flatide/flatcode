@@ -1237,6 +1237,49 @@ while True:
         t.exited()
 
 
+def shell_wrap_session(binary, directory):
+    prefix = "0123456789abcdefghijklm"  # One column remains in a 24-column pane.
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUV"
+    line = prefix + "한" + alphabet + "마침"
+    (directory / "wrap.txt").write_text("\x1b[2J\x1b[2;1H" + line + "\nNEXT\n", encoding="utf-8")
+    with Terminal(binary, directory, "--standard", env={**SHELL_ENV, "PS1": "$ "}) as t:
+        def resize(cols):
+            t.resize(24, cols)
+            t.process.send_signal(signal.SIGWINCH)
+
+        t.expect("F1 Help")
+        resize(24)
+        t.send("\x14")
+        t.expect("$ ")
+        t.send(": abcdefghijklmnopqrstUVWXYZ0123456789")
+        t.expect("$ : abcdefghijklmnopqrst")
+        t.expect("UVWXYZ0123456789")  # continuation while still editing the command
+        t.send("\r")
+        resize(42)
+        t.send("cat wrap.txt\r")
+        t.expect(prefix + "한" + alphabet[:17])
+        t.expect(alphabet[17:] + "마침")
+        t.expect("NEXT")
+
+        resize(24)
+        t.expect(prefix)
+        t.expect("한" + alphabet)
+        t.expect("마침")
+        t.expect("NEXT")
+        t.left("down", 1, 13)
+        t.left("drag", 4, 16)
+        t.left("up", 4, 16)
+        t.expect_clipboard(line + "\nNEXT")
+
+        resize(64)
+        t.expect(line)
+        t.expect("NEXT")
+        t.send("exit\r")
+        t.expect("Terminal closed")
+        t.send("\x11")
+        t.exited()
+
+
 def shell_application_session(binary, directory):
     # Run a terminal application with a raw tty, cursor query, alternate screen,
     # application arrows and bracketed paste. It then waits for a terminal hangup.
@@ -1260,8 +1303,9 @@ saved = termios.tcgetattr(0)
 tty.setraw(0)
 try:
     os.write(1, b"\x1b]0;inner-title\x07")
-    os.write(1, b"\x1b[?1049h\x1b[2J\x1b[?1h\x1b[?2004h\x1b[HAPP-READY\x1b[4;7H\x1b[6n")
-    expect_input(b"\x1b[4;7R\x1bOA\x1b[200~" + "한글".encode() + b"\x1b[201~"
+    os.write(1, b"\x1b[?1049h\x1b[2J\x1b[?1h\x1b[?2004h\x1b[HAPP-READY"
+                b"\x1b[4;7H\x1b[6n\x1b[?6n\x1b[6;9H\x1b[?6n")
+    expect_input(b"\x1b[4;7R\x1b[?4;7R\x1b[?6;9R\x1bOA\x1b[200~" + "한글".encode() + b"\x1b[201~"
                  + b"\x1bOB" * 3 + b"\x1bOA" * 3)
     os.write(1, b"\x1b[?1000h\x1b[?1006h\r\nMOUSE-READY")
     expect_input(b"\x1b[<64;7;1M\x1b[<81;11;10M")
@@ -1679,6 +1723,7 @@ if __name__ == "__main__":
         debug_shell_focus_session(binary, Path(temp))
         shell_focus_session(binary, Path(temp))
         shell_resize_session(binary, Path(temp))
+        shell_wrap_session(binary, Path(temp))
         shell_application_session(binary, Path(temp))
         wheel_session(binary, Path(temp))
         editor_mouse_session(binary, Path(temp))
@@ -1686,4 +1731,4 @@ if __name__ == "__main__":
         terminal_selection_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 32 terminal sessions passed.")
+    print("All 33 terminal sessions passed.")

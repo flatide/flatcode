@@ -4,6 +4,10 @@ use crate::editor::{
 };
 use crate::execution::{pane_height, Execution, Kind, State, Tab};
 use crate::language::Completion;
+use alacritty_terminal::grid::{Dimensions, Row};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
+use alacritty_terminal::Grid;
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
 use crossterm::event::{
     Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -16,6 +20,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use vte::ansi::Color as AnsiColor;
 
 mod diff;
 mod output;
@@ -84,34 +89,33 @@ enum MouseDrag {
 
 struct TerminalSelection {
     // The shell keeps reading its PTY while the user selects this frame.
-    screen: vt100::Screen,
+    screen: Grid<Cell>,
     anchor: CellPosition,
     head: Option<CellPosition>,
 }
 
 impl TerminalSelection {
     fn range(&self, head: CellPosition) -> Range<CellPosition> {
-        let (start_row, mut start_col) = self.anchor.min(head);
-        let (end_row, end_col) = self.anchor.max(head);
-        if self
-            .screen
-            .cell(start_row, start_col)
-            .is_some_and(|c| c.is_wide_continuation())
-        {
+        let clamp = |(row, col): CellPosition| {
+            (
+                row.min(self.screen.screen_lines() as u16 - 1),
+                col.min(self.screen.columns() as u16 - 1),
+            )
+        };
+        let anchor = clamp(self.anchor);
+        let head = clamp(head);
+        let (start_row, mut start_col) = anchor.min(head);
+        let (end_row, end_col) = anchor.max(head);
+        let start =
+            &shell_row(&self.screen, usize::from(start_row))[Column(usize::from(start_col))];
+        if start.flags.contains(Flags::WIDE_CHAR_SPACER) {
             start_col = start_col.saturating_sub(1);
         }
-        let width = if self
-            .screen
-            .cell(end_row, end_col)
-            .is_some_and(|c| c.is_wide())
-        {
-            2
-        } else {
-            1
-        };
+        let end = &shell_row(&self.screen, usize::from(end_row))[Column(usize::from(end_col))];
+        let width = 1 + u16::from(end.flags.contains(Flags::WIDE_CHAR));
         let after_end = end_col
             .saturating_add(width)
-            .min(self.screen.size().1.get());
+            .min(self.screen.columns() as u16);
         (start_row, start_col)..(end_row, after_end)
     }
 
@@ -122,9 +126,38 @@ impl TerminalSelection {
         let range = self.range(end);
         let (start_row, start_col) = range.start;
         let (end_row, end_col) = range.end;
-        let text = self
-            .screen
-            .contents_between(start_row, start_col, end_row, end_col);
+        let mut text = String::new();
+        for y in start_row..=end_row {
+            let row = shell_row(&self.screen, usize::from(y));
+            let start = if y == start_row {
+                usize::from(start_col)
+            } else {
+                0
+            };
+            let end = if y == end_row {
+                usize::from(end_col)
+            } else {
+                self.screen.columns()
+            };
+            let end = end.min(row.line_length().0);
+            for cell in &row[Column(start.min(end))..Column(end)] {
+                if !cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    // Tabs are displayed as a span of blank cells in the pane.
+                    text.push(if cell.c == '\t' { ' ' } else { cell.c });
+                    text.extend(cell.zerowidth().into_iter().flatten());
+                }
+            }
+            if y != end_row
+                && !row[self.screen.last_column()]
+                    .flags
+                    .contains(Flags::WRAPLINE)
+            {
+                text.push('\n');
+            }
+        }
         (!text.is_empty()).then_some(text)
     }
 }
@@ -363,25 +396,35 @@ fn completion_menu(
     Ok(())
 }
 
-fn shell_style(cell: &vt100::Cell, colors: bool) -> ContentStyle {
+fn shell_row(screen: &Grid<Cell>, y: usize) -> &Row<Cell> {
+    &screen[Line(y as i32 - screen.display_offset() as i32)]
+}
+
+fn shell_style(cell: &Cell, colors: bool) -> ContentStyle {
     let mut style = ContentStyle::new();
     if colors {
         let color = |c| match c {
-            vt100::Color::Default => None,
-            vt100::Color::Idx(i) => Some(Color::AnsiValue(i)),
-            vt100::Color::Rgb(r, g, b) => Some(Color::Rgb { r, g, b }),
+            AnsiColor::Named(name) => u8::try_from(name as usize).ok().map(Color::AnsiValue),
+            AnsiColor::Indexed(i) => Some(Color::AnsiValue(i)),
+            AnsiColor::Spec(rgb) => Some(Color::Rgb {
+                r: rgb.r,
+                g: rgb.g,
+                b: rgb.b,
+            }),
         };
-        style.foreground_color = color(cell.fgcolor());
-        style.background_color = color(cell.bgcolor());
+        style.foreground_color = color(cell.fg);
+        style.background_color = color(cell.bg);
     }
-    for (enabled, attr) in [
-        (cell.bold(), Attribute::Bold),
-        (cell.dim(), Attribute::Dim),
-        (cell.italic(), Attribute::Italic),
-        (cell.underline(), Attribute::Underlined),
-        (cell.inverse(), Attribute::Reverse),
+    for (flag, attr) in [
+        (Flags::BOLD, Attribute::Bold),
+        (Flags::DIM, Attribute::Dim),
+        (Flags::ITALIC, Attribute::Italic),
+        (Flags::ALL_UNDERLINES, Attribute::Underlined),
+        (Flags::INVERSE, Attribute::Reverse),
+        (Flags::HIDDEN, Attribute::Hidden),
+        (Flags::STRIKEOUT, Attribute::CrossedOut),
     ] {
-        if enabled {
+        if cell.flags.intersects(flag) {
             style.attributes.set(attr);
         }
     }
@@ -390,7 +433,7 @@ fn shell_style(cell: &vt100::Cell, colors: bool) -> ContentStyle {
 
 fn draw_shell(
     out: &mut impl Write,
-    screen: &vt100::Screen,
+    screen: &Grid<Cell>,
     selected: Option<Range<CellPosition>>,
     rows: &Range<usize>,
     width: usize,
@@ -402,10 +445,10 @@ fn draw_shell(
     }
     clear_row(out, rows.start)?;
     queue!(out, SetAttribute(Attribute::Reverse))?;
-    let mut header = if screen.scrollback() == 0 {
+    let mut header = if screen.display_offset() == 0 {
         "Terminal".to_owned()
     } else {
-        format!("Terminal  ({} rows back)", screen.scrollback())
+        format!("Terminal  ({} rows back)", screen.display_offset())
     };
     header.push_str(if focused {
         "  |  Shell focused   Ctrl+G to editor"
@@ -417,14 +460,15 @@ fn draw_shell(
     write!(out, "{:pad$}", "", pad = width - used)?;
     // Paint only the emulated cells. A child can clear or move within its own
     // screen without ever sending cursor, clipboard or title commands to ours.
-    for (row, y) in (rows.start + 1..rows.end).enumerate() {
+    let mut grapheme = String::new();
+    for (row, y) in (rows.start + 1..rows.end)
+        .enumerate()
+        .take(screen.screen_lines())
+    {
         clear_row(out, y)?;
         let mut style = ContentStyle::new();
-        for col in 0..width {
-            let Some(cell) = screen.cell(row as u16, col as u16) else {
-                break;
-            };
-            if cell.is_wide_continuation() {
+        for (col, cell) in shell_row(screen, row)[..].iter().take(width).enumerate() {
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                 continue;
             }
             let mut next = shell_style(cell, colors);
@@ -438,11 +482,16 @@ fn draw_shell(
                 queue!(out, SetAttribute(Attribute::Reset), SetStyle(next))?;
                 style = next;
             }
-            if cell.has_contents() {
-                let cells = if cell.is_wide() { 2 } else { 1 };
-                glyph(out, cell.contents(), cells, cells.min(width - col))?;
-            } else {
+            if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                || (cell.c == ' ' && cell.zerowidth().is_none())
+            {
                 out.write_all(b" ")?;
+            } else {
+                grapheme.clear();
+                grapheme.push(cell.c);
+                grapheme.extend(cell.zerowidth().into_iter().flatten());
+                let cells = 1 + usize::from(cell.flags.contains(Flags::WIDE_CHAR));
+                glyph(out, &grapheme, cells, cells.min(width - col))?;
             }
         }
     }
@@ -879,14 +928,15 @@ impl View {
         }
         let active = panes.source.active(&e.buffer);
         let run = e.visible_execution();
-        let live_shell = e.visible_shell().map(|s| s.screen());
+        let live_shell = e.visible_shell();
         let stale_drag = match &self.drag {
             Some(MouseDrag::Output(selection)) => {
                 run.is_none() || !selection.fits(&panes.execution, size.0)
             }
-            Some(MouseDrag::Terminal(selection)) => {
-                live_shell.is_none_or(|screen| selection.screen.size() != screen.size())
-            }
+            Some(MouseDrag::Terminal(selection)) => live_shell.is_none_or(|s| {
+                selection.screen.columns() != s.screen().columns()
+                    || selection.screen.screen_lines() != s.screen().screen_lines()
+            }),
             Some(MouseDrag::Divider { .. }) => live_shell.is_none(),
             _ => false,
         };
@@ -901,7 +951,9 @@ impl View {
             Some(MouseDrag::Output(s)) => Some(s),
             _ => None,
         };
-        let shell = selection.map(|s| &s.screen).or(live_shell);
+        let screen = selection
+            .map(|s| &s.screen)
+            .or_else(|| live_shell.map(|s| s.screen()));
         let shell_focused = e.shell_focused();
         let b = &e.buffer;
         let row = b.row();
@@ -958,7 +1010,7 @@ impl View {
         if let Some(run) = run {
             draw_execution(out, run, output_selection, &panes.execution, width)?;
         }
-        if let Some(screen) = shell {
+        if let Some(screen) = screen {
             let selected = selection.and_then(|s| s.head.map(|head| s.range(head)));
             draw_shell(
                 out,
@@ -1032,13 +1084,13 @@ impl View {
         }
         clear_row(out, height - 1)?;
         let mut caret = None;
-        match (shell.filter(|_| shell_focused), &e.panel, run) {
+        match (live_shell.filter(|_| shell_focused), &e.panel, run) {
             _ if output_selection.is_some() || selection.is_some() => {
                 let hint =
                     output_selection.map_or("Release to copy   Esc Cancel", OutputSelection::hint);
                 text(out, hint, 0, width)?;
             }
-            (Some(screen), _, _) => {
+            (Some(shell), _, _) => {
                 text(
                     out,
                     if !e.message.is_empty() {
@@ -1049,11 +1101,10 @@ impl View {
                     0,
                     width,
                 )?;
-                if panes.terminal.len() > 1 && screen.scrollback() == 0 && !screen.hide_cursor() {
-                    let (y, x) = screen.cursor_position();
+                if let Some((x, y)) = shell.cursor().filter(|_| panes.terminal.len() > 1) {
                     caret = Some((
-                        usize::from(x).min(width - 1),
-                        panes.terminal.start + 1 + usize::from(y).min(panes.terminal.len() - 2),
+                        x.min(width - 1),
+                        panes.terminal.start + 1 + y.min(panes.terminal.len() - 2),
                     ));
                 }
             }
@@ -1168,16 +1219,22 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZeroU16;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::test::TermSize;
+    use alacritty_terminal::Term;
+    use vte::ansi::Processor;
 
     #[test]
     fn terminal_selection_snaps_to_wide_glyphs_and_joins_only_soft_wraps() {
-        let size = NonZeroU16::new(5).unwrap();
-        let mut parser = vt100::Parser::new(size, size, 0);
-        parser.process("A한e\u{301}Bcd\r\n\r\n\x1b[31m끝!\x1b[m".as_bytes());
+        let mut term = Term::new(Default::default(), &TermSize::new(5, 5), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(
+            &mut term,
+            "A한e\u{301}Bcd\r\n\r\n\x1b[31m끝!\x1b[m".as_bytes(),
+        );
         // The first line wraps after B. The next logical line is empty.
         let mut selection = TerminalSelection {
-            screen: parser.screen().clone(),
+            screen: term.grid().clone(),
             anchor: (0, 2), // second cell of 한
             head: None,
         };
@@ -1193,5 +1250,33 @@ mod tests {
         );
         selection.head = Some((3, 1));
         assert_eq!(selection.text((3, 1)).as_deref(), Some("끝"));
+    }
+
+    #[test]
+    fn resizing_a_fullscreen_child_rewraps_the_shell_history_behind_it() {
+        use alacritty_terminal::grid::Scroll;
+
+        let mut term = Term::new(Default::default(), &TermSize::new(8, 4), VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, "1234567한AB\r\nx\r\ny\r\nz\r\nw".as_bytes());
+        parser.advance(&mut term, b"\x1b[?1049h\x1b[H01234567\x1b[2;1HAPP");
+        term.resize(TermSize::new(4, 4));
+        let row_text = |y| {
+            shell_row(term.grid(), y)[..]
+                .iter()
+                .map(|c| c.c)
+                .collect::<String>()
+        };
+        assert_eq!(row_text(0), "0123");
+        assert_eq!(row_text(1), "APP ");
+
+        parser.advance(&mut term, b"\x1b[?1049l");
+        term.scroll_display(Scroll::Top);
+        let selection = TerminalSelection {
+            screen: term.grid().clone(),
+            anchor: (0, 0),
+            head: None,
+        };
+        assert_eq!(selection.text((3, 0)).as_deref(), Some("1234567한AB\nx"));
     }
 }

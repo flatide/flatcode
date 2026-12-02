@@ -6,6 +6,7 @@ rust-version = "1.97"
 description = "A full-screen terminal editor for ProperTee scripts"
 
 [dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
 crossterm = { version = "0.29", features = ["osc52"] }
 propertee-cli = { version = "0.5.1", path = "../propertee-rust/crates/propertee-cli" }
 propertee-core = { version = "0.5.1", path = "../propertee-rust/crates/propertee-core" }
@@ -13,10 +14,12 @@ reedline = "0.53"
 shlex = "2"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
-vt100 = "0.18"
 vte = "0.15"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["event", "fs", "process", "stdio", "termios"] }
 rustix-openpty = "0.2"
 x11rb = "0.13"
+
+[dev-dependencies]
+vt100 = "0.18"
