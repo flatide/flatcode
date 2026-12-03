@@ -1,6 +1,6 @@
-use super::{glyph, CellPosition};
+use super::{clear_row, draw_tab, glyph, CellPosition};
 use crate::buffer::{cell_width, Buffer, BufferView, Side};
-use crate::editor::Document;
+use crate::editor::{Document, Editor};
 use crate::execution::{Execution, State};
 use crossterm::cursor::MoveTo;
 use crossterm::queue;
@@ -13,12 +13,13 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) struct SourceLayout {
     pub rows: Range<usize>,
-    first: SourcePane,
-    second: Option<SourcePane>,
+    panes: Vec<SourcePane>,
+    focused: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct SourcePane {
+    pub tab: usize,
     pub side: Side,
     pub x: usize,
     pub width: usize,
@@ -26,49 +27,76 @@ pub(super) struct SourcePane {
 }
 
 impl SourceLayout {
-    pub fn new(buffer: &Buffer, width: usize, rows: Range<usize>) -> Self {
-        let digits = buffer.rows().to_string().len();
-        let pane = |side, x, width| SourcePane {
-            side,
-            x,
-            width,
-            gutter: if width >= digits + 8 { digits + 2 } else { 0 },
-        };
-        if buffer.split_side().is_some() && width >= 3 {
-            let divider = (width - 1) / 2;
-            Self {
-                rows,
-                first: pane(Side::Left, 0, divider),
-                second: Some(pane(Side::Right, divider + 1, width - divider - 1)),
-            }
+    pub fn new(editor: &Editor, width: usize, rows: Range<usize>, first_file: &mut usize) -> Self {
+        let active = editor.active_tab();
+        let side = editor.buffer.split_side();
+        let mirror = !editor.file_panes && side.is_some() && width >= 3;
+        let (count, focused) = if editor.file_panes {
+            // Keep visible files stationary when clicked; slide only to reveal an offscreen tab.
+            const MIN_PANE_WIDTH: usize = 12;
+            let capacity = ((width + 1) / (MIN_PANE_WIDTH + 1)).max(1);
+            let count = capacity.min(editor.tabs().len());
+            let first = (active + 1).saturating_sub(count);
+            let last = active.min(editor.tabs().len() - count);
+            *first_file = (*first_file).clamp(first, last);
+            (count, active - *first_file)
+        } else if mirror {
+            (2, usize::from(side == Some(Side::Right)))
         } else {
-            Self {
-                rows,
-                first: pane(buffer.split_side().unwrap_or(Side::Left), 0, width),
-                second: None,
-            }
+            (1, 0)
+        };
+        let available = width - (count - 1);
+        let panes = (0..count)
+            .map(|i| {
+                let tab = if editor.file_panes {
+                    *first_file + i
+                } else {
+                    active
+                };
+                let buffer = &editor.tabs()[tab].buffer;
+                let side = if mirror {
+                    if i == 0 {
+                        Side::Left
+                    } else {
+                        Side::Right
+                    }
+                } else {
+                    buffer.split_side().unwrap_or(Side::Left)
+                };
+                let start = i * available / count;
+                let width = (i + 1) * available / count - start;
+                let digits = buffer.rows().to_string().len();
+                SourcePane {
+                    tab,
+                    side,
+                    x: start + i,
+                    width,
+                    gutter: if width >= digits + 8 { digits + 2 } else { 0 },
+                }
+            })
+            .collect();
+        Self {
+            rows,
+            panes,
+            focused,
         }
     }
 
-    fn panes(&self) -> impl Iterator<Item = SourcePane> {
-        std::iter::once(self.first).chain(self.second)
-    }
-
-    pub fn active(&self, buffer: &Buffer) -> SourcePane {
-        self.second
-            .filter(|pane| Some(pane.side) == buffer.split_side())
-            .unwrap_or(self.first)
+    pub fn active(&self) -> SourcePane {
+        self.panes[self.focused]
     }
 
     pub fn hit(&self, x: u16) -> Option<SourcePane> {
-        self.panes()
+        self.panes
+            .iter()
+            .copied()
             .find(|pane| (pane.x..pane.x + pane.width).contains(&usize::from(x)))
     }
 
     pub fn follow(&self, buffer: &mut Buffer) {
         // Keep the reference pane anchored when the terminal or lower panels resize.
         let height = self.rows.len();
-        let pane = self.active(buffer);
+        let pane = self.active();
         if height == 0 || pane.width == 0 {
             return;
         }
@@ -95,31 +123,45 @@ impl SourceLayout {
             .max((col + caret_width.min(available)).saturating_sub(available));
     }
 
+    pub fn draw_file_tabs(&self, out: &mut impl Write, editor: &Editor) -> io::Result<()> {
+        clear_row(out, 0)?;
+        for pane in &self.panes {
+            pane.start_column(out, 0)?;
+            draw_tab(out, editor, pane.tab, pane.width)?;
+        }
+        Ok(())
+    }
+
     pub fn draw_row(
         &self,
         out: &mut impl Write,
-        e: &Document,
+        editor: &Editor,
         y: usize,
-        run: Option<&Execution>,
         colors: bool,
     ) -> io::Result<()> {
         let row = y - self.rows.start;
-        self.first.draw_row(out, e, row, run, colors)?;
-        if let Some(right) = self.second {
-            queue!(
-                out,
-                SetAttribute(Attribute::Reset),
-                MoveTo((right.x - 1) as u16, y as u16),
-                Print("│"),
-                MoveTo(right.x as u16, y as u16)
-            )?;
-            right.draw_row(out, e, row, run, colors)?;
+        for pane in &self.panes {
+            pane.start_column(out, y)?;
+            pane.draw_row(out, &editor.tabs()[pane.tab], row, colors)?;
         }
         Ok(())
     }
 }
 
 impl SourcePane {
+    fn start_column(&self, out: &mut impl Write, y: usize) -> io::Result<()> {
+        if self.x > 0 {
+            queue!(
+                out,
+                SetAttribute(Attribute::Reset),
+                MoveTo((self.x - 1) as u16, y as u16),
+                Print("│"),
+                MoveTo(self.x as u16, y as u16)
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn cursor(
         &self,
         view: &BufferView,
@@ -157,7 +199,6 @@ impl SourcePane {
         out: &mut impl Write,
         e: &Document,
         y: usize,
-        run: Option<&Execution>,
         colors: bool,
     ) -> io::Result<()> {
         let b = &e.buffer;
@@ -166,6 +207,7 @@ impl SourcePane {
         if row >= b.rows() {
             return Ok(());
         }
+        let run = e.execution_for_source();
         let marked = run
             .and_then(Execution::entry_location)
             .is_some_and(|p| p.line as usize == row + 1);

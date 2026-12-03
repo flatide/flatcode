@@ -31,6 +31,7 @@ Usage: flatcode [--vi | --standard] [--split] [--] [FILE ...]
        flatcode [--vi | --standard] --diff [--] LEFT RIGHT
 
 Open UTF-8 scripts in separate tabs, or start an untitled buffer. A new path is created on save.
+Use --split a.tee b.tee [c.tee ...] to edit files side by side, or --split a.tee for two views.
 Use --vi to start in vi normal mode, or --standard for direct text entry.
 The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
@@ -50,7 +51,7 @@ Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
 Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
-Ctrl+\\ split / unsplit current file    Ctrl+L switch pane    Wheel scrolls each pane
+Ctrl+P split files / return to tabs    Ctrl+\\ split current file    Ctrl+L next pane
 Ctrl+D compare files side by side    n/N next/previous change    Esc return";
 
 enum Files {
@@ -162,7 +163,9 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
     let mut editor = match files {
         Files::Tabs { paths, split } => {
             let mut editor = Editor::from_paths(mode, paths)?;
-            editor.set_split(split);
+            if split {
+                editor.split_open_files();
+            }
             editor
         }
         Files::Diff(paths) => Editor::from_diff_paths(mode, paths)?,

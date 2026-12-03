@@ -14,6 +14,7 @@ cargo build --release --locked
 ./target/release/flatcode --vi example.tee
 ./target/release/flatcode main.tee helpers.tee
 ./target/release/flatcode --split main.tee
+./target/release/flatcode --split main.tee helpers.tee config.json
 ./target/release/flatcode --diff before.tee after.tee
 ```
 
@@ -38,6 +39,7 @@ Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파
 | `Ctrl+O`, `Ctrl+N` | 파일 브라우저 열기, 이름 없는 새 탭 만들기 |
 | `Alt+←`·`Alt+→`, 탭 클릭 | 이전·다음 탭으로 이동하거나 클릭한 탭 선택 |
 | `Ctrl+D` | 현재 파일과 다른 파일을 좌우로 비교 |
+| `Ctrl+P` | 열린 파일을 좌우로 나란히 편집하거나 탭 화면으로 돌아가기. 파일이 하나면 함께 열 파일 선택 |
 | `Ctrl+\`, `Ctrl+L` | 현재 파일의 좌우 분할 켜기·끄기, 입력할 창 전환 |
 | `Ctrl+S`, `F6`, `Ctrl+W`, `Ctrl+Q` | 현재 탭 저장, 다른 이름으로 저장, 현재 탭 닫기, 편집기 종료 |
 | 방향키, `Home`, `End`, `PgUp`, `PgDn` | 커서 이동. `Shift`를 함께 누르면 범위 선택 |
@@ -89,6 +91,14 @@ ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Al
 코드를 잠시 비활성화하려면 범위를 선택하고 `Ctrl+/`를 누르세요. 들여쓰기 뒤에 `// `를 붙이고 빈 줄은 건너뜁니다. 이미 모든 줄이 주석이면 한 겹을 벗깁니다. 코드와 설명 주석이 섞인 범위에서도 같은 키를 두 번 누르면 원문으로 돌아옵니다. vi 명령 모드에서는 `:comment`로 코드 줄에만 주석을 추가하고 `:uncomment`로 주석을 한 겹 해제할 수 있습니다.
 
 여러 화면에 걸친 범위는 시작점을 클릭하고 휠로 이동한 뒤 끝점에서 `Shift`+클릭하세요. 마우스 버튼을 놓고 스크롤하면 편집 커서와 선택 영역이 유지됩니다. 다시 입력하거나 방향키를 누르면 커서가 있는 줄이 보입니다. Mac 기본 터미널에서 스크롤 입력이 전달되지 않으면 보기 메뉴의 `Allow Mouse Reporting` 설정을 확인하세요. [Apple 터미널 사용 설명서](https://support.apple.com/guide/terminal/turn-on-mouse-reporting-trmlc69728a5/mac)
+
+## 여러 파일 나란히 편집
+
+`flatcode --split main.tee helpers.tee config.json`으로 실행하면 세 파일이 각각 세로로 나뉜 창에 열립니다. 편집 중에는 `Ctrl+P`로 열린 탭을 나란히 표시하세요. 파일이 하나면 파일 브라우저가 열립니다. 함께 편집할 파일을 `Tab`으로 표시하고 `Enter`를 누르세요.
+
+창의 본문이나 상단 파일명을 클릭하거나 `Ctrl+L`로 다음 창에 이동하세요. 강조된 파일명이 입력 위치입니다. 휠은 포인터 아래의 파일을 스크롤하고, `Ctrl+S`는 입력 중인 파일을 저장합니다. 화면이 좁으면 현재 파일을 포함해 보이는 만큼 표시합니다. `Ctrl+L`로 화면 밖의 파일에도 이동할 수 있습니다.
+
+분할 중 `Ctrl+O`로 파일을 추가하고 `Ctrl+W`로 현재 파일을 닫습니다. `Ctrl+P`를 다시 누르면 열린 파일과 수정 내용을 유지한 채 탭 화면으로 돌아갑니다. vi에서는 `:vsplit 경로`로 파일을 열고 `:only`로 분할을 해제하세요.
 
 ## 현재 파일 분할
 

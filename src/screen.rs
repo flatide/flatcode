@@ -32,8 +32,8 @@ const HELP: &[&str] = &[
     "Flatcode keys    Alt+? or F1    Vi command  :help",
     "Ctrl+O Browse files (Tab marks files)   Ctrl+S Save   F6 Save as   Ctrl+Q Quit",
     "Alt+Left/Right Tabs   Ctrl+N New   Ctrl+W Close   F2 Standard / vi   F4 Format",
-    "Ctrl+F Find   F3/Shift+F3 Next/prev match   Ctrl+\\ Split   Ctrl+L Switch pane",
-    "F5  Replace all    Ctrl+K  Check syntax    Ctrl+D  Compare files side by side",
+    "Ctrl+F Find   F3/Shift+F3 Next/prev   F5 Replace all   Ctrl+K Check syntax",
+    "Ctrl+P Split files   Ctrl+\\ Split current   Ctrl+L Next pane   Ctrl+D Diff",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Wheel Scroll   Drag output/shell text Copy   Alt+Up/Down or drag title Resize",
@@ -57,6 +57,7 @@ const HELP: &[&str] = &[
 #[derive(Default)]
 pub struct View {
     drag: Option<MouseDrag>,
+    first_file_pane: usize,
     pub terminal_selection: bool,
 }
 
@@ -172,7 +173,7 @@ struct PaneLayout {
 }
 
 impl PaneLayout {
-    fn new(e: &Editor, (width, height): (u16, u16)) -> Self {
+    fn new(e: &Editor, (width, height): (u16, u16), first_file_pane: &mut usize) -> Self {
         let body = e.body_rows(height);
         let terminal_rows = e.visible_shell().map_or(0, |_| e.shell_height(height));
         let terminal_start = body.end - terminal_rows;
@@ -183,7 +184,12 @@ impl PaneLayout {
         };
         let execution_start = terminal_start - execution_rows;
         Self {
-            source: SourceLayout::new(&e.buffer, usize::from(width), body.start..execution_start),
+            source: SourceLayout::new(
+                e,
+                usize::from(width),
+                body.start..execution_start,
+                first_file_pane,
+            ),
             execution: execution_start..terminal_start,
             terminal: terminal_start..body.end,
         }
@@ -272,6 +278,7 @@ fn browser_row(
     if row == 0 {
         let title = match browser.purpose {
             BrowserPurpose::Open => "Open file  ",
+            BrowserPurpose::Split => "Open in vertical split  ",
             BrowserPurpose::Compare => "Compare with  ",
         };
         let label = text(out, title, 0, width)?;
@@ -340,24 +347,28 @@ impl TabBar {
     fn draw(&self, out: &mut impl Write, editor: &Editor) -> io::Result<()> {
         clear_row(out, 0)?;
         for index in self.first..self.end {
-            let doc = &editor.tabs()[index];
-            let name = doc
-                .file
-                .path
-                .as_deref()
-                .and_then(|p| p.file_name())
-                .map_or_else(|| "[untitled]".into(), |name| name.to_string_lossy());
-            let dirty = if doc.dirty() { "*" } else { "" };
-            let label = format!("{}{dirty} {name}", index + 1);
-            if index == editor.active_tab() {
-                queue!(out, SetAttribute(Attribute::Reverse))?;
-            }
-            let used = text(out, &label, 0, self.slot.saturating_sub(1).max(1))?;
-            write!(out, "{:pad$}", "", pad = self.slot - used)?;
-            queue!(out, SetAttribute(Attribute::Reset))?;
+            draw_tab(out, editor, index, self.slot)?;
         }
         Ok(())
     }
+}
+
+fn draw_tab(out: &mut impl Write, editor: &Editor, index: usize, width: usize) -> io::Result<()> {
+    let doc = &editor.tabs()[index];
+    let name = doc
+        .file
+        .path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map_or_else(|| "[untitled]".into(), |name| name.to_string_lossy());
+    let dirty = if doc.dirty() { "*" } else { "" };
+    let label = format!("{}{dirty} {name}", index + 1);
+    if index == editor.active_tab() {
+        queue!(out, SetAttribute(Attribute::Reverse))?;
+    }
+    let used = text(out, &label, 0, width.saturating_sub(1).max(1))?;
+    write!(out, "{:pad$}", "", pad = width - used)?;
+    queue!(out, SetAttribute(Attribute::Reset))
 }
 
 fn completion_menu(
@@ -586,7 +597,7 @@ impl View {
             );
             return Update::Redraw;
         }
-        let panes = PaneLayout::new(e, size);
+        let panes = PaneLayout::new(e, size, &mut self.first_file_pane);
         if let Event::Mouse(mouse) = event {
             if usize::from(mouse.row) < panes.source.rows.start
                 && mouse.column < size.0
@@ -594,8 +605,12 @@ impl View {
             {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
-                        let bar = TabBar::new(e, usize::from(size.0));
-                        if let Some(index) = bar.at(usize::from(mouse.column)) {
+                        let tab = if e.file_panes {
+                            panes.source.hit(mouse.column).map(|pane| pane.tab)
+                        } else {
+                            TabBar::new(e, usize::from(size.0)).at(usize::from(mouse.column))
+                        };
+                        if let Some(index) = tab {
                             self.drag = None;
                             e.focus_shell(false);
                             e.select_tab(index);
@@ -628,7 +643,7 @@ impl View {
                         }
                         browser.select(index);
                         if mouse.modifiers.contains(KeyModifiers::CONTROL)
-                            && browser.purpose == BrowserPurpose::Open
+                            && browser.purpose != BrowserPurpose::Compare
                         {
                             browser.toggle_mark();
                         } else {
@@ -711,7 +726,15 @@ impl View {
         if input && shell_focused {
             e.message.clear();
         }
-        let previous = (e.active_tab(), e.tabs().len(), e.buffer.split_side());
+        let source_view = |e: &Editor| {
+            (
+                e.active_tab(),
+                e.tabs().len(),
+                e.file_panes,
+                e.buffer.split_side(),
+            )
+        };
+        let previous = source_view(e);
         let source_was_hidden = matches!(e.panel, Panel::Browser(_) | Panel::Help);
         let page = if e.focused_execution().is_some() {
             panes.execution.len().saturating_sub(1)
@@ -719,7 +742,7 @@ impl View {
             panes.source.rows.len()
         };
         e.handle(event, page.max(1), crate::clipboard::read);
-        if previous == (e.active_tab(), e.tabs().len(), e.buffer.split_side())
+        if previous == source_view(e)
             && !source_was_hidden
             && e.diff.is_none()
             && !matches!(e.panel, Panel::Browser(_) | Panel::Help)
@@ -759,7 +782,8 @@ impl View {
                     let Some(pane) = panes.source.hit(mouse.column) else {
                         return Update::None;
                     };
-                    let at = pane.offset(&e.buffer, pointer, &panes.source.rows);
+                    let at = pane.offset(&e.tabs()[pane.tab].buffer, pointer, &panes.source.rows);
+                    e.select_tab(pane.tab);
                     e.focus_pane(pane.side);
                     let anchor = if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                         e.buffer.selection_anchor()
@@ -824,7 +848,7 @@ impl View {
                 match &mut drag {
                     MouseDrag::Source { anchor, last_cell } => {
                         if pointer != *last_cell && !panes.source.rows.is_empty() {
-                            let at = panes.source.active(&e.buffer).offset(
+                            let at = panes.source.active().offset(
                                 &e.buffer,
                                 pointer,
                                 &panes.source.rows,
@@ -907,12 +931,13 @@ impl View {
                 return false;
             };
             if matches!(self.drag, Some(MouseDrag::Source { .. }))
-                && pane.side != panes.source.active(&e.buffer).side
+                && (pane.tab != e.active_tab() || pane.side != panes.source.active().side)
             {
                 return false;
             }
-            let last = e.buffer.rows().saturating_sub(source.len());
-            let view = e.buffer.view_on_mut(pane.side);
+            let buffer = e.tab_buffer_mut(pane.tab);
+            let last = buffer.rows().saturating_sub(source.len());
+            let view = buffer.view_on_mut(pane.side);
             let top = view.viewport.top.saturating_add_signed(delta).min(last);
             if view.viewport.top == top {
                 return false;
@@ -927,7 +952,7 @@ impl View {
                     last_cell: pointer,
                 });
             }
-            let view = e.buffer.view_on_mut(pane.side);
+            let view = e.tab_buffer_mut(pane.tab).view_on_mut(pane.side);
             view.viewport.cursor_when_scrolled = Some(view.cursor());
         } else if y == panes.execution.start || y == panes.terminal.start {
             return false; // pane header
@@ -965,14 +990,13 @@ impl View {
             return diff::draw(out, e, comparison, width, height, colors);
         }
         let total_body = height.saturating_sub(2);
-        let panes = PaneLayout::new(e, size);
+        let panes = PaneLayout::new(e, size, &mut self.first_file_pane);
         let body = panes.source.rows.len();
         if !matches!(e.panel, Panel::Browser(_) | Panel::Help) {
             panes.source.follow(&mut e.buffer);
         }
-        let active = panes.source.active(&e.buffer);
+        let active = panes.source.active();
         let run = e.visible_execution();
-        let source_run = e.execution_for_source();
         let focused_run = e.focused_execution();
         let live_shell = e.visible_shell();
         let stale_drag = match &self.drag {
@@ -1008,7 +1032,11 @@ impl View {
         let mut props_caret = None;
         queue!(out, Hide)?;
         if panes.source.rows.start > 0 {
-            TabBar::new(e, width).draw(out, e)?;
+            if e.file_panes {
+                panes.source.draw_file_tabs(out, e)?;
+            } else {
+                TabBar::new(e, width).draw(out, e)?;
+            }
         }
         for (row, y) in panes.source.rows.clone().enumerate() {
             clear_row(out, y)?;
@@ -1054,7 +1082,7 @@ impl View {
                     continue;
                 }
             }
-            panes.source.draw_row(out, e, y, source_run, colors)?;
+            panes.source.draw_row(out, e, y, colors)?;
         }
         if let Some(run) = run {
             draw_execution(out, run, output_selection, &panes.execution, width)?;
@@ -1073,7 +1101,7 @@ impl View {
         }
         let prompt_hint = match &e.panel {
             Panel::Browser(browser) => Some(browser.listing_error.as_deref().unwrap_or(match browser.purpose {
-                BrowserPurpose::Open => "Up/Down Select   Tab Mark   Enter/Click Open   Left Parent   Type path   Esc Cancel",
+                BrowserPurpose::Open | BrowserPurpose::Split => "Up/Down Select   Tab Mark   Enter/Click Open   Left Parent   Type path   Esc Cancel",
                 BrowserPurpose::Compare => "Up/Down Select   Enter/Click Compare   Left Parent   Type path   Esc Cancel",
             })),
             Panel::Arguments(_) => Some(if e.execution.as_deref().is_some_and(Execution::active) {
@@ -1107,10 +1135,15 @@ impl View {
                 .as_ref()
                 .map_or_else(|| "[untitled]".into(), |p| p.to_string_lossy());
             let dirty = if e.file.dirty(b.text()) { " [+]" } else { "" };
-            let split = match b.split_side() {
-                Some(Side::Left) => " [Split Left]",
-                Some(Side::Right) => " [Split Right]",
-                None => "",
+            let split = if e.file_panes {
+                format!(" [Pane {}/{}]", e.active_tab() + 1, e.tabs().len())
+            } else {
+                match b.split_side() {
+                    Some(Side::Left) => " [Split Left]",
+                    Some(Side::Right) => " [Split Right]",
+                    None => "",
+                }
+                .to_owned()
             };
             let status = format!(
                 " {}{dirty}{split}  {name}",
@@ -1227,6 +1260,7 @@ impl View {
             (None, Panel::Browser(browser), None) => {
                 let label = match browser.purpose {
                     BrowserPurpose::Open => "Open: ",
+                    BrowserPurpose::Split => "Split: ",
                     BrowserPurpose::Compare => "Compare: ",
                 };
                 caret = Some((input_line(out, label, &browser.input, width)?, height - 1));
@@ -1246,6 +1280,8 @@ impl View {
                 } else {
                     let hint = if !e.message.is_empty() {
                         &e.message
+                    } else if e.file_panes {
+                        "Alt+? or F1 Help   Ctrl+L Next pane   Ctrl+P Return to tabs   Ctrl+S Save"
                     } else if b.split_side().is_some() {
                         "Alt+? or F1 Help   Ctrl+L Switch pane   Ctrl+\\ Close split   Ctrl+S Save"
                     } else if e.syntax.is_some() {

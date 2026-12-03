@@ -8,7 +8,7 @@ use std::path::PathBuf;
 impl Editor {
     pub fn from_diff_paths(mode: Mode, paths: [PathBuf; 2]) -> io::Result<Self> {
         let mut editor = Self::new(ScriptFile::default(), mode);
-        editor.open_paths(paths.into(), true)?;
+        editor.open_paths(paths.into(), true, BrowserPurpose::Open)?;
         editor.show_diff(editor.tabs.len() - 1);
         Ok(editor)
     }

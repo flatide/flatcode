@@ -1136,6 +1136,130 @@ fn opening_a_file_keeps_an_explicitly_split_untitled_tab() {
 }
 
 #[test]
+fn file_panes_scroll_and_copy_text_from_the_pane_under_the_pointer() {
+    let dir = Scratch::new();
+    let paths = ["left.tee", "middle.txt", "right.txt"].map(|name| dir.path(name));
+    fs::write(&paths[0], "return 10").unwrap();
+    let middle = (0..120)
+        .map(|n| format!("middle{n:03}\n"))
+        .collect::<String>();
+    fs::write(&paths[1], &middle).unwrap();
+    fs::write(&paths[2], "한글 tail").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    ctrl(&mut e, 'p');
+    let mut view = View::default();
+    let size = (62, 9);
+    let screen = rendered(&mut view, &mut e, size, true);
+    for (i, (name, first_line)) in [
+        ("left.tee", "return 10"),
+        ("middle.txt", "middle000"),
+        ("right.txt", "한글 tail"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = i as u16 * 21;
+        assert!(screen.contents_between(0, x, 0, x + 20).contains(name));
+        assert!(screen
+            .contents_between(1, x, 1, x + 20)
+            .contains(first_line));
+    }
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 27, 3), size);
+    assert_eq!(e.active_tab(), 0);
+    let screen = rendered(&mut view, &mut e, size, true);
+    assert!(screen.contents_between(1, 21, 1, 41).contains("middle003"));
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    view.handle(&mut e, mouse(down, 20, 1), size); // Divider
+    assert_eq!(e.active_tab(), 0);
+    view.handle(&mut e, mouse(down, 45, 1), size);
+    view.handle(&mut e, mouse(up, 49, 1), size);
+    assert_eq!(e.active_tab(), 2);
+    assert_eq!(e.take_system_copy().as_deref(), Some("한글"));
+    typed(&mut e, "new");
+    view.handle(&mut e, mouse(down, 27, 1), size);
+    view.handle(&mut e, mouse(up, 27, 1), size);
+    assert_eq!(
+        (e.active_tab(), e.buffer.row(), e.buffer.column()),
+        (1, 3, 1)
+    );
+    assert_eq!(e.buffer.text(), middle);
+    ctrl(&mut e, 'l');
+    assert_eq!(e.buffer.text(), "new tail");
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), "한글 tail");
+}
+
+#[test]
+fn narrow_file_panes_keep_visible_files_in_place_when_focus_moves() {
+    let dir = Scratch::new();
+    let paths = ["a", "b", "c", "d"].map(|name| dir.path(name));
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    let mut view = View::default();
+    e.split_open_files();
+    let narrow = (27, 7);
+    e.select_tab(3);
+    let screen = rendered(&mut view, &mut e, narrow, false);
+    assert!(screen.contents_between(0, 0, 0, 13).contains("3 c"));
+    assert!(screen.contents_between(0, 14, 0, 27).contains("4 d"));
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), 1, 0),
+        narrow,
+    );
+    assert_eq!(e.active_tab(), 2);
+    let screen = rendered(&mut view, &mut e, narrow, false);
+    assert!(screen.contents_between(0, 0, 0, 13).contains("3 c"));
+    assert_eq!(screen.cursor_position(), (1, 3));
+    for small in [(1, 3), (2, 1), (0, 0)] {
+        view.draw(&mut Vec::new(), &mut e, small, false).unwrap();
+    }
+    let screen = rendered(&mut view, &mut e, (95, 10), false);
+    for name in ["1 a", "2 b", "3 c", "4 d"] {
+        assert!(screen.contents_between(0, 0, 0, 95).contains(name));
+    }
+    ctrl(&mut e, 'p');
+    assert!(!e.file_panes);
+    assert_eq!(e.active_tab(), 2);
+}
+
+#[test]
+fn split_picker_keeps_dirty_text_and_opens_a_marked_group_atomically() {
+    let dir = Scratch::new();
+    let paths = ["a.tee", "b.tee", "c.tee"].map(|name| dir.path(name));
+    for path in &paths {
+        fs::write(path, "return 1").unwrap();
+    }
+    let mut e = Editor::from_paths(Mode::Standard, vec![paths[0].clone()]).unwrap();
+    paste(&mut e, "// edited\n");
+    ctrl(&mut e, 'p');
+    key(&mut e, KeyCode::Esc);
+    assert!(!e.file_panes && e.dirty());
+    ctrl(&mut e, 'p');
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::Tab); // b.tee
+    key(&mut e, KeyCode::Tab); // c.tee
+    fs::remove_file(&paths[2]).unwrap();
+    key(&mut e, KeyCode::Enter);
+    assert!(matches!(e.panel, Panel::Browser(_)));
+    assert_eq!(e.tabs().len(), 1);
+    assert!(!e.file_panes);
+    fs::write(&paths[2], "return 3").unwrap();
+    key(&mut e, KeyCode::Enter);
+    assert!(e.file_panes);
+    assert_eq!((e.active_tab(), e.tabs().len()), (1, 3));
+    assert_eq!(e.tabs()[0].buffer.text(), "// edited\nreturn 1");
+    ctrl(&mut e, 'w');
+    assert!(e.file_panes && e.file.path.as_ref() == Some(&paths[2]));
+    ctrl(&mut e, 'w');
+    assert!(!e.file_panes && e.dirty());
+    ctrl(&mut e, 'w');
+    assert!(matches!(e.panel, Panel::Confirm(_)));
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.buffer.text(), "// edited\nreturn 1");
+}
+
+#[test]
 fn completion_menu_fits_inside_the_focused_split() {
     let mut e = editor_for(
         Some("complete.tee"),

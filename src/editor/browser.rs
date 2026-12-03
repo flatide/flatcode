@@ -14,6 +14,7 @@ pub struct Entry {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BrowserPurpose {
     Open,
+    Split,
     Compare,
 }
 
@@ -136,7 +137,7 @@ impl FileBrowser {
     pub(super) fn key(&mut self, key: KeyEvent, rows: usize) {
         let browsing = self.input.value.is_empty();
         match key.code {
-            KeyCode::Tab if browsing && self.purpose == BrowserPurpose::Open => {
+            KeyCode::Tab if browsing && self.purpose != BrowserPurpose::Compare => {
                 self.toggle_mark();
                 self.move_by(1);
             }
@@ -153,7 +154,7 @@ impl FileBrowser {
 
     pub(super) fn activate(&mut self, include_marked: bool) -> Option<Selection> {
         let typed = !self.input.value.is_empty();
-        if include_marked && !typed && self.purpose == BrowserPurpose::Open {
+        if include_marked && !typed && self.purpose != BrowserPurpose::Compare {
             let paths: Vec<_> = self
                 .entries
                 .iter()
@@ -183,7 +184,7 @@ impl FileBrowser {
             None
         } else {
             Some(match self.purpose {
-                BrowserPurpose::Open => Selection::Open(vec![path], !typed),
+                BrowserPurpose::Open | BrowserPurpose::Split => Selection::Open(vec![path], !typed),
                 BrowserPurpose::Compare => Selection::Compare(path),
             })
         }

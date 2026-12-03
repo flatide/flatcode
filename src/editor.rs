@@ -166,6 +166,7 @@ pub struct Document {
 pub struct Editor {
     tabs: Vec<Document>,
     active: usize,
+    pub file_panes: bool,
     pub diff: Option<Diff>,
     pub shell: Option<Shell>,
     pub quit: bool,
@@ -323,19 +324,6 @@ impl Document {
             }
             _ => {}
         }
-    }
-
-    pub fn set_split(&mut self, open: bool) {
-        if open == self.buffer.split_side().is_some() {
-            return;
-        }
-        if open {
-            self.finish_visual(true);
-            self.buffer.open_split();
-        } else {
-            self.buffer.close_split();
-        }
-        self.reset_pending_input();
     }
 
     pub fn focus_pane(&mut self, side: Side) {
@@ -575,6 +563,7 @@ impl Editor {
         Self {
             tabs: vec![Document::new(file, mode)],
             active: 0,
+            file_panes: false,
             diff: None,
             shell: None,
             quit: false,
@@ -605,11 +594,15 @@ impl Editor {
                 match (k.modifiers, k.code) {
                     // Traditional terminals encode Ctrl+backslash as Ctrl+4 (0x1c).
                     (KeyModifiers::CONTROL, KeyCode::Char('\\' | '4')) if !self.shell_focused() => {
-                        let open = self.buffer.split_side().is_none();
-                        self.set_split(open);
+                        let open = self.file_panes || self.buffer.split_side().is_none();
+                        self.set_current_split(open);
                         return;
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('l')) if !self.shell_focused() => {
+                        if self.file_panes {
+                            self.cycle_tab(true);
+                            return;
+                        }
                         if let Some(side) = self.buffer.split_side() {
                             self.focus_pane(side.other());
                             return;
@@ -629,12 +622,14 @@ impl Editor {
                         );
                         return;
                     }
-                    (KeyModifiers::CONTROL, KeyCode::Char(c @ ('n' | 'o' | 'w' | 'q' | 'd')))
-                        if !self.shell_focused() =>
-                    {
+                    (
+                        KeyModifiers::CONTROL,
+                        KeyCode::Char(c @ ('n' | 'o' | 'p' | 'w' | 'q' | 'd')),
+                    ) if !self.shell_focused() => {
                         match c {
                             'n' => self.new_tab(),
                             'o' => self.browse(BrowserPurpose::Open),
+                            'p' => self.toggle_file_panes(),
                             'w' => self.close_tab(),
                             'd' => self.start_diff(),
                             _ => self.quit_all(),
@@ -865,10 +860,11 @@ impl Editor {
     pub fn open_browser_entry(&mut self, include_marked: bool) {
         self.message.clear();
         if let Panel::Browser(browser) = &mut self.panel {
+            let purpose = browser.purpose;
             if let Some(selection) = browser.activate(include_marked) {
                 let result = match selection {
                     browser::Selection::Open(paths, must_exist) => {
-                        self.open_paths(paths, must_exist)
+                        self.open_paths(paths, must_exist, purpose)
                     }
                     browser::Selection::Compare(path) => self.compare_path(path),
                 };
@@ -928,7 +924,7 @@ impl Editor {
                         doc.buffer.go_to_source(at.line, at.column);
                     }
                 }
-                redraw |= index == self.active && self.diff.is_none();
+                redraw |= (index == self.active || self.file_panes) && self.diff.is_none();
             }
             if let Some(message) = run.images.poll_error() {
                 doc.message = message;
@@ -982,16 +978,21 @@ impl Editor {
             ("q!", "") => self.finish(Action::Close),
             ("wq", "") => self.save(None, Some(Action::Close)),
             ("e", "") => self.browse(BrowserPurpose::Open),
-            ("e", path) => {
-                if let Err(error) = self.open_paths(vec![path.into()], false) {
+            ("vsplit" | "vs", "") => self.set_current_split(true),
+            ("e" | "vsplit" | "vs", path) => {
+                let purpose = if cmd == "e" {
+                    BrowserPurpose::Open
+                } else {
+                    BrowserPurpose::Split
+                };
+                if let Err(error) = self.open_paths(vec![path.into()], false, purpose) {
                     self.message = error.to_string();
                 }
             }
             ("tabn" | "tabnext", "") => self.cycle_tab(true),
             ("tabp" | "tabprevious", "") => self.cycle_tab(false),
             ("tabnew", "") => self.new_tab(),
-            ("vsplit" | "vs", "") => self.set_split(true),
-            ("only", "") => self.set_split(false),
+            ("only", "") => self.set_current_split(false),
             ("diff", "") => self.start_diff(),
             ("diff", path) => {
                 if let Err(error) = self.compare_path(path.into()) {

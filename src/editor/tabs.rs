@@ -1,4 +1,5 @@
-use super::{Action, Document, Editor, Mode, Panel};
+use super::{Action, BrowserPurpose, Document, Editor, Mode, Panel};
+use crate::buffer::Buffer;
 use crate::file::{path_key, ScriptFile};
 use std::collections::HashMap;
 use std::io;
@@ -12,6 +13,44 @@ impl Editor {
 
     pub fn active_tab(&self) -> usize {
         self.active
+    }
+
+    pub fn tab_buffer_mut(&mut self, index: usize) -> &mut Buffer {
+        &mut self.tabs[index].buffer
+    }
+
+    pub(super) fn set_current_split(&mut self, open: bool) {
+        if !self.file_panes && open == self.buffer.split_side().is_some() {
+            return;
+        }
+        self.file_panes = false;
+        if open {
+            self.finish_visual(true);
+            self.buffer.open_split();
+        } else {
+            self.buffer.close_split();
+        }
+        self.reset_pending_input();
+    }
+
+    pub fn split_open_files(&mut self) {
+        if self.tabs.len() == 1 {
+            self.set_current_split(true);
+        } else {
+            self.file_panes = true;
+            self.reset_pending_input();
+        }
+    }
+
+    pub(super) fn toggle_file_panes(&mut self) {
+        if self.file_panes {
+            self.file_panes = false;
+            self.reset_pending_input();
+        } else if self.tabs.len() == 1 {
+            self.browse(BrowserPurpose::Split);
+        } else {
+            self.split_open_files();
+        }
     }
 
     pub fn select_tab(&mut self, index: usize) {
@@ -41,7 +80,12 @@ impl Editor {
         self.select_tab(self.tabs.len() - 1);
     }
 
-    pub(super) fn open_paths(&mut self, paths: Vec<PathBuf>, must_exist: bool) -> io::Result<()> {
+    pub(super) fn open_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        must_exist: bool,
+        purpose: BrowserPurpose,
+    ) -> io::Result<()> {
         let Some(first_path) = paths.first() else {
             return Ok(());
         };
@@ -54,12 +98,16 @@ impl Editor {
             && self.buffer.breakpoints.is_empty()
             && self.execution.is_none();
         let mut focus = self.load_tabs(paths, must_exist)?;
-        if replace_start {
+        // Splitting a blank document with one file deliberately keeps both panes.
+        if replace_start && (purpose != BrowserPurpose::Split || self.tabs.len() > 2) {
             self.tabs.remove(0);
             focus -= 1;
         }
         self.panel = Panel::Editing;
         self.select_tab(focus);
+        if purpose == BrowserPurpose::Split {
+            self.split_open_files();
+        }
         self.message = message;
         Ok(())
     }
@@ -105,7 +153,7 @@ impl Editor {
 
     pub fn from_paths(mode: Mode, paths: Vec<PathBuf>) -> io::Result<Self> {
         let mut editor = Self::new(ScriptFile::default(), mode);
-        editor.open_paths(paths, false)?;
+        editor.open_paths(paths, false, BrowserPurpose::Open)?;
         editor.message.clear();
         Ok(editor)
     }
@@ -149,6 +197,9 @@ impl Editor {
             Action::Close if self.tabs.len() > 1 => {
                 self.tabs.remove(self.active);
                 self.active = self.active.min(self.tabs.len() - 1);
+                if self.tabs.len() == 1 {
+                    self.file_panes = false;
+                }
             }
             Action::Close => self.quit = true,
             Action::Quit(mut remaining) => {

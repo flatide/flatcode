@@ -20,9 +20,9 @@ import unicodedata
 
 
 class Terminal:
-    def __init__(self, binary, directory, *args, env=None):
+    def __init__(self, binary, directory, *args, env=None, columns=96):
         self.master, self.slave = pty.openpty()
-        self.resize(24, 96)
+        self.resize(24, columns)
         self.original = termios.tcgetattr(self.slave)
         self.pending = b""
         self.process = subprocess.Popen(
@@ -380,6 +380,76 @@ def current_file_split_session(binary, directory):
         t.send("\x11")
         t.exited()
     assert path.read_bytes() == ("// 추가\r\n" + source).encode()
+
+
+def multi_file_split_session(binary, directory):
+    paths = [directory / f"pane-{n}.tee" for n in (1, 2, 3)]
+    for n, path in enumerate(paths, 1):
+        path.write_text(f"return {n * 10}")
+    with Terminal(binary, directory, "--standard", "--split", *(p.name for p in paths),
+                  env={"NO_COLOR": "1"}) as t:
+        frame = t.expect("EDIT [Pane 1/3]")
+        assert all(p.name.encode() in frame for p in paths)
+        assert all(f"return {n}".encode() in frame for n in (10, 20, 30))
+        t.send("\x01")
+        t.paste("return 101")
+        t.send("\x13")
+        t.expect("Saved pane-1.tee")
+        t.send("\x0c\x01")  # Cycle to the second file and select its text.
+        t.paste("return 202")
+        t.expect("EDIT [+] [Pane 2/3]")
+        t.left("down", 70, 2)
+        t.left("up", 70, 2)
+        t.expect("EDIT [Pane 3/3]")
+        t.send("\x01")
+        t.paste("return 303")
+        t.send("\x13\x1b[18~")  # Save and run the third file.
+        t.expect("Result: 303")
+        t.left("down", 40, 1)  # Header of second pane
+        t.expect("EDIT [+] [Pane 2/3]")
+        t.send("\x04")  # Diff is still a separate read-only view.
+        t.expect("Left 2*")
+        t.send("\x1b")
+        t.expect("EDIT [+] [Pane 2/3]")
+        t.send("\x1a")  # Undo affects the second file only.
+        t.expect("EDIT [Pane 2/3]")
+        t.send("\x10")
+        t.expect("EDIT  pane-2.tee")
+        t.send("\x10")
+        t.expect("EDIT [Pane 2/3]")
+        t.send("\x1b[19~")  # Debug the second file while the third keeps its result.
+        t.expect("line 1:1 (entry)")
+        t.send("\x0c")
+        t.expect("Run finished | Output")
+        t.send("\x1b[1;3D")
+        t.expect("line 1:1 (entry)")
+        t.send("c")
+        t.expect("Debug session finished")
+        t.send("\x17\x11")
+        t.exited()
+    assert [p.read_text() for p in paths] == ["return 101", "return 20", "return 303"]
+
+    # An explicit vi split reuses an unsaved tab and accepts spaces in a path.
+    sibling = directory / "split sibling.txt"
+    sibling.write_text("other")
+    with Terminal(binary, directory, "--vi", paths[0].name, columns=52) as t:
+        t.expect("VI NORMAL")
+        t.send(f":vs {sibling.name}\r")
+        frame = t.expect("VI NORMAL [Pane 2/2]")
+        assert b"\x1b[38;5;15mother" in frame  # plain text beside highlighted ProperTee
+        t.send("A!\x1b")
+        t.expect("VI NORMAL [+] [Pane 2/2]")
+        t.send("\x0c")
+        t.expect("VI NORMAL [Pane 1/2]")
+        t.send(f":vsplit {sibling.name}\r")
+        t.expect("VI NORMAL [+] [Pane 2/2]")
+        t.send(":only\r")
+        t.expect("VI NORMAL [+]  split sibling.txt")
+        t.send(":wq\r")
+        t.expect(f"VI NORMAL  {paths[0].name}")
+        t.send("\x11")
+        t.exited()
+    assert sibling.read_text() == "other!"
 
 
 def split_debug_session(binary, directory):
@@ -880,10 +950,8 @@ if "--multi" not in sys.argv and sys.argv[-1].endswith(".PNG"):
     lines = [prefix + str(second) + '".', str(first), str(broken), str(missing)]
     script = directory / "open-images.tee"
     script.write_text("".join(f"PRINT({json.dumps(line, ensure_ascii=False)})\n" for line in lines) + "return 7")
-    with Terminal(binary, directory, "--standard", script.name, env=env) as t:
+    with Terminal(binary, directory, "--standard", script.name, env=env, columns=cells(lines[0]) + 20) as t:
         t.expect("F1 Help")
-        t.resize(24, cells(lines[0]) + 20)
-        t.process.send_signal(signal.SIGWINCH)
         t.send("\x1b[18~")
         t.expect("Run finished | Output")
         t.expect("Result: 7")
@@ -934,10 +1002,8 @@ if "--multi" not in sys.argv and sys.argv[-1].endswith(".PNG"):
                       f'{json.dumps(second.name, ensure_ascii=False)})\n'
                       'loop FILE_EXISTS("advance-images") == false infinite do\n    SLEEP(10)\nend\n'
                       'loop i in [1..1010] infinite do\n    PRINT(i)\nend\ndebug\nreturn 9')
-    with Terminal(binary, directory, "--vi", script.name, env=env) as t:
+    with Terminal(binary, directory, "--vi", script.name, env=env, columns=cells(str(second)) + 70) as t:
         t.expect("VI NORMAL")
-        t.resize(24, cells(str(second)) + 70)
-        t.process.send_signal(signal.SIGWINCH)
         t.send("\x1b[19~")
         t.expect("line 1:1 (entry)")
         t.send("c")
@@ -1835,6 +1901,7 @@ if __name__ == "__main__":
         file_tabs_session(binary, Path(temp))
         file_syntax_session(binary, Path(temp))
         current_file_split_session(binary, Path(temp))
+        multi_file_split_session(binary, Path(temp))
         split_debug_session(binary, Path(temp))
         diff_session(binary, Path(temp))
         diff_browser_session(binary, Path(temp))
@@ -1861,4 +1928,4 @@ if __name__ == "__main__":
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 35 terminal sessions passed.")
+    print("All 37 terminal sessions passed.")
