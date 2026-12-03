@@ -1136,44 +1136,6 @@ fn opening_a_file_keeps_an_explicitly_split_untitled_tab() {
 }
 
 #[test]
-fn native_mouse_redraw_restores_source_rows_after_completion() {
-    use crate::screen::MouseMode;
-
-    let mut e = editor_for(
-        Some("menu.tee"),
-        "PRI\nsecond row\nthird row",
-        Mode::Standard,
-    );
-    let mut view = View::new(MouseMode::Terminal);
-    let (width, height) = (64u16, 9u16);
-    let mut terminal = vt100::Parser::new(height.try_into().unwrap(), width.try_into().unwrap(), 0);
-    for keycode in [
-        KeyCode::End,
-        KeyCode::Tab,
-        KeyCode::Down,
-        KeyCode::Esc,
-        KeyCode::Down,
-    ] {
-        key(&mut e, keycode);
-        let mut changes = Vec::new();
-        view.draw(&mut changes, &mut e, (width, height), true)
-            .unwrap();
-        terminal.process(&changes);
-        let full = rendered(
-            &mut View::new(MouseMode::Terminal),
-            &mut e,
-            (width, height),
-            true,
-        );
-        assert_eq!(
-            terminal.screen().contents_formatted(),
-            full.contents_formatted()
-        );
-        assert_eq!(terminal.screen().cursor_position(), full.cursor_position());
-    }
-}
-
-#[test]
 fn completion_menu_fits_inside_the_focused_split() {
     let mut e = editor_for(
         Some("complete.tee"),

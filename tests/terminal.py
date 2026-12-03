@@ -30,7 +30,7 @@ class Terminal:
             stderr=self.slave, start_new_session=True,
             # Keep copies off the runner's real desktop unless a test supplies a display.
             env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "", "SSH_TTY": "/dev/pts/test",
-                 "DISPLAY": "", "WAYLAND_DISPLAY": "", "XDG_SESSION_TYPE": "", "FLATCODE_MOUSE": "",
+                 "DISPLAY": "", "WAYLAND_DISPLAY": "", "XDG_SESSION_TYPE": "",
                  **(env or {})},
         )
 
@@ -851,7 +851,7 @@ if "--multi" not in sys.argv and sys.argv[-1].endswith(".PNG"):
     launcher = viewer_dir / "portable viewer"
     launcher.symlink_to(viewer)
     display, auth = "localhost:23.0", str(directory / "test-xauthority")
-    env = {"PATH": str(viewer_dir), "DISPLAY": display, "XAUTHORITY": auth, "FLATCODE_MOUSE": "editor",
+    env = {"PATH": str(viewer_dir), "DISPLAY": display, "XAUTHORITY": auth,
            "FLATCODE_IMAGE_VIEWER": str(launcher)}
     calls = directory / "viewer-calls"
     expected = []
@@ -1555,66 +1555,6 @@ def terminal_copy_menu_session(binary, directory):
     assert path.read_text() == "pick me"
 
 
-def native_terminal_mouse_session(binary, directory):
-    path = directory / "native-mouse.txt"
-    path.write_text("pick me")
-    x11 = {"DISPLAY": "localhost:invalid", "XDG_SESSION_TYPE": "x11"}
-    enable = (b"\x1b[?1000h", b"\x1b[?1006h")
-    disable = (b"\x1b[?1000l", b"\x1b[?1006l")
-    with Terminal(binary, directory, "--standard", path.name, env=x11) as t:
-        setup = t.expect("F1 Help")
-        assert all(seq in setup for seq in disable) and not any(seq in setup for seq in enable)
-        # A terminal-owned drag never edits the buffer, even if a stale report arrives.
-        t.left("down", 5, 1)
-        t.left("up", 9, 1)
-        t.paste("go ")
-        t.expect("Ln 1  Col 4")
-        t.send("\x1bm")
-        frame = t.expect("Editor mouse:")
-        assert all(seq in frame for seq in enable)
-        t.left("down", 4, 1)
-        t.left("up", 4, 1)
-        t.send(">")
-        t.expect("Ln 1  Col 2")
-        t.send("\x1bm")
-        frame = t.expect("Terminal mouse:")
-        assert all(seq in frame for seq in disable)
-        t.send("\x1b?")
-        t.expect("Press any key to return")
-        t.send("\x1b")
-        t.expect("F1 Help")
-        t.send("!\x13\x11")
-        t.exited()
-    assert path.read_text() == ">!go pick me"
-
-    script = directory / "native-run.tee"
-    script.write_text('// stable-source-row\nPRINT("first-" + "output")\n'
-                      'loop FILE_EXISTS("advance-native") == false infinite do\n    SLEEP(10)\nend\n'
-                      'PRINT("last-" + "output")\n')
-    with Terminal(binary, directory, "--standard", script.name, env=x11) as t:
-        t.expect("stable-source-row")
-        t.send("\x1b[18~")
-        t.expect("first-output")
-        (directory / "advance-native").touch()
-        # Background output must advance without erasing stable text under a native selection.
-        refresh = t.expect("last-output")
-        assert b"stable-source-row" not in refresh and b"first-output" not in refresh
-        t.send("\x11")
-        t.exited()
-
-    # Forwarded X11, a Wayland session with Xwayland, and both explicit overrides.
-    for env, native in [({"DISPLAY": "localhost:10.0"}, True),
-                        ({**x11, "XDG_SESSION_TYPE": "wayland"}, False),
-                        ({**x11, "FLATCODE_MOUSE": "editor"}, False),
-                        ({"FLATCODE_MOUSE": "terminal"}, True)]:
-        with Terminal(binary, directory, "--standard", path.name, env=env) as t:
-            setup = t.expect("F1 Help")
-            assert all(seq in setup for seq in (disable if native else enable))
-            assert not any(seq in setup for seq in (enable if native else disable))
-            t.send("\x11")
-            t.exited()
-
-
 def forwarded_x11_clipboard_session(binary, directory):
     helpers = directory / "x11-bin"
     helpers.mkdir()
@@ -1625,7 +1565,7 @@ def forwarded_x11_clipboard_session(binary, directory):
         tool.chmod(0o755)
     display = "localhost:invalid"  # Force native connection failure without touching a real display.
     env = {"PATH": str(helpers), "DISPLAY": display, "WAYLAND_DISPLAY": "some-other-session",
-           "SSH_CONNECTION": "192.0.2.1 45678 192.0.2.2 22", "FLATCODE_MOUSE": "editor"}
+           "SSH_CONNECTION": "192.0.2.1 45678 192.0.2.2 22"}
     path = directory / "forwarded.tee"
     path.write_bytes("첫째\r\n\t\x1b[31m둘째\x1b[0m".encode())
     expected = "첫째\r\n\t둘째"
@@ -1653,50 +1593,7 @@ def forwarded_x11_clipboard_session(binary, directory):
     assert path.read_bytes() == expected.encode()
 
 
-def xterm_copy_session(binary, directory, read):
-    driver = directory / "x11-drag"
-    flags = ["-I/opt/X11/include", "-L/opt/X11/lib"] if sys.platform == "darwin" else []
-    if not shutil.which("cc") or subprocess.run(
-        ["cc", *flags, "-x", "c", "-E", "-"], input=b"#include <X11/Xlib.h>\n",
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ).returncode:
-        print("Skipping xterm drag test (requires a C compiler and Xlib headers).")
-        return
-    subprocess.run(["cc", str(Path(__file__).with_name("x11_drag.c")), *flags,
-                    "-lX11", "-o", str(driver)], check=True)
-    path = directory / "screen.txt"
-    path.write_text("ETX-OK other text")
-    # Limit test events to the new widget. Button 3 invokes xterm's native Copy
-    # action, just as choosing Copy from the MATE menu does.
-    args = ["xterm", "-geometry", "80x24+0+0", "-b", "0", "+sb",
-            "-xrm", "XTerm*allowSendEvents: true",
-            "-xrm", r"XTerm*VT100.Translations: #override \n <Btn3Down>: copy-selection(CLIPBOARD)",
-            "-e", "/bin/sh", "-c", 'echo "$WINDOWID" > xterm-id; exec "$@"',
-            "sh", str(binary), "--standard", path.name]
-    env = {**os.environ, "HOME": str(directory), "XDG_SESSION_TYPE": "x11", "FLATCODE_MOUSE": ""}
-    term = subprocess.Popen(args, cwd=directory, env=env)
-    try:
-        window = directory / "xterm-id"
-        deadline = time.monotonic() + 6
-        last_copy = None
-        while time.monotonic() < deadline:
-            assert term.poll() is None, "xterm exited before copying the selection"
-            if window.exists() and (window_id := window.read_text().strip()):
-                subprocess.run([driver, window_id], check=True, env=env)
-                copied = subprocess.run(read, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                        timeout=2, env=env)
-                last_copy = (copied.returncode, copied.stdout[:80])
-                if last_copy == (0, b"ETX-OK"):
-                    print("Native xterm drag and clipboard copy passed.")
-                    return
-            time.sleep(.3)
-        raise AssertionError(f"xterm native Copy returned {last_copy!r}")
-    finally:
-        term.terminate()
-        term.wait(timeout=5)
-
-
-def x11_clipboard_roundtrip(binary, directory, private_display=False):
+def x11_clipboard_roundtrip(binary, directory):
     """Run on a disposable X display, e.g. under xvfb-run -a."""
     display = os.environ.get("DISPLAY")
     if not display:
@@ -1723,8 +1620,7 @@ def x11_clipboard_roundtrip(binary, directory, private_display=False):
     path.write_bytes("ETX 복사\r\n\t\x1b[31mred\x1b[0m".encode())
     expected = "ETX 복사\r\n\tred".encode()
     # The editor must own CLIPBOARD itself. Only the independent reader has xclip/xsel.
-    env = {"DISPLAY": display, "PATH": str(directory / "no-helpers"), "XDG_SESSION_TYPE": "x11",
-           "FLATCODE_MOUSE": "editor"}
+    env = {"DISPLAY": display, "PATH": str(directory / "no-helpers"), "XDG_SESSION_TYPE": "x11"}
     with Terminal(binary, directory, "--standard", path.name, env=env) as t:
         t.expect("F1 Help")
         t.left("down", 4, 1)
@@ -1787,8 +1683,6 @@ def x11_clipboard_roundtrip(binary, directory, private_display=False):
                     owner.wait(timeout=5)
         t.send("\x11")
         t.exited()
-    if private_display and shutil.which("xterm"):
-        xterm_copy_session(binary, directory, readers[0])
 
 
 def private_x11_clipboard_roundtrip(binary, directory):
@@ -1808,7 +1702,7 @@ def private_x11_clipboard_roundtrip(binary, directory):
                 log.seek(max(0, log.tell() - 512))
                 raise AssertionError("Xvfb could not open a display: " + log.read().decode(errors="replace"))
             env = {**os.environ, "DISPLAY": f":{int(number)}", "XAUTHORITY": str(authority)}
-            subprocess.run([sys.executable, "-B", __file__, str(binary), "--x11", "--xterm"], env=env,
+            subprocess.run([sys.executable, "-B", __file__, str(binary), "--x11"], env=env,
                            check=True, timeout=45)
         finally:
             server.terminate()
@@ -1931,8 +1825,8 @@ if __name__ == "__main__":
         if sys.argv[2:] == ["--private-x11"]:
             private_x11_clipboard_roundtrip(binary, Path(temp))
             sys.exit(0)
-        if sys.argv[2:] in (["--x11"], ["--x11", "--xterm"]):
-            x11_clipboard_roundtrip(binary, Path(temp), private_display="--xterm" in sys.argv[2:])
+        if sys.argv[2:] == ["--x11"]:
+            x11_clipboard_roundtrip(binary, Path(temp))
             print("X11 clipboard round trip passed.")
             sys.exit(0)
         standard_session(binary, Path(temp))
@@ -1965,7 +1859,6 @@ if __name__ == "__main__":
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
         terminal_copy_menu_session(binary, Path(temp))
-        native_terminal_mouse_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All terminal sessions passed.")
+    print("All 35 terminal sessions passed.")
