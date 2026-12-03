@@ -32,7 +32,7 @@ Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파
 
 ## 라이선스와 오픈소스 고지
 
-Flatcode는 ProperTee Rust와 같은 BSD-3-Clause 라이선스로 배포합니다. 저작권자는 FLATIDE LC.입니다. 소스나 실행 파일을 재배포할 때는 저작권 표시, 세 가지 조건, 보증 면책 조항과 함께 해당 제3자 고지도 제공하세요. [제품 라이선스](LICENSE) · [제3자 고지 전문](dist/THIRD-PARTY-NOTICES)
+Flatcode는 ProperTee Rust와 같은 BSD-3-Clause 라이선스로 배포합니다. 저작권자는 FLATIDE Inc.입니다. 소스나 실행 파일을 재배포할 때는 저작권 표시, 세 가지 조건, 보증 면책 조항과 함께 해당 제3자 고지도 제공하세요. [제품 라이선스](LICENSE) · [제3자 고지 전문](dist/THIRD-PARTY-NOTICES)
 
 실행 파일 하나만 있어도 터미널에서 고지를 읽을 수 있습니다. Linux에서는 `./dist/flatcode --licenses | less`, Apple Silicon Mac에서는 `./dist/flatcode-macos-arm64 --licenses | less`를 실행하세요. OUTPUT에서 이미지를 열 때 호출하는 flateyes는 별도로 설치하는 프로그램입니다.
 
