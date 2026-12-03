@@ -1,8 +1,9 @@
 [package]
 name = "flatcode"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.97"
+license = "BSD-3-Clause"
 description = "A full-screen terminal editor for ProperTee scripts"
 
 [dependencies]

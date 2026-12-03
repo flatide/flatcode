@@ -123,6 +123,11 @@ def standard_session(binary, directory):
 
 
 def help_shortcut_session(binary, directory):
+    version_line = subprocess.check_output([binary, "--version"], text=True).splitlines()[0]
+    name, version = version_line.split()
+    assert name == "flatcode"
+    assert subprocess.check_output([binary, "--help"], text=True).startswith(version_line + " ")
+    title = f"Flatcode {version} Help"
     path = directory / "help.tee"
     with Terminal(binary, directory, "--standard", path.name) as t:
         t.expect("Alt+? or F1 Help")
@@ -130,7 +135,7 @@ def help_shortcut_session(binary, directory):
         t.expect("Ln 1  Col 2")
         for keys in ("\x1b?", "\x1bOP"):  # legacy Alt+? and F1
             t.send(keys)
-            t.expect("Flatcode keys")
+            t.expect(title)
             t.expect("Press any key to return")
             t.send("\x1b")
             t.expect("Alt+? or F1 Help")
@@ -142,7 +147,7 @@ def help_shortcut_session(binary, directory):
         t.expect("Alt+? or F1 Help")
         for keys in ("\x1b[47;4u", ":help\r"):  # CSI-u Alt+Shift+/ and the vi command
             t.send(keys)
-            t.expect("Flatcode keys")
+            t.expect(title)
             t.send("\x1b")
             t.expect("Alt+? or F1 Help")
         t.send("\x11")

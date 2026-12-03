@@ -26,9 +26,20 @@ use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const HELP: &str = "flatcode — full-screen ProperTee editor
+const LICENSES: &str = concat!(
+    include_str!("../LICENSE"),
+    "\n",
+    include_str!("../dist/THIRD-PARTY-NOTICES")
+);
+
+const HELP: &str = concat!(
+    "flatcode ",
+    env!("CARGO_PKG_VERSION"),
+    " — full-screen ProperTee editor
 Usage: flatcode [--vi | --standard] [--split] [--] [FILE ...]
        flatcode [--vi | --standard] --diff [--] LEFT RIGHT
+       flatcode --version     Show editor and ProperTee versions (also -V)
+       flatcode --licenses    Show copyright and third-party license texts
 
 Open UTF-8 scripts in separate tabs, or start an untitled buffer. A new path is created on save.
 Use --split a.tee b.tee [c.tee ...] to edit files side by side, or --split a.tee for two views.
@@ -52,7 +63,8 @@ Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
 Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
 Ctrl+P split files / return to tabs    Ctrl+\\ split current file    Ctrl+L next pane
-Ctrl+D compare files side by side    n/N next/previous change    Esc return";
+Ctrl+D compare files side by side    n/N next/previous change    Esc return"
+);
 
 enum Files {
     Tabs { paths: Vec<PathBuf>, split: bool },
@@ -62,6 +74,7 @@ enum Files {
 enum Args {
     Edit(Mode, Files),
     Help,
+    Licenses,
     Version,
 }
 
@@ -100,6 +113,7 @@ fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
                     continue;
                 }
                 Some("--help" | "-h") => return Ok(Args::Help),
+                Some("--licenses") => return Ok(Args::Licenses),
                 Some("--version" | "-V") => return Ok(Args::Version),
                 Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}")),
                 _ => {}
@@ -242,6 +256,14 @@ fn main() -> ExitCode {
     }
     match args(std::env::args_os().skip(1)) {
         Ok(Args::Help) => println!("{HELP}"),
+        Ok(Args::Licenses) => {
+            if let Err(error) = io::stdout().lock().write_all(LICENSES.as_bytes()) {
+                if error.kind() != io::ErrorKind::BrokenPipe {
+                    eprintln!("flatcode: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         Ok(Args::Version) => println!(
             "flatcode {}\nProperTee Rust {} (spec {})",
             env!("CARGO_PKG_VERSION"),

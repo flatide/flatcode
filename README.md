@@ -6,7 +6,7 @@ Linux 터미널에서 ProperTee 스크립트를 편집하는 풀스크린 에디
 
 x86-64 Linux에서는 `./dist/flatcode example.tee`로 정적 실행 파일을 실행하세요. Apple Silicon Mac에서는 `./dist/flatcode-macos-arm64 example.tee`를 사용하세요.
 
-배포본에는 ProperTee Rust 0.5.1(언어 사양 v0.40.0)이 들어 있습니다. 소스에서 같은 버전을 빌드하려면 Rust 1.97 이상을 설치하고 ProperTee Rust 0.5.1 소스를 `../propertee-rust`에 두세요. 실행 파일의 `--version`으로 내장 런타임과 사양 버전을 확인할 수 있습니다. Flatcode는 구문 강조·자동완성·포맷을 직접 처리합니다. 문법 검사와 실행·디버깅에는 `propertee-core`를 쓰고, 파일 모듈을 불러오고 실행 환경을 구성할 때는 `propertee-cli`를 사용합니다.
+배포본에는 ProperTee Rust 0.5.1(언어 사양 v0.40.0)이 들어 있습니다. 소스에서 같은 버전을 빌드하려면 Rust 1.97 이상을 설치하고 ProperTee Rust 0.5.1 소스를 `../propertee-rust`에 두세요. `flatcode --version` 또는 `flatcode -V`를 실행하면 Flatcode, 내장 런타임, 언어 사양의 버전을 함께 확인할 수 있습니다. Flatcode는 구문 강조·자동완성·포맷을 직접 처리합니다. 문법 검사와 실행·디버깅에는 `propertee-core`를 쓰고, 파일 모듈을 불러오고 실행 환경을 구성할 때는 `propertee-cli`를 사용합니다.
 
 ```sh
 cargo build --release --locked
@@ -30,11 +30,19 @@ install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
 
 Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파일은 `install -m 755 target/release/flatcode dist/flatcode-macos-arm64`로 갱신하세요.
 
+## 라이선스와 오픈소스 고지
+
+Flatcode는 ProperTee Rust와 같은 BSD-3-Clause 라이선스로 배포합니다. 저작권자는 FLATIDE LC.입니다. 소스나 실행 파일을 재배포할 때는 저작권 표시, 세 가지 조건, 보증 면책 조항과 함께 해당 제3자 고지도 제공하세요. [제품 라이선스](LICENSE) · [제3자 고지 전문](dist/THIRD-PARTY-NOTICES)
+
+실행 파일 하나만 있어도 터미널에서 고지를 읽을 수 있습니다. Linux에서는 `./dist/flatcode --licenses | less`, Apple Silicon Mac에서는 `./dist/flatcode-macos-arm64 --licenses | less`를 실행하세요. OUTPUT에서 이미지를 열 때 호출하는 flateyes는 별도로 설치하는 프로그램입니다.
+
+배포 빌드와 같은 Rust 도구 체인(현재 1.97.1)에서 `rustup target add aarch64-apple-darwin x86_64-unknown-linux-musl`로 두 대상을 준비하세요. 의존성을 갱신하면 빌드 전에 `python3 tools/third_party_notices.py`로 고지를 다시 생성하고, `--check`로 일치 여부를 확인하세요. Rust 버전을 바꿀 때는 생성기에 기록된 런타임 버전과 `tools/licenses/`의 원문도 해당 릴리스와 대조하세요.
+
 ## 편집 키
 
 | 키 | 동작 |
 | --- | --- |
-| `Alt+?` 또는 `F1` | Flatcode 키 도움말 열기. `Esc`로 편집 화면에 복귀 |
+| `Alt+?` 또는 `F1` | 도움말에서 Flatcode 버전과 단축키 확인. `Esc`로 편집 화면에 복귀 |
 | `F2` | 일반 모드와 vi 모드 전환 |
 | `Ctrl+O`, `Ctrl+N` | 파일 브라우저 열기, 이름 없는 새 탭 만들기 |
 | `Alt+←`·`Alt+→`, 탭 클릭 | 이전·다음 탭으로 이동하거나 클릭한 탭 선택 |

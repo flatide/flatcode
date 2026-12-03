@@ -29,7 +29,11 @@ use output::OutputSelection;
 use source::{SourceLayout, SourcePane};
 
 const HELP: &[&str] = &[
-    "Flatcode keys    Alt+? or F1    Vi command  :help",
+    concat!(
+        "Flatcode ",
+        env!("CARGO_PKG_VERSION"),
+        " Help    Alt+? or F1    Vi :help    Shell: flatcode --licenses"
+    ),
     "Ctrl+O Browse files (Tab marks files)   Ctrl+S Save   F6 Save as   Ctrl+Q Quit",
     "Alt+Left/Right Tabs   Ctrl+N New   Ctrl+W Close   F2 Standard / vi   F4 Format",
     "Ctrl+F Find   F3/Shift+F3 Next/prev   F5 Replace all   Ctrl+K Check syntax",
