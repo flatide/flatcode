@@ -520,7 +520,7 @@ impl Document {
             KeyCode::Home => run.scroll = if run.tab == Tab::Output { limit } else { 0 },
             KeyCode::End => run.scroll = if run.tab == Tab::Output { 0 } else { limit },
             KeyCode::Left => run.left = run.left.saturating_sub(8),
-            KeyCode::Right => run.pan_right(page),
+            KeyCode::Right if run.tab == Tab::Variables => run.pan_right(page),
             _ => {}
         }
         true

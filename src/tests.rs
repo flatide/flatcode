@@ -2391,11 +2391,12 @@ fn finishing_a_run_preserves_the_output_position_being_read() {
     let mut e = editor(&script, Mode::Standard);
     key(&mut e, KeyCode::F(7));
     wait_execution(&mut e, |r| r.output.len() == 20);
+    e.execution.as_mut().unwrap().resize_output(8);
     key(&mut e, KeyCode::PageUp);
     key(&mut e, KeyCode::Right);
     let run = e.focused_execution().unwrap();
     let position = (run.first_row(10), run.left);
-    assert!(run.scroll > 0 && run.left > 0);
+    assert!(run.scroll > 0 && run.left == 0);
     fs::write(finish, "").unwrap();
     let run = wait_execution(&mut e, |r| !r.active());
     assert_eq!((run.first_row(10), run.left), position);

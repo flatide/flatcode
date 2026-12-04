@@ -815,19 +815,19 @@ def output_selection_session(binary, directory):
         t.send("\x1b[18~")
         t.expect("Run finished | Output")
         t.expect("Result: 73")
-        t.send("\x1b[H\x1b[C")  # top of the history, pan eight columns right
+        t.send("\x1b[H")  # top of the history
         t.expect(".한e\u0301    Z")
-        t.left("down", 2, 15)
+        t.left("down", 10, 15)
         t.expect("Release to copy")
-        t.left("drag", 3, 13)  # trailing cell of 한, backwards across an empty row
+        t.left("drag", 11, 13)  # trailing cell of 한, backwards across an empty row
         frame = t.expect("Release to copy")
         assert "\x1b[7m한e\u0301    Z".encode() in frame
-        t.left("up", 3, 13)
+        t.left("up", 11, 13)
         t.expect_clipboard("한e\u0301\tZ\n\n01234567EN")
         t.expect("Output selection copied")
 
-        t.left("down", 6, 13)
-        t.left("up", 7, 13)  # release-only motion within an expanded tab
+        t.left("down", 14, 13)
+        t.left("up", 15, 13)  # release-only motion within an expanded tab
         t.expect_clipboard("\t")
         t.expect("Output selection copied")
         t.send("\x1b[D")
@@ -860,6 +860,38 @@ def output_selection_session(binary, directory):
         t.send("\x11")
         t.exited()
     assert path.read_bytes() == selected.replace("\n", "\r\n").encode()
+
+
+def wrapped_output_session(binary, directory):
+    script = directory / "wrap-output.tee"
+    line = "a" * 31 + "한e\u0301\t끝"
+    image = "/tmp/" + "p" * 38 + ".png"
+    script.write_text(f'PRINT({json.dumps(line, ensure_ascii=False)})\nPRINT("{image}")\nreturn 1')
+    with Terminal(binary, directory, "--standard", script.name, columns=32) as t:
+        t.expect("F1 Help")
+        t.send("\x1b[18~")
+        t.expect("Run finished | Output")
+        t.expect("a" * 31)
+        t.expect("한e\u0301 끝")  # wide grapheme moved intact; tab stops restart each screen row
+        t.expect(image[:32])
+        t.expect(image[32:])
+        t.expect("Result: 1")
+        t.left("down", 1, 15)
+        t.left("drag", 30, 13)
+        t.left("up", 30, 13)
+        t.expect_clipboard(line[29:] + "\n/")  # only PRINT's newline is copied
+        t.left("down", 1, 15)
+        t.left("drag", len(image) - 32, 16)
+        t.left("up", len(image) - 32, 16)
+        t.expect_clipboard(image)
+        t.expect("Enter Open image")
+        t.resize(24, 64)
+        t.process.send_signal(signal.SIGWINCH)
+        t.expect("Run finished | Output")
+        t.expect(image)
+        t.expect("Result: 1")
+        t.send("\x11")
+        t.exited()
 
 
 def debug_output_selection_session(binary, directory):
@@ -978,13 +1010,20 @@ if "--multi" not in sys.argv and sys.argv[-1].endswith(".PNG"):
         t.expect("Opening image")
         expect_call("--multi", first)
         (directory / "close-viewer").touch()
-        t.send("\x1b[C")  # pan by eight cells
-        t.expect("Esc Edit")
-        col = cells(prefix + str(second.parent) + "/") + 2 - 8  # second cell of 다
-        t.left("down", col, 13, 16)
-        t.left("up", col, 13)  # some terminals omit the modifier on release
-        t.expect("Opening image")
+        path_prefix_width = cells(prefix + str(second.parent) + "/")
+        t.resize(24, path_prefix_width)
+        t.process.send_signal(signal.SIGWINCH)
+        t.expect(f"\x1b[14;1H\x1b[0m\x1b[2K{second.name}")
+        t.expect("Result: 7")
+        t.left("down", 2, 14, 16)  # second cell of 다 on the continuation row
+        t.expect("Release on image to open")
+        t.left("up", 2, 14)  # some terminals omit the modifier on release
+        t.expect(f"Opening image {second}")
         expect_call(second)
+        t.resize(24, cells(lines[0]) + 20)
+        t.process.send_signal(signal.SIGWINCH)
+        t.expect(lines[0])
+        t.expect("Result: 7")
         t.left("down", 5, 16, 16)
         t.left("up", 5, 16)
         t.expect("Cannot open image:")
@@ -994,6 +1033,7 @@ if "--multi" not in sys.argv and sys.argv[-1].endswith(".PNG"):
         t.expect("Cannot open image: image decoder failed")
         expect_call(broken)
         launcher.unlink()
+        col = path_prefix_width + 2
         t.left("down", col, 13, 16)
         t.left("up", col, 13)
         t.expect("Cannot open image: viewer ")
@@ -1917,6 +1957,7 @@ if __name__ == "__main__":
         argument_history_sessions(binary, Path(temp))
         runtime_option_sessions(binary, Path(temp))
         output_selection_session(binary, Path(temp))
+        wrapped_output_session(binary, Path(temp))
         debug_output_selection_session(binary, Path(temp))
         output_image_session(binary, Path(temp))
         stop_session(binary, Path(temp))
@@ -1933,4 +1974,4 @@ if __name__ == "__main__":
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 37 terminal sessions passed.")
+    print("All 38 terminal sessions passed.")

@@ -44,7 +44,7 @@ const HELP: &[&str] = &[
     "Output images: Ctrl+click open   Drag path, then Enter open / m new window",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Debug: s step into, n over, o out, c continue, Tab output / variables",
-    "PgUp/PgDn Scroll   ←/→ Pan   After run   Esc Edit   Alt+O Focus   F12 Close",
+    "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
@@ -992,6 +992,9 @@ impl View {
         }
         if let Some(comparison) = &e.diff {
             return diff::draw(out, e, comparison, width, height, colors);
+        }
+        if let Some(run) = &mut e.execution {
+            run.resize_output(width);
         }
         let total_body = height.saturating_sub(2);
         let panes = PaneLayout::new(e, size, &mut self.first_file_pane);

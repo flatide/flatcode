@@ -8,12 +8,15 @@ use propertee_core::interp::{BreakReason, Breakpoints, DebugCommand, DebugFrame,
 use propertee_core::task::SimpleTaskRunner;
 use propertee_core::value::format;
 use propertee_core::{Engine, EngineError, HandlerOutcome, Outcome, TeeError, Value};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+
+mod output;
+pub use output::OutputHistory;
 
 const OUTPUT_LINES: usize = 1000;
 const LINE_BYTES: usize = 8192;
@@ -416,7 +419,7 @@ pub struct Execution {
     pub entry: String,
     pub state: State,
     // A mouse selection can keep this history while the worker appends new lines.
-    pub output: Arc<VecDeque<String>>,
+    pub output: Arc<OutputHistory>,
     pub images: OutputImages,
     pub tab: Tab,
     pub focused: bool, // Receives editor-side keys while the result pane has focus.
@@ -462,7 +465,7 @@ impl Execution {
             kind,
             entry,
             state: State::Running,
-            output: Arc::default(),
+            output: Arc::new(OutputHistory::new(80)),
             images: OutputImages::default(),
             tab: Tab::Output,
             focused: true,
@@ -524,12 +527,24 @@ impl Execution {
 
     fn line(&mut self, line: String) {
         let output = Arc::make_mut(&mut self.output);
-        if output.len() == OUTPUT_LINES {
-            output.pop_front();
-        }
-        output.push_back(line);
+        let added = output.push(line);
         if self.tab == Tab::Output && self.scroll > 0 {
-            self.scroll = (self.scroll + 1).min(output.len() - 1);
+            self.scroll = (self.scroll + added).min(output.rows - 1);
+        }
+    }
+
+    pub fn resize_output(&mut self, width: usize) {
+        let width = width.max(1);
+        if self.output.width != width {
+            let offset = if self.tab == Tab::Output {
+                self.scroll
+            } else {
+                0
+            };
+            let scroll = Arc::make_mut(&mut self.output).reflow(width, offset);
+            if self.tab == Tab::Output {
+                self.scroll = scroll;
+            }
         }
     }
 
@@ -555,16 +570,18 @@ impl Execution {
     pub fn rows(&self) -> usize {
         match (&self.tab, &self.state) {
             (Tab::Variables, State::Paused(p)) => p.inspector.len(),
-            _ => self.output.len(),
+            _ => self.output.rows,
         }
     }
 
     pub fn row(&self, index: usize) -> Option<&str> {
         match (&self.tab, &self.state) {
-            (Tab::Variables, State::Paused(p)) => p.inspector.get(index),
-            _ => self.output.get(index),
+            (Tab::Variables, State::Paused(p)) => p.inspector.get(index).map(String::as_str),
+            _ => self
+                .output
+                .segment(index)
+                .map(|(line, span)| &self.output[line][span]),
         }
-        .map(String::as_str)
     }
 
     pub fn first_row(&self, count: usize) -> usize {
