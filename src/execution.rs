@@ -15,6 +15,8 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
+mod dap;
+mod external;
 mod output;
 pub use output::OutputHistory;
 
@@ -245,7 +247,7 @@ impl Request {
         engine: &Engine,
         events: &SyncSender<Notice>,
         cancel: &AbortHandle,
-        commands: Receiver<DebugCommand>,
+        commands: Receiver<Control>,
     ) -> Result<Option<String>, EngineError> {
         let out: Sink = if self.options.result_only {
             Box::new(|_| {})
@@ -289,7 +291,10 @@ impl Request {
             if pauses.send(Notice::Pause(pause)).is_err() {
                 return DebugCommand::Quit;
             }
-            commands.recv().unwrap_or(DebugCommand::Quit)
+            match commands.recv() {
+                Ok(Control::Resume(cmd)) => cmd,
+                _ => DebugCommand::Quit,
+            }
         })));
         if !self.options.result_only {
             session.eval_with(&self.text, true)?;
@@ -315,12 +320,7 @@ impl Request {
         Ok(None)
     }
 
-    fn run(
-        mut self,
-        events: SyncSender<Notice>,
-        cancel: AbortHandle,
-        commands: Receiver<DebugCommand>,
-    ) {
+    fn run(mut self, events: SyncSender<Notice>, cancel: AbortHandle, commands: Receiver<Control>) {
         let result = FileModuleResolver::new(&self.root)
             .map_err(|msg| EngineError::Runtime(TeeError::new(msg)))
             .and_then(|resolver| {
@@ -382,9 +382,15 @@ impl Request {
     }
 }
 
+enum Control {
+    Resume(DebugCommand),
+    Breakpoints(BTreeSet<u32>),
+}
+
 struct Worker {
     cancel: AbortHandle,
-    commands: Sender<DebugCommand>,
+    commands: Sender<Control>,
+    external: bool,
     live: Option<Breakpoints>,
     events: Option<Receiver<Notice>>,
     thread: Option<JoinHandle<()>>,
@@ -393,7 +399,7 @@ struct Worker {
 impl Worker {
     fn stop(&self) {
         self.cancel.abort(); // also wakes sleeps and cancels running native tasks
-        let _ = self.commands.send(DebugCommand::Quit); // releases a paused handler
+        let _ = self.commands.send(Control::Resume(DebugCommand::Quit)); // releases a paused handler
     }
 }
 
@@ -435,6 +441,7 @@ impl Execution {
         path: Option<&Path>,
         breaks: &BTreeSet<u32>,
         options: Options,
+        runtime: Option<&Path>,
     ) -> io::Result<Self> {
         let path = path.map(java::absolute_normalized);
         let root = path
@@ -457,10 +464,15 @@ impl Execution {
         let (commands, replies) = mpsc::channel();
         let cancel = AbortHandle::new();
         let token = cancel.clone();
+        let external = runtime.is_some();
+        let runtime = runtime.map(Path::to_owned);
         let thread = thread::Builder::new()
             .name("flatcode-run".into())
             .stack_size(stack::stack_size())
-            .spawn(move || request.run(tx, token, replies))?;
+            .spawn(move || match runtime {
+                Some(program) => external::run(request, &program, tx, token, replies),
+                None => request.run(tx, token, replies),
+            })?;
         Ok(Self {
             kind,
             entry,
@@ -472,6 +484,7 @@ impl Execution {
             scroll: 0,
             left: 0,
             worker: Some(Worker {
+                external,
                 cancel,
                 commands,
                 events: Some(rx),
@@ -498,7 +511,7 @@ impl Execution {
             && self
                 .worker
                 .as_ref()
-                .is_some_and(|w| w.commands.send(cmd).is_ok())
+                .is_some_and(|w| w.commands.send(Control::Resume(cmd)).is_ok())
         {
             self.state = State::Running;
             self.show(Tab::Output);
@@ -506,7 +519,10 @@ impl Execution {
     }
 
     pub fn sync_breakpoints(&self, breaks: &BTreeSet<u32>) {
-        if let Some(live) = self.worker.as_ref().and_then(|w| w.live.as_ref()) {
+        let Some(worker) = &self.worker else { return };
+        if worker.external {
+            let _ = worker.commands.send(Control::Breakpoints(breaks.clone()));
+        } else if let Some(live) = &worker.live {
             live.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone_from(breaks);

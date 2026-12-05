@@ -26,7 +26,7 @@ class Terminal:
         self.original = termios.tcgetattr(self.slave)
         self.pending = b""
         self.process = subprocess.Popen(
-            [binary, *args], cwd=directory, stdin=self.slave, stdout=self.slave,
+            [binary, "--bundled", *args], cwd=directory, stdin=self.slave, stdout=self.slave,
             stderr=self.slave, start_new_session=True,
             # Keep copies off the runner's real desktop unless a test supplies a display.
             env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "", "SSH_TTY": "/dev/pts/test",
@@ -1930,9 +1930,99 @@ def line_comment_session(binary, directory):
     assert path.read_bytes() == commented
 
 
+def external_runtime_session(binary, directory, runtime):
+    project = directory / "source files"
+    project.mkdir()
+    script = project / "main.tee"
+    script.write_text('PRINT("on disk")')
+    (project / "math.tee").write_text("function inc(n) do\n    return n + 1\nend")
+    marker = directory / "script-ran"
+    source = (f'import math as m\nx = m::inc(41)\nWRITE_FILE({json.dumps(str(marker))}, "ran")\n'
+              'PRINT("external-" + x)')
+    # A broken environment override must not take precedence over the explicit executable.
+    with Terminal(binary, directory, "--standard", "--runtime", runtime, str(script),
+                  env={"FLATCODE_RUNTIME": "/no/such/runtime"}) as t:
+        t.expect("F1 Help")
+        t.send("\x01")
+        t.paste(source)
+        t.send("\x0b")
+        help_text = subprocess.check_output([runtime, "--help"], text=True)
+        external_check = any(line.strip().startswith("--check ") for line in help_text.splitlines())
+        t.expect("Syntax OK (external runtime)" if external_check else "Syntax OK (bundled parser)")
+        assert not marker.exists()
+        t.send("\x1b[18~")
+        t.expect("Run finished | Output")
+        t.expect("external-42")
+        assert marker.read_text() == "ran"
+        t.send("\x1b[19~")
+        t.expect("line 2:1 (entry)")
+        t.send("\x1b[21~")  # step over the imported function
+        t.expect("line 3:1 (step)")
+        t.expect("x = 42")
+        t.send("\x1b[B\x1b[20~c")  # set a live breakpoint on line 4, then continue
+        t.expect("line 4:1 (breakpoint)")
+        t.send("c")
+        t.expect("Debug finished | Output")
+        t.expect("external-42")
+        t.send("\x1b")
+        t.expect("F1 Help")
+        t.send("\x01")
+        t.paste('PRINT("wait" + "ing")\nSLEEP(60000)')
+        t.send("\x1b[18~")
+        t.expect("waiting")
+        t.send("\x1b[24~")  # stop the running process
+        t.expect("Execution stopped")
+        t.send("\x1b[19~")
+        t.expect("line 1:1 (entry)")
+        t.send("\x1b[24~")  # stop while the adapter is paused
+        t.expect("Execution stopped")
+        t.send("\x11")
+        t.expect("Unsaved changes")
+        t.send("d")
+        t.exited()
+    assert script.read_text() == 'PRINT("on disk")'
+
+    # Recalled options and quoted arguments must survive both argv and DAP serialization.
+    state = directory / "state"
+    history = state / "flatcode/run-args.history"
+    history.parent.mkdir(parents=True)
+    history.write_text('--show-shell\t--result-only\t{"label":"한 글"}\t"two words"\n')
+    script.write_text('PRINT("value-", ::label, _ARGS.1)\nr = SHELL("echo shell-log")\n'
+                      'return {"prop": ::label, "arg": _ARGS.1}')
+    with Terminal(binary, directory, "--standard", "--runtime", runtime, str(script),
+                  env={"XDG_STATE_HOME": str(state)}) as t:
+        t.expect("F1 Help")
+        t.send("\x1b[18;5~\x1b[A\r")
+        t.expect("Run finished | Output")
+        t.expect('[stderr] shell-log')
+        t.expect('{"prop":"한 글","arg":"two words"}')
+        t.send("\x1b[19;5~\x1b[A\r")
+        t.expect("External debugger: turn off")
+        t.send(" \t \r")  # clear unsupported switches, preserve -p and script arguments
+        t.expect("line 1:1 (entry)")
+        t.send("c")
+        t.expect("Debug finished | Output")
+        t.expect("value- 한 글 two words")
+        t.send("\x11")
+        t.exited()
+
+    if external_check:
+        script.write_text("import missing as m\nreturn m::value()")
+        with Terminal(binary, directory, "--runtime", runtime, str(script)) as t:
+            t.expect("F1 Help")
+            t.send("\x0b")
+            t.expect("Module 'missing' was not found")
+            t.send("\x11")
+            t.exited()
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/flatcode").resolve()
     with tempfile.TemporaryDirectory() as temp:
+        if len(sys.argv) == 4 and sys.argv[2] == "--runtime":
+            external_runtime_session(binary, Path(temp), str(Path(sys.argv[3]).resolve()))
+            print("External runtime terminal session passed.")
+            sys.exit(0)
         if sys.argv[2:] == ["--private-x11"]:
             private_x11_clipboard_roundtrip(binary, Path(temp))
             sys.exit(0)

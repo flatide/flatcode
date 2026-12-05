@@ -1300,7 +1300,7 @@ fn diff_cli_requires_two_paths_and_accepts_option_names_after_double_dash() {
     assert!(parse(&["--split", "--diff", "a", "b"]).is_err());
     assert!(matches!(
         parse(&["--vi", "--diff", "--", "--left", "right"]),
-        Ok(Args::Edit(Mode::ViNormal, Files::Diff([a, b]))) if a == Path::new("--left") && b == Path::new("right")
+        Ok(Args::Edit(Mode::ViNormal, Files::Diff([a, b]), crate::runtime::Selection::Auto)) if a == Path::new("--left") && b == Path::new("right")
     ));
 }
 
@@ -1878,7 +1878,7 @@ fn result_only_session(source: &str, kind: crate::execution::Kind) -> Box<Execut
         ..Options::default()
     };
     e.execution = Some(Box::new(
-        Execution::start(kind, source, None, &e.buffer.breakpoints, options).unwrap(),
+        Execution::start(kind, source, None, &e.buffer.breakpoints, options, None).unwrap(),
     ));
     loop {
         let run = wait_execution(&mut e, |r| {

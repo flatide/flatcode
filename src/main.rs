@@ -6,6 +6,7 @@ mod execution;
 mod file;
 mod image_viewer;
 mod language;
+mod runtime;
 mod screen;
 mod shell;
 #[cfg(test)]
@@ -36,14 +37,16 @@ const HELP: &str = concat!(
     "flatcode ",
     env!("CARGO_PKG_VERSION"),
     " — full-screen ProperTee editor
-Usage: flatcode [--vi | --standard] [--split] [--] [FILE ...]
-       flatcode [--vi | --standard] --diff [--] LEFT RIGHT
+Usage: flatcode [--runtime PROGRAM | --bundled] [--vi | --standard] [--split] [--] [FILE ...]
+       flatcode [--runtime PROGRAM | --bundled] [--vi | --standard] --diff [--] LEFT RIGHT
        flatcode --version     Show editor and ProperTee versions (also -V)
        flatcode --licenses    Show copyright and third-party license texts
 
 Open UTF-8 scripts in separate tabs, or start an untitled buffer. A new path is created on save.
 Use --split a.tee b.tee [c.tee ...] to edit files side by side, or --split a.tee for two views.
 Use --vi to start in vi normal mode, or --standard for direct text entry.
+F7/F8 runtime: --runtime PROGRAM, then FLATCODE_RUNTIME, then propertee2 in PATH.
+Use --bundled to select the built-in engine. Ctrl+K uses runtime --check when supported.
 The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
 Alt+? or F1 help (:help in vi mode)    F2 switch mode    F4 format
@@ -71,14 +74,16 @@ enum Files {
     Diff([PathBuf; 2]),
 }
 
+use runtime::Selection;
+
 enum Args {
-    Edit(Mode, Files),
+    Edit(Mode, Files, Selection),
     Help,
     Licenses,
-    Version,
+    Version(Selection),
 }
 
-fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
+fn args(mut values: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut mode = match std::env::var("PROPERTEE2_EDIT_MODE") {
         Ok(style) if matches!(style.trim().to_ascii_lowercase().as_str(), "vi" | "vim") => {
             Mode::ViNormal
@@ -89,11 +94,26 @@ fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut options = true;
     let mut diff = false;
     let mut split = false;
-    for arg in values {
+    let mut runtime = Selection::Auto;
+    let mut version = false;
+    while let Some(arg) = values.next() {
         if options {
             match arg.to_str() {
                 Some("--") => {
                     options = false;
+                    continue;
+                }
+                Some("--bundled") => {
+                    runtime = Selection::Bundled;
+                    continue;
+                }
+                Some("--runtime") => {
+                    runtime = Selection::Program(PathBuf::from(
+                        values
+                            .next()
+                            .filter(|v| !v.is_empty())
+                            .ok_or("--runtime requires an executable path or name")?,
+                    ));
                     continue;
                 }
                 Some("--vi") => {
@@ -114,12 +134,18 @@ fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
                 }
                 Some("--help" | "-h") => return Ok(Args::Help),
                 Some("--licenses") => return Ok(Args::Licenses),
-                Some("--version" | "-V") => return Ok(Args::Version),
+                Some("--version" | "-V") => {
+                    version = true;
+                    continue;
+                }
                 Some(s) if s.starts_with('-') => return Err(format!("unknown option {s}")),
                 _ => {}
             }
         }
         paths.push(PathBuf::from(arg));
+    }
+    if version {
+        return Ok(Args::Version(runtime));
     }
     let files = if diff && split {
         return Err("choose one of --split and --diff".into());
@@ -132,7 +158,7 @@ fn args(values: impl Iterator<Item = OsString>) -> Result<Args, String> {
     } else {
         Files::Tabs { paths, split }
     };
-    Ok(Args::Edit(mode, files))
+    Ok(Args::Edit(mode, files, runtime))
 }
 
 struct Terminal;
@@ -168,7 +194,7 @@ impl Drop for Terminal {
     }
 }
 
-fn run(mode: Mode, files: Files) -> io::Result<()> {
+fn run(mode: Mode, files: Files, runtime: Option<PathBuf>) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(
             "interactive editing requires a terminal on stdin and stdout",
@@ -184,6 +210,7 @@ fn run(mode: Mode, files: Files) -> io::Result<()> {
         }
         Files::Diff(paths) => Editor::from_diff_paths(mode, paths)?,
     };
+    editor.runtime = runtime;
     let _terminal = Terminal::enter()?;
     let mut output = BufWriter::new(io::stdout().lock());
     let mut view = screen::View::default();
@@ -264,14 +291,31 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Args::Version) => println!(
-            "flatcode {}\nProperTee Rust {} (spec {})",
-            env!("CARGO_PKG_VERSION"),
-            propertee_core::VERSION,
-            propertee_core::SPEC_VERSION
-        ),
-        Ok(Args::Edit(mode, files)) => {
-            if let Err(e) = run(mode, files) {
+        Ok(Args::Version(runtime)) => {
+            println!(
+                "flatcode {}\nBundled ProperTee Rust {} (spec {})",
+                env!("CARGO_PKG_VERSION"),
+                propertee_core::VERSION,
+                propertee_core::SPEC_VERSION
+            );
+            if let Some(path) = runtime.resolve() {
+                println!("External runtime: {}", path.display());
+                match std::process::Command::new(path).arg("--version").status() {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        eprintln!("Runtime version query failed ({status})");
+                        return ExitCode::FAILURE;
+                    }
+                    Err(e) => {
+                        eprintln!("Runtime version query failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+        Ok(Args::Edit(mode, files, runtime)) => {
+            let runtime = runtime.resolve();
+            if let Err(e) = run(mode, files, runtime) {
                 eprintln!("flatcode: {e}");
                 return ExitCode::FAILURE;
             }

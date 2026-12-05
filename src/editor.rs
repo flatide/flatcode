@@ -3,6 +3,7 @@ use crate::diff::Diff;
 use crate::execution::{Execution, Kind, Tab};
 use crate::file::ScriptFile;
 use crate::language::{self, Completion, Syntax};
+use crate::runtime::{CheckResult, SyntaxCheck};
 use crate::shell::{self, Shell, ShellPane};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use propertee_cli::args::Options;
@@ -155,6 +156,7 @@ pub struct Document {
     pub panel: Panel,
     pub execution: Option<Box<Execution>>,
     execution_revision: u64,
+    syntax_check: Option<SyntaxCheck>,
     pub completion: Option<Completion>,
     pub message: String,
     pub found: Option<Range<usize>>,
@@ -164,6 +166,7 @@ pub struct Document {
 }
 
 pub struct Editor {
+    pub runtime: Option<PathBuf>,
     tabs: Vec<Document>,
     active: usize,
     pub file_panes: bool,
@@ -238,6 +241,7 @@ impl Document {
             panel: Panel::Editing,
             execution: None,
             execution_revision: 0,
+            syntax_check: None,
             completion: None,
             message: String::new(),
             found: None,
@@ -400,11 +404,56 @@ impl Document {
         };
     }
 
-    fn check_syntax(&mut self) {
+    fn check_syntax_with(&mut self, runtime: Option<&Path>) {
+        self.syntax_check = None;
         if self.syntax.is_none() {
             self.message = "Syntax checking is off for plain text".into();
             return;
         }
+        if let (Some(runtime), Some(path)) = (runtime, self.file.path.as_deref()) {
+            match SyntaxCheck::start(runtime, path, self.buffer.text(), self.buffer.revision) {
+                Ok(check) => {
+                    self.syntax_check = Some(check);
+                    self.message = "Checking syntax…".into();
+                }
+                Err(e) => self.message = format!("{}: {e}", runtime.display()),
+            }
+            return;
+        }
+        self.check_builtin();
+    }
+
+    fn poll_check(&mut self) -> bool {
+        let Some(check) = &mut self.syntax_check else {
+            return false;
+        };
+        if check.revision != self.buffer.revision || self.file.path.as_ref() != Some(&check.path) {
+            self.syntax_check = None;
+            if self.message == "Checking syntax…" {
+                self.message.clear();
+            }
+            return true;
+        }
+        match check.poll() {
+            Ok(None) => return false,
+            Ok(Some(CheckResult::Builtin)) => {
+                self.check_builtin();
+                self.message.push_str(" (bundled parser)");
+            }
+            Ok(Some(CheckResult::Passed)) => self.message = "Syntax OK (external runtime)".into(),
+            Ok(Some(CheckResult::Diagnostic(message, at))) => {
+                if let Some((line, column)) = at {
+                    self.buffer.go_to_source(line, column);
+                }
+                self.message = message;
+            }
+            Err(e) => self.message = format!("Syntax check: {e}"),
+        }
+        self.syntax_check = None;
+        true
+    }
+
+    fn check_builtin(&mut self) {
         self.message = match language::check_syntax(self.buffer.text()) {
             Ok(()) => "Syntax OK".into(),
             Err(e) => {
@@ -424,7 +473,7 @@ impl Document {
         }
     }
 
-    fn launch(&mut self, kind: Kind, options: Options) {
+    fn launch_with(&mut self, kind: Kind, options: Options, runtime: Option<&Path>) {
         self.reset_pending_input();
         self.found = None;
         // Finish cancelling the old worker before the new script can produce side effects.
@@ -435,6 +484,7 @@ impl Document {
             self.file.path.as_deref(),
             &self.buffer.breakpoints,
             options,
+            runtime,
         ) {
             Ok(run) => {
                 self.execution = Some(Box::new(run));
@@ -453,7 +503,7 @@ impl Document {
         self.message = format!("Breakpoint {action} at line {}", self.buffer.row() + 1);
     }
 
-    fn execution_key(&mut self, key: KeyEvent, page: usize) -> bool {
+    fn execution_key(&mut self, key: KeyEvent, page: usize, runtime: Option<&Path>) -> bool {
         let Some(run) = self.execution.as_deref_mut() else {
             return false;
         };
@@ -496,10 +546,10 @@ impl Document {
             KeyCode::Esc if !run.active() => self.focus_output(false),
             KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => run.stop(),
             KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
-                self.launch(Kind::Run, Options::default())
+                self.launch_with(Kind::Run, Options::default(), runtime)
             }
             KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
-                self.launch(Kind::Debug, Options::default())
+                self.launch_with(Kind::Debug, Options::default(), runtime)
             }
             KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
             KeyCode::F(10) | KeyCode::Char('n') => run.resume(DebugCommand::StepOver),
@@ -559,10 +609,19 @@ impl Document {
 }
 
 impl Editor {
+    fn check_syntax(&mut self) {
+        self.tabs[self.active].check_syntax_with(self.runtime.as_deref());
+    }
+
+    fn launch(&mut self, kind: Kind, options: Options) {
+        self.tabs[self.active].launch_with(kind, options, self.runtime.as_deref());
+    }
+
     pub fn new(file: ScriptFile, mode: Mode) -> Self {
         Self {
             tabs: vec![Document::new(file, mode)],
             active: 0,
+            runtime: None,
             file_panes: false,
             diff: None,
             shell: None,
@@ -903,7 +962,10 @@ impl Editor {
 
     pub fn poll_interval(&self) -> Option<Duration> {
         let mut runs = self.tabs.iter().filter_map(|doc| doc.execution.as_deref());
-        if self.shell.is_some() || runs.clone().any(Execution::active) {
+        if self.shell.is_some()
+            || runs.clone().any(Execution::active)
+            || self.tabs.iter().any(|doc| doc.syntax_check.is_some())
+        {
             Some(Duration::from_millis(30))
         } else {
             runs.any(|run| run.images.busy())
@@ -914,6 +976,7 @@ impl Editor {
     pub fn poll_execution(&mut self) -> bool {
         let mut redraw = false;
         for (index, doc) in self.tabs.iter_mut().enumerate() {
+            redraw |= doc.poll_check() && index == self.active;
             let Some(run) = &mut doc.execution else {
                 continue;
             };
@@ -1248,7 +1311,7 @@ impl Editor {
                 {
                     return;
                 }
-                if self.execution_key(k, page) {
+                if self.tabs[self.active].execution_key(k, page, self.runtime.as_deref()) {
                     return;
                 }
             }
