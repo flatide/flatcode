@@ -1,6 +1,6 @@
 use super::{highlighted_text, CellPosition, Update};
 use crate::buffer::grapheme_at_column;
-use crate::execution::{Execution, OutputHistory, Tab};
+use crate::execution::{DebugPane, Execution, OutputHistory};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -44,10 +44,10 @@ impl OutputSelection {
     ) -> Option<Self> {
         let (row, col) = at;
         let body = pane.start + 1..pane.end;
-        if run.tab != Tab::Output || !body.contains(&usize::from(row)) || col >= width {
+        if !body.contains(&usize::from(row)) || col >= width {
             return None;
         }
-        let first = run.first_row(body.len());
+        let first = run.first_row(DebugPane::Output, body.len());
         let row = first + usize::from(row) - body.start;
         let anchor = hit(&run.output, row, usize::from(col))?;
         Some(Self {

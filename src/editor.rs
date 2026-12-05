@@ -1,6 +1,6 @@
 use crate::buffer::{Buffer, LineComment, Side, TAB_STOP};
 use crate::diff::Diff;
-use crate::execution::{Execution, Kind, Tab};
+use crate::execution::{DebugPane, Execution, Kind};
 use crate::file::ScriptFile;
 use crate::language::{self, Completion, Syntax};
 use crate::runtime::{CheckResult, SyntaxCheck};
@@ -9,6 +9,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use propertee_cli::args::Options;
 use propertee_core::interp::DebugCommand;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
@@ -149,6 +150,7 @@ impl Clipboard {
 }
 
 pub struct Document {
+    mirror_divider: Option<(usize, usize)>,
     pub buffer: Buffer,
     pub file: ScriptFile,
     pub syntax: Option<Syntax>,
@@ -165,6 +167,12 @@ pub struct Document {
     vi: ViInput,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ResizablePane {
+    Output,
+    Terminal,
+}
+
 pub struct Editor {
     pub runtime: Option<PathBuf>,
     tabs: Vec<Document>,
@@ -177,7 +185,10 @@ pub struct Editor {
     clipboard: Clipboard,
     clipboard_pending: bool,
     size: (u16, u16),
+    file_dividers: HashMap<(usize, usize), (usize, usize)>,
     preferred_shell_rows: Option<usize>,
+    preferred_output_rows: Option<usize>,
+    pub(crate) preferred_variables_cols: Option<usize>,
 }
 
 // Editing operations and the screen address the document in the active tab.
@@ -234,6 +245,7 @@ impl Document {
             buffer.begin_visual();
         }
         Self {
+            mirror_divider: None,
             syntax: file.supports_syntax().then(|| Syntax::new(buffer.text())),
             buffer,
             file,
@@ -530,12 +542,9 @@ impl Document {
             return false;
         }
         self.message.clear();
-        let limit = run.rows().saturating_sub(page);
         match key.code {
             KeyCode::Enter | KeyCode::Char('m')
-                if key.kind == KeyEventKind::Press
-                    && key.modifiers.is_empty()
-                    && run.tab == Tab::Output =>
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
             {
                 if let Some(path) = run.images.selected.take() {
                     self.message = run.images.open(path, key.code == KeyCode::Char('m'));
@@ -562,15 +571,24 @@ impl Document {
                 self.buffer.toggle_breakpoint();
                 run.sync_breakpoints(&self.buffer.breakpoints);
             }
-            KeyCode::Tab | KeyCode::BackTab => run.toggle_tab(),
+            KeyCode::Tab | KeyCode::BackTab
+                if matches!(run.state, crate::execution::State::Paused(_)) =>
+            {
+                run.pane = match run.pane {
+                    DebugPane::Variables => DebugPane::Output,
+                    DebugPane::Output => DebugPane::Variables,
+                };
+            }
             KeyCode::Up | KeyCode::Char('k') => self.buffer.vertical(-1, false),
             KeyCode::Down | KeyCode::Char('j') => self.buffer.vertical(1, false),
-            KeyCode::PageUp => run.scroll_rows(-(page as isize), page),
-            KeyCode::PageDown => run.scroll_rows(page as isize, page),
-            KeyCode::Home => run.scroll = if run.tab == Tab::Output { limit } else { 0 },
-            KeyCode::End => run.scroll = if run.tab == Tab::Output { 0 } else { limit },
-            KeyCode::Left => run.left = run.left.saturating_sub(8),
-            KeyCode::Right if run.tab == Tab::Variables => run.pan_right(page),
+            KeyCode::PageUp => run.scroll_rows(run.pane, -(page as isize), page),
+            KeyCode::PageDown => run.scroll_rows(run.pane, page as isize, page),
+            KeyCode::Home => run.scroll_rows(run.pane, -isize::MAX, page),
+            KeyCode::End => run.scroll_rows(run.pane, isize::MAX, page),
+            KeyCode::Left if run.pane == DebugPane::Variables => {
+                run.variables_left = run.variables_left.saturating_sub(8)
+            }
+            KeyCode::Right if run.pane == DebugPane::Variables => run.pan_right(page),
             _ => {}
         }
         true
@@ -630,7 +648,10 @@ impl Editor {
             clipboard: Clipboard::Text(String::new()),
             clipboard_pending: false,
             size: (80, 24),
+            file_dividers: HashMap::new(),
             preferred_shell_rows: None,
+            preferred_output_rows: None,
+            preferred_variables_cols: None,
         }
     }
 
@@ -705,13 +726,38 @@ impl Editor {
                         self.focus_shell(!self.shell_focused());
                         return;
                     }
-                    (KeyModifiers::ALT, KeyCode::Up | KeyCode::Down)
-                        if self.visible_shell().is_some() =>
+                    (mods, KeyCode::Left | KeyCode::Right)
+                        if mods == (KeyModifiers::ALT | KeyModifiers::SHIFT) =>
                     {
-                        let rows = self.shell_height(self.size.1);
-                        let delta = if k.code == KeyCode::Up { 1 } else { -1 };
-                        self.set_shell_height(rows.saturating_add_signed(delta));
-                        return;
+                        let width = usize::from(self.size.0);
+                        let current = self.variables_width(width);
+                        if current > 0 {
+                            let requested = if k.code == KeyCode::Left {
+                                current + 1
+                            } else {
+                                current - 1
+                            };
+                            self.set_variables_width(width, requested);
+                            return;
+                        }
+                    }
+                    (mods, KeyCode::Up | KeyCode::Down) if mods.contains(KeyModifiers::ALT) => {
+                        let pane = if mods == KeyModifiers::ALT && self.visible_shell().is_some() {
+                            Some(ResizablePane::Terminal)
+                        } else if (mods == KeyModifiers::ALT
+                            || mods == (KeyModifiers::ALT | KeyModifiers::SHIFT))
+                            && self.visible_execution().is_some()
+                        {
+                            Some(ResizablePane::Output)
+                        } else {
+                            None
+                        };
+                        if let Some(pane) = pane {
+                            let rows = self.pane_height(pane, self.size.1);
+                            let delta = if k.code == KeyCode::Up { 1 } else { -1 };
+                            self.set_pane_height(pane, rows.saturating_add_signed(delta));
+                            return;
+                        }
                     }
                     _ => {}
                 }
@@ -799,10 +845,6 @@ impl Editor {
             self.focus_shell(false);
         }
         if let Some(run) = &mut self.execution {
-            // A breakpoint can switch to Variables while the output snapshot is being dragged.
-            if image.is_some() && run.tab != Tab::Output {
-                run.show(Tab::Output);
-            }
             run.images.selected = image;
         }
         self.clipboard = Clipboard::Output(text);
@@ -828,36 +870,82 @@ impl Editor {
         true
     }
 
-    pub fn shell_height(&self, window_height: u16) -> usize {
-        shell::pane_height(
-            self.body_rows(window_height).len(),
-            self.preferred_shell_rows,
-        )
+    pub fn variables_width(&self, width: usize) -> usize {
+        if width < 3
+            || !self
+                .visible_execution()
+                .is_some_and(|run| run.kind == Kind::Debug && run.active())
+        {
+            return 0;
+        }
+        Self::fit_variables_width(width, self.preferred_variables_cols.unwrap_or(width / 3))
     }
 
-    pub fn preferred_shell_rows(&self) -> Option<usize> {
-        self.preferred_shell_rows
+    fn fit_variables_width(width: usize, requested: usize) -> usize {
+        // Preserve usable space on either side of the one-column divider.
+        let minimum = 12.min(width / 3);
+        requested.clamp(minimum, width.saturating_sub(1 + minimum))
     }
 
-    pub fn set_shell_height(&mut self, requested: usize) {
-        let body = self.body_rows(self.size.1).len();
-        let rows = shell::pane_height(body, Some(requested));
-        if rows != self.shell_height(self.size.1) {
-            self.set_shell_preference(Some(rows));
+    pub fn set_variables_width(&mut self, width: usize, requested: usize) {
+        let columns = Self::fit_variables_width(width, requested);
+        if columns != self.variables_width(width) {
+            self.preferred_variables_cols = Some(columns);
         }
     }
 
-    pub fn set_shell_preference(&mut self, preferred: Option<usize>) {
-        if self.preferred_shell_rows != preferred {
-            self.preferred_shell_rows = preferred;
-            self.resize(self.size);
+    fn fitted_height(
+        &self,
+        pane: ResizablePane,
+        window_height: u16,
+        preferred: Option<usize>,
+    ) -> usize {
+        let body = self.body_rows(window_height).len();
+        match pane {
+            ResizablePane::Terminal => shell::pane_height(body, preferred),
+            ResizablePane::Output => {
+                let shell = self
+                    .visible_shell()
+                    .map_or(0, |_| shell::pane_height(body, self.preferred_shell_rows));
+                crate::execution::pane_height(body - shell, preferred)
+            }
+        }
+    }
+
+    pub fn pane_height(&self, pane: ResizablePane, window_height: u16) -> usize {
+        self.fitted_height(pane, window_height, self.pane_preference(pane))
+    }
+
+    pub fn pane_preference(&self, pane: ResizablePane) -> Option<usize> {
+        match pane {
+            ResizablePane::Output => self.preferred_output_rows,
+            ResizablePane::Terminal => self.preferred_shell_rows,
+        }
+    }
+
+    pub fn set_pane_height(&mut self, pane: ResizablePane, requested: usize) {
+        let rows = self.fitted_height(pane, self.size.1, Some(requested));
+        if rows != self.pane_height(pane, self.size.1) {
+            self.set_pane_preference(pane, Some(rows));
+        }
+    }
+
+    pub fn set_pane_preference(&mut self, pane: ResizablePane, preferred: Option<usize>) {
+        match pane {
+            ResizablePane::Output => self.preferred_output_rows = preferred,
+            ResizablePane::Terminal if self.preferred_shell_rows != preferred => {
+                self.preferred_shell_rows = preferred;
+                self.resize(self.size);
+            }
+            ResizablePane::Terminal => {}
         }
     }
 
     fn shell_content_size(&self) -> (u16, u16) {
         (
             self.size.0,
-            self.shell_height(self.size.1).saturating_sub(1) as u16,
+            self.pane_height(ResizablePane::Terminal, self.size.1)
+                .saturating_sub(1) as u16,
         )
     }
 

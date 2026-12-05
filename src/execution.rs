@@ -39,8 +39,11 @@ impl Kind {
     }
 }
 
-pub fn pane_height(body: usize) -> usize {
-    (body / 2).clamp(3, 12).min(body.saturating_sub(1))
+pub fn pane_height(body: usize, preferred: Option<usize>) -> usize {
+    let maximum = body.saturating_sub(1);
+    preferred
+        .unwrap_or_else(|| (body / 2).clamp(3, 12))
+        .clamp(2.min(maximum), maximum)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -414,8 +417,8 @@ impl Drop for Worker {
     }
 }
 
-#[derive(PartialEq, Eq)]
-pub enum Tab {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DebugPane {
     Output,
     Variables,
 }
@@ -427,10 +430,11 @@ pub struct Execution {
     // A mouse selection can keep this history while the worker appends new lines.
     pub output: Arc<OutputHistory>,
     pub images: OutputImages,
-    pub tab: Tab,
+    pub pane: DebugPane,
     pub focused: bool, // Receives editor-side keys while the result pane has focus.
-    pub scroll: usize, // output counts from the bottom, variables from the top
-    pub left: usize,
+    pub output_scroll: usize, // rows above the live tail
+    pub variables_scroll: usize,
+    pub variables_left: usize,
     worker: Option<Worker>,
 }
 
@@ -479,10 +483,11 @@ impl Execution {
             state: State::Running,
             output: Arc::new(OutputHistory::new(80)),
             images: OutputImages::default(),
-            tab: Tab::Output,
+            pane: DebugPane::Output,
             focused: true,
-            scroll: 0,
-            left: 0,
+            output_scroll: 0,
+            variables_scroll: 0,
+            variables_left: 0,
             worker: Some(Worker {
                 external,
                 cancel,
@@ -502,7 +507,7 @@ impl Execution {
         if let Some(w) = &self.worker {
             w.stop();
             self.state = State::Stopping;
-            self.show(Tab::Output);
+            self.pane = DebugPane::Output;
         }
     }
 
@@ -514,7 +519,7 @@ impl Execution {
                 .is_some_and(|w| w.commands.send(Control::Resume(cmd)).is_ok())
         {
             self.state = State::Running;
-            self.show(Tab::Output);
+            self.pane = DebugPane::Output;
         }
     }
 
@@ -544,98 +549,73 @@ impl Execution {
     fn line(&mut self, line: String) {
         let output = Arc::make_mut(&mut self.output);
         let added = output.push(line);
-        if self.tab == Tab::Output && self.scroll > 0 {
-            self.scroll = (self.scroll + added).min(output.rows - 1);
+        if self.output_scroll > 0 {
+            self.output_scroll = (self.output_scroll + added).min(output.rows - 1);
         }
     }
 
     pub fn resize_output(&mut self, width: usize) {
         let width = width.max(1);
         if self.output.width != width {
-            let offset = if self.tab == Tab::Output {
-                self.scroll
-            } else {
-                0
-            };
-            let scroll = Arc::make_mut(&mut self.output).reflow(width, offset);
-            if self.tab == Tab::Output {
-                self.scroll = scroll;
-            }
+            self.output_scroll = Arc::make_mut(&mut self.output).reflow(width, self.output_scroll);
         }
     }
 
-    pub fn show(&mut self, tab: Tab) {
-        if tab != self.tab {
-            self.images.selected = None;
-        }
-        self.tab = tab;
-        self.scroll = 0;
-        self.left = 0;
-    }
-
-    pub fn toggle_tab(&mut self) {
-        if matches!(self.state, State::Paused(_)) {
-            self.show(if self.tab == Tab::Output {
-                Tab::Variables
-            } else {
-                Tab::Output
-            });
+    pub fn variables(&self) -> &[String] {
+        match &self.state {
+            State::Paused(pause) => &pause.inspector,
+            _ => &[],
         }
     }
 
-    pub fn rows(&self) -> usize {
-        match (&self.tab, &self.state) {
-            (Tab::Variables, State::Paused(p)) => p.inspector.len(),
-            _ => self.output.rows,
-        }
-    }
-
-    pub fn row(&self, index: usize) -> Option<&str> {
-        match (&self.tab, &self.state) {
-            (Tab::Variables, State::Paused(p)) => p.inspector.get(index).map(String::as_str),
-            _ => self
+    pub fn first_row(&self, pane: DebugPane, visible: usize) -> usize {
+        match pane {
+            DebugPane::Output => self
                 .output
-                .segment(index)
-                .map(|(line, span)| &self.output[line][span]),
+                .rows
+                .saturating_sub(visible)
+                .saturating_sub(self.output_scroll),
+            DebugPane::Variables => self
+                .variables_scroll
+                .min(self.variables().len().saturating_sub(visible)),
         }
     }
 
-    pub fn first_row(&self, count: usize) -> usize {
-        let last = self.rows().saturating_sub(count);
-        match self.tab {
-            Tab::Output => last.saturating_sub(self.scroll),
-            Tab::Variables => self.scroll.min(last),
-        }
-    }
-
-    pub fn scroll_rows(&mut self, delta: isize, visible: usize) {
-        let last = self.rows().saturating_sub(visible);
-        let offset = match self.tab {
-            Tab::Output => -delta,
-            Tab::Variables => delta,
+    pub fn scroll_rows(&mut self, pane: DebugPane, delta: isize, visible: usize) {
+        let (last, offset, direction) = match pane {
+            DebugPane::Output => (
+                self.output.rows.saturating_sub(visible),
+                &mut self.output_scroll,
+                -delta,
+            ),
+            DebugPane::Variables => (
+                self.variables().len().saturating_sub(visible),
+                &mut self.variables_scroll,
+                delta,
+            ),
         };
-        self.scroll = self
-            .scroll
+        *offset = (*offset)
             .min(last)
-            .saturating_add_signed(offset)
+            .saturating_add_signed(direction)
             .min(last);
     }
 
     pub fn pan_right(&mut self, count: usize) {
-        let first = self.first_row(count);
-        let width = (first..first + count)
-            .filter_map(|i| self.row(i))
-            .map(display_width)
+        let first = self.first_row(DebugPane::Variables, count);
+        let width = self
+            .variables()
+            .iter()
+            .skip(first)
+            .take(count)
+            .map(|s| display_width(s))
             .max()
             .unwrap_or(0);
-        self.left = (self.left + 8).min(width.saturating_sub(1));
+        self.variables_left = (self.variables_left + 8).min(width.saturating_sub(1));
     }
 
     fn finish(&mut self, state: State, summary: Option<&str>) {
         self.state = state;
-        if self.tab != Tab::Output {
-            self.show(Tab::Output);
-        }
+        self.pane = DebugPane::Output;
         if let Some(summary) = summary {
             for line in summary.split('\n') {
                 self.line(clipped(line));
@@ -664,7 +644,9 @@ impl Execution {
                 }
                 Ok(Notice::Pause(p)) if !matches!(self.state, State::Stopping) => {
                     self.state = State::Paused(p);
-                    self.show(Tab::Variables);
+                    self.pane = DebugPane::Variables;
+                    self.variables_scroll = 0;
+                    self.variables_left = 0;
                 }
                 Ok(Notice::Pause(_)) => {}
                 Ok(Notice::End(state, summary)) => self.finish(state, summary.as_deref()),

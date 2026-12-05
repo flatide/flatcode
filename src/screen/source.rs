@@ -11,7 +11,11 @@ use std::io::{self, Write};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
+const MIN_PANE_WIDTH: usize = 12;
+
 pub(super) struct SourceLayout {
+    minimum: usize,
+    spare: usize,
     pub rows: Range<usize>,
     panes: Vec<SourcePane>,
     focused: usize,
@@ -33,7 +37,6 @@ impl SourceLayout {
         let mirror = !editor.file_panes && side.is_some() && width >= 3;
         let (count, focused) = if editor.file_panes {
             // Keep visible files stationary when clicked; slide only to reveal an offscreen tab.
-            const MIN_PANE_WIDTH: usize = 12;
             let capacity = ((width + 1) / (MIN_PANE_WIDTH + 1)).max(1);
             let count = capacity.min(editor.tabs().len());
             let first = (active + 1).saturating_sub(count);
@@ -46,6 +49,12 @@ impl SourceLayout {
             (1, 0)
         };
         let available = width - (count - 1);
+        let minimum = MIN_PANE_WIDTH.min(available / count);
+        let spare = available - minimum * count;
+        let edge = |boundary| {
+            let (n, d) = editor.divider_ratio(count, boundary);
+            minimum * boundary + spare * n / d
+        };
         let panes = (0..count)
             .map(|i| {
                 let tab = if editor.file_panes {
@@ -63,8 +72,8 @@ impl SourceLayout {
                 } else {
                     buffer.split_side().unwrap_or(Side::Left)
                 };
-                let start = i * available / count;
-                let width = (i + 1) * available / count - start;
+                let start = edge(i);
+                let width = edge(i + 1) - start;
                 let digits = buffer.rows().to_string().len();
                 SourcePane {
                     tab,
@@ -76,6 +85,8 @@ impl SourceLayout {
             })
             .collect();
         Self {
+            minimum,
+            spare,
             rows,
             panes,
             focused,
@@ -91,6 +102,45 @@ impl SourceLayout {
             .iter()
             .copied()
             .find(|pane| (pane.x..pane.x + pane.width).contains(&usize::from(x)))
+    }
+
+    pub fn divider_at(&self, x: u16) -> Option<usize> {
+        self.panes
+            .iter()
+            .position(|pane| pane.x == usize::from(x) + 1)
+    }
+
+    pub fn keyboard_divider(&self) -> Option<usize> {
+        (self.panes.len() > 1).then(|| (self.focused + 1).min(self.panes.len() - 1))
+    }
+
+    pub fn divider_column(&self, boundary: usize) -> usize {
+        self.panes[boundary].x - 1
+    }
+
+    pub fn count(&self) -> usize {
+        self.panes.len()
+    }
+
+    pub fn move_divider(&self, editor: &mut Editor, boundary: usize, column: usize) {
+        let count = self.count();
+        if self.spare == 0 {
+            return;
+        }
+        let base = boundary * self.minimum + boundary - 1;
+        let requested = column.saturating_sub(base);
+        let previous = editor.divider_ratio(count, boundary - 1);
+        let next = editor.divider_ratio(count, boundary + 1);
+        // At a shared pixel, use the neighbor's exact fraction so dividers stay
+        // ordered when the terminal grows again.
+        let ratio = if requested <= self.spare * previous.0 / previous.1 {
+            previous
+        } else if requested >= self.spare * next.0 / next.1 {
+            next
+        } else {
+            (requested, self.spare)
+        };
+        editor.set_divider_ratio(count, boundary, ratio);
     }
 
     pub fn follow(&self, buffer: &mut Buffer) {

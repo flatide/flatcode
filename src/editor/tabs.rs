@@ -19,6 +19,28 @@ impl Editor {
         &mut self.tabs[index].buffer
     }
 
+    // Store each divider as a fraction of the columns left after reserving pane minima.
+    // Multi-file layouts remember the divider positions for each visible pane count.
+    pub fn divider_ratio(&self, count: usize, boundary: usize) -> (usize, usize) {
+        if boundary == 0 || boundary == count {
+            return (boundary, count);
+        }
+        let preferred = if self.file_panes {
+            self.file_dividers.get(&(count, boundary)).copied()
+        } else {
+            self.mirror_divider
+        };
+        preferred.unwrap_or((boundary, count))
+    }
+
+    pub fn set_divider_ratio(&mut self, count: usize, boundary: usize, ratio: (usize, usize)) {
+        if self.file_panes {
+            self.file_dividers.insert((count, boundary), ratio);
+        } else {
+            self.mirror_divider = Some(ratio);
+        }
+    }
+
     pub(super) fn set_current_split(&mut self, open: bool) {
         if !self.file_panes && open == self.buffer.split_side().is_some() {
             return;

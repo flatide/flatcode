@@ -56,7 +56,9 @@ After a run, Esc edits with Output visible    Alt+O switches focus    F12 closes
 Ctrl+F7 run / Ctrl+F8 debug with options and arguments   Up/Down recall history
 Tab selects --show-shell, --result-only and -p JSON   Space toggles a checkbox
 Ctrl+T open / hide terminal    Ctrl+G switch input between editor and terminal
-Alt+Up/Down or drag the terminal title to resize    Drag shell output to copy
+Drag the Output or Terminal title to resize    Drag output text to copy
+Alt+Up/Down resize Terminal (or Output alone)    Alt+Shift+Up/Down resize Output
+Drag a vertical divider to resize split files, views or Variables (Alt+Shift+Left/Right)
 Mouse wheel scrolls the pane under the pointer
 In Output, Ctrl+click an image path or drag it and press Enter (m for a new window)
 In the editor, click to move the caret and drag or Shift+click to select

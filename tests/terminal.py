@@ -580,27 +580,25 @@ def debug_session(binary, directory):
         t.left("drag", 7, 1)
         t.send("\x03")  # copy the source during a drag at a breakpoint
         t.expect_clipboard("x=4")
-        t.expect("Debug paused | Variables")
+        t.expect("Debug paused | Output")
         t.left("up", 7, 1)
         t.send("\x03")  # the source selection is still active after release
         t.expect_clipboard("x=4")
-        t.expect("Debug paused | Variables")
+        t.expect("Debug paused | Output")
         t.left("down", 7, 6)
         t.left("up", 7, 6)
         t.expect("Ln 6  Col 4")
-        t.left("down", 7, 18)  # clicking the variables pane leaves the source caret in place
-        t.left("up", 7, 18)
+        t.left("down", 80, 5)  # clicking the variables pane leaves the source caret in place
+        t.left("up", 80, 5)
         t.send("\x1b[20~")  # F9, set a breakpoint while paused
         t.expect("6* ")
         t.send("c")
         t.expect("6*>")
         t.expect("line 6:1 (breakpoint)")
         t.send("\x1b[23~")  # F11, step into
-        t.expect("line 3:5 (step)")
-        t.expect("n = 4")
+        assert b"n = 4" in t.expect("line 3:5 (step)")
         t.send("\x1b[21~")  # F10, step over
-        t.expect("line 4:5 (step)")
-        t.expect("doubled = 8")
+        assert b"doubled = 8" in t.expect("line 4:5 (step)")
         t.send("o")
         t.expect("line 7:1 (step)")
         t.send("\t")
@@ -655,7 +653,7 @@ def argument_history_sessions(binary, directory):
         t.expect("Unclosed quote or trailing backslash")
         t.expect('Run args: "incomplete')
         t.send("\x1b")
-        t.expect("Debug paused | Variables")
+        t.expect("Debug paused | Output")
         t.send("\x1b[19~")  # unmodified F8 continues the same session and arguments
         t.expect("passed 7 --input|검사 결과.png||one two|$HOME|*|extra")
         t.expect("Debug session finished")
@@ -780,7 +778,7 @@ def runtime_option_sessions(binary, directory):
         t.send("\r")
         t.expect("too large to represent")
         t.send("\x1b")
-        t.expect("Debug paused | Variables")
+        t.expect("Debug paused | Output")
         t.send("\x1b[19~")
         t.expect("Debug finished | Output")
         frame = t.expect(result)
@@ -842,9 +840,9 @@ def output_selection_session(binary, directory):
         t.expect("Output selection copied")
 
         t.left("down", 1, 12)  # header
-        t.left("up", 6, 13)
-        t.left("down", 1, 13)
-        t.left("up", 1, 13)  # plain click
+        t.left("up", 6, 13)  # release resizes the header down one row
+        t.left("down", 1, 14)
+        t.left("up", 1, 14)  # plain click on the first output row
         assert b"\x1b]52;" not in t.expect("Esc Edit")
         t.send("\x1b")
         frame = t.expect("F1 Help").rsplit(b"\x1b[?25l", 1)[-1]
@@ -912,12 +910,10 @@ def debug_output_selection_session(binary, directory):
         assert b"\x1b[7mold-frame" in t.expect("Release to copy")
         t.left("up", 9, 13)
         t.expect_clipboard("old-frame")
-        t.expect("Debug paused | Variables")
+        t.expect("Debug paused | Output")
         t.expect("Output selection copied")
 
-        t.send("\t")
-        t.expect("Debug paused | Output")
-        t.expect("s Into")
+        # Output is selectable even with scroll focus on Variables.
         t.left("down", 1, 22)
         t.left("drag", 4, 22)
         t.expect("\x1b[7m1010")
@@ -1115,7 +1111,7 @@ def debug_shell_focus_session(binary, directory):
         t.expect("line 2:1 (step)")
         t.send("\x14")  # open the terminal while inspecting variables
         frame = shell_frame()
-        assert b"Debug paused | Variables" in frame and b"value = 42" in frame
+        assert b"Debug paused | Output" in frame and b"value = 42" in frame
 
         t.send("\x07c")  # focus the debugger and continue
         t.expect("waiting-for-shell")
@@ -1125,9 +1121,9 @@ def debug_shell_focus_session(binary, directory):
         frame = shell_frame()
         assert b"Debug running | Output" in frame and b"waiting-for-shell" in frame
         t.send("touch debug-shell-ready\r")
-        t.expect("Debug paused | Variables")
-        frame = t.expect("Shell focused")
-        assert b"line 6:1 (debug)" in frame and b"value = 42" in frame
+        before = t.expect("line 6:1 (debug)")
+        assert b"value = 42" in before and b"Debug paused | Output" in before
+        t.expect("Shell focused")
 
         t.send("\x07\t")  # choose Output, then return keyboard focus to the shell
         t.expect("Debug paused | Output")
@@ -1300,6 +1296,51 @@ def shell_focus_session(binary, directory):
         t.expect("Shell focused")
         t.send("exit\r")
         t.expect("Terminal closed")
+        t.send("\x11")
+        t.exited()
+
+
+def output_resize_session(binary, directory):
+    script = directory / "resize-output.tee"
+    script.write_text('x = 40 + 2\nPRINT(x)')
+    with Terminal(binary, directory, "--standard", script.name, env=SHELL_ENV) as t:
+        def header(row, title):
+            t.expect(f"\x1b[{row};1H\x1b[0m\x1b[2K\x1b[7m{title}")
+
+        t.expect("F1 Help")
+        t.send("\x1b[18~")
+        header(12, "Run finished | Output")
+        t.left("down", 3, 12)
+        t.left("drag", 3, 8)
+        header(8, "Run finished | Output")
+        t.send("\x1b")  # cancel the drag and keep Output open
+        header(12, "Run finished | Output")
+        t.left("up", 3, 8)
+        t.send("\x1b[1;3A")
+        header(11, "Run finished | Output")
+        t.left("down", 3, 11)
+        t.left("up", 3, 17)
+        header(17, "Run finished | Output")
+
+        t.send("\x1b[19~")  # the next session inherits the six-row preference
+        header(17, "Debug paused | Output")
+        t.send("\x14")
+        header(6, "Debug paused | Output")
+        header(12, "Terminal")
+        t.expect("Shell focused")
+        t.send("\x1b[1;4A")  # Alt+Shift+Up targets Output even from the shell
+        header(5, "Debug paused | Output")
+        header(12, "Terminal")
+        t.left("down", 3, 5)
+        t.left("up", 3, 24)  # clamp to the title and one line of output
+        header(10, "Debug paused | Output")
+        header(12, "Terminal")
+        t.expect("Shell focused")
+        t.send("\x07c")
+        header(10, "Debug finished | Output")
+        t.expect("Debug session finished")
+        t.send("\x14")
+        header(21, "Debug finished | Output")
         t.send("\x11")
         t.exited()
 
@@ -1957,8 +1998,7 @@ def external_runtime_session(binary, directory, runtime):
         t.send("\x1b[19~")
         t.expect("line 2:1 (entry)")
         t.send("\x1b[21~")  # step over the imported function
-        t.expect("line 3:1 (step)")
-        t.expect("x = 42")
+        assert b"x = 42" in t.expect("line 3:1 (step)")
         t.send("\x1b[B\x1b[20~c")  # set a live breakpoint on line 4, then continue
         t.expect("line 4:1 (breakpoint)")
         t.send("c")
@@ -2054,6 +2094,7 @@ if __name__ == "__main__":
         shell_session(binary, Path(temp))
         debug_shell_focus_session(binary, Path(temp))
         shell_focus_session(binary, Path(temp))
+        output_resize_session(binary, Path(temp))
         shell_resize_session(binary, Path(temp))
         shell_wrap_session(binary, Path(temp))
         shell_application_session(binary, Path(temp))
@@ -2064,4 +2105,4 @@ if __name__ == "__main__":
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 38 terminal sessions passed.")
+    print("All 39 terminal sessions passed.")
