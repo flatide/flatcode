@@ -37,6 +37,7 @@ const HELP: &[&str] = &[
     ),
     "Ctrl+O Browse files (Tab marks files)   Ctrl+S Save   F6 Save as   Ctrl+Q Quit",
     "Alt+Left/Right Tabs   Ctrl+N New   Ctrl+W Close   F2 Standard / vi   F4 Format",
+    "Alt+N Show/hide line numbers   Alt+W Wrap/unwrap editor lines",
     "Ctrl+F Find   F3/Shift+F3 Next/prev   F5 Replace all   Ctrl+K Check syntax",
     "Ctrl+P Split files   Ctrl+\\ Split current   Ctrl+L Next pane   Ctrl+D Diff",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
@@ -400,7 +401,7 @@ fn completion_menu(
     out: &mut impl Write,
     c: &Completion,
     cursor: (usize, usize),
-    pane: SourcePane,
+    pane: &SourcePane,
     rows: &Range<usize>,
 ) -> io::Result<()> {
     let (col, row) = cursor;
@@ -850,6 +851,9 @@ impl View {
         } else {
             panes.source.rows.len()
         };
+        e.buffer
+            .view
+            .set_wrap_width(panes.source.active().wrap_width());
         e.handle(event, page.max(1), crate::clipboard::read);
         if previous == source_view(e)
             && !source_was_hidden
@@ -1124,13 +1128,9 @@ impl View {
                 return false;
             }
             let buffer = e.tab_buffer_mut(pane.tab);
-            let last = buffer.rows().saturating_sub(source.len());
-            let view = buffer.view_on_mut(pane.side);
-            let top = view.viewport.top.saturating_add_signed(delta).min(last);
-            if view.viewport.top == top {
+            if !pane.scroll(buffer, delta, source.len()) {
                 return false;
             }
-            view.viewport.top = top;
             if let Some(MouseDrag::Source { anchor, .. }) = self.drag {
                 let pointer = (mouse.row, mouse.column);
                 let at = pane.offset(&e.buffer, pointer, source);
@@ -1232,7 +1232,7 @@ impl View {
         let b = &e.buffer;
         let row = b.row();
         let col = b.column();
-        let source_cursor = active.cursor(&b.view, row, col, &panes.source.rows);
+        let source_cursor = active.cursor(b, col, &panes.source.rows);
         let mut props_caret = None;
         queue!(out, Hide)?;
         if panes.source.rows.start > 0 {

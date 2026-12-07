@@ -67,6 +67,7 @@ Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
 Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
+Alt+N toggle line numbers (default on)    Alt+W toggle editor line wrap (default off)
 Ctrl+P split files / return to tabs    Ctrl+\\ split current file    Ctrl+L next pane
 Ctrl+D compare files side by side    n/N next/previous change    Esc return"
 );

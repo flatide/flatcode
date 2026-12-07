@@ -58,8 +58,8 @@ impl Editor {
                 match mouse.kind {
                     MouseEventKind::ScrollUp => diff.scroll(-3, page),
                     MouseEventKind::ScrollDown => diff.scroll(3, page),
-                    MouseEventKind::ScrollLeft => diff.pan(-4, self.size.0),
-                    MouseEventKind::ScrollRight => diff.pan(4, self.size.0),
+                    MouseEventKind::ScrollLeft => diff.pan(-4, self.size.0, self.show_line_numbers),
+                    MouseEventKind::ScrollRight => diff.pan(4, self.size.0, self.show_line_numbers),
                     _ => {}
                 }
                 return;
@@ -94,8 +94,8 @@ impl Editor {
             KeyCode::PageDown => diff.scroll(page as isize, page),
             KeyCode::Home => diff.move_to(0, page),
             KeyCode::End => diff.move_to(diff.rows.len(), page),
-            KeyCode::Left | KeyCode::Char('h') => diff.pan(-4, self.size.0),
-            KeyCode::Right | KeyCode::Char('l') => diff.pan(4, self.size.0),
+            KeyCode::Left | KeyCode::Char('h') => diff.pan(-4, self.size.0, self.show_line_numbers),
+            KeyCode::Right | KeyCode::Char('l') => diff.pan(4, self.size.0, self.show_line_numbers),
             _ => {}
         }
     }

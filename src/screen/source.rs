@@ -1,5 +1,5 @@
 use super::{clear_row, draw_tab, glyph, CellPosition};
-use crate::buffer::{cell_width, Buffer, BufferView, Side};
+use crate::buffer::{cell_width, Buffer, Side, WrappedLines};
 use crate::editor::{Document, Editor};
 use crate::execution::{Execution, State};
 use crossterm::cursor::MoveTo;
@@ -9,6 +9,7 @@ use crossterm::style::{
 };
 use std::io::{self, Write};
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 const MIN_PANE_WIDTH: usize = 12;
@@ -21,13 +22,13 @@ pub(super) struct SourceLayout {
     focused: usize,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct SourcePane {
     pub tab: usize,
     pub side: Side,
     pub x: usize,
     pub width: usize,
     gutter: usize,
+    wrapped: Option<Rc<WrappedLines>>,
 }
 
 impl SourceLayout {
@@ -62,7 +63,8 @@ impl SourceLayout {
                 } else {
                     active
                 };
-                let buffer = &editor.tabs()[tab].buffer;
+                let document = &editor.tabs()[tab];
+                let buffer = &document.buffer;
                 let side = if mirror {
                     if i == 0 {
                         Side::Left
@@ -74,13 +76,32 @@ impl SourceLayout {
                 };
                 let start = edge(i);
                 let width = edge(i + 1) - start;
-                let digits = buffer.rows().to_string().len();
+                let gutter = if editor.show_line_numbers {
+                    let digits = buffer.rows().to_string().len();
+                    if width >= digits + 8 {
+                        digits + 2
+                    } else {
+                        0
+                    }
+                } else if width > 2
+                    && (!buffer.breakpoints.is_empty()
+                        || document
+                            .execution_for_source()
+                            .and_then(Execution::entry_location)
+                            .is_some())
+                {
+                    2
+                } else {
+                    0
+                };
                 SourcePane {
                     tab,
                     side,
                     x: start + i,
                     width,
-                    gutter: if width >= digits + 8 { digits + 2 } else { 0 },
+                    gutter,
+                    wrapped: (editor.wrap_source && width > gutter)
+                        .then(|| buffer.wrapped_lines(width - gutter)),
                 }
             })
             .collect();
@@ -93,14 +114,13 @@ impl SourceLayout {
         }
     }
 
-    pub fn active(&self) -> SourcePane {
-        self.panes[self.focused]
+    pub fn active(&self) -> &SourcePane {
+        &self.panes[self.focused]
     }
 
-    pub fn hit(&self, x: u16) -> Option<SourcePane> {
+    pub fn hit(&self, x: u16) -> Option<&SourcePane> {
         self.panes
             .iter()
-            .copied()
             .find(|pane| (pane.x..pane.x + pane.width).contains(&usize::from(x)))
     }
 
@@ -154,6 +174,20 @@ impl SourceLayout {
         let row = buffer.row();
         let col = buffer.column();
         let available = pane.width - pane.gutter;
+        if let Some(lines) = &pane.wrapped {
+            let caret = lines.index(cursor);
+            let top = pane.top(buffer);
+            let top = if buffer.view.viewport.cursor_when_scrolled == Some(cursor) {
+                top.min(lines.len().saturating_sub(height))
+            } else {
+                buffer.view.viewport.cursor_when_scrolled = None;
+                top.min(caret).max((caret + 1).saturating_sub(height))
+            };
+            pane.set_top(buffer, top);
+            buffer.view.viewport.left = 0;
+            return;
+        }
+        buffer.view.viewport.wrap_offset = 0;
         let caret_width = buffer
             .line(row)
             .get(cursor - buffer.start(row)..)
@@ -212,63 +246,115 @@ impl SourcePane {
         Ok(())
     }
 
+    pub fn wrap_width(&self) -> Option<usize> {
+        self.wrapped.as_ref().map(|_| self.width - self.gutter)
+    }
+
+    fn top(&self, buffer: &Buffer) -> usize {
+        let viewport = &buffer.view_on(self.side).viewport;
+        let row = viewport.top.min(buffer.rows() - 1);
+        self.wrapped.as_ref().map_or(row, |lines| {
+            lines.index((buffer.start(row) + viewport.wrap_offset).min(buffer.end(row)))
+        })
+    }
+
+    fn set_top(&self, buffer: &mut Buffer, top: usize) {
+        let (row, offset) = self.wrapped.as_ref().map_or((top, 0), |lines| {
+            let line = lines.line(top);
+            (line.row, line.start - buffer.start(line.row))
+        });
+        let viewport = &mut buffer.view_on_mut(self.side).viewport;
+        viewport.top = row;
+        viewport.wrap_offset = offset;
+    }
+
+    pub fn scroll(&self, buffer: &mut Buffer, delta: isize, height: usize) -> bool {
+        let count = self
+            .wrapped
+            .as_ref()
+            .map_or(buffer.rows(), |lines| lines.len());
+        let top = self.top(buffer);
+        let next = top
+            .saturating_add_signed(delta)
+            .min(count.saturating_sub(height.max(1)));
+        if next == top {
+            return false;
+        }
+        self.set_top(buffer, next);
+        true
+    }
+
     pub fn cursor(
         &self,
-        view: &BufferView,
-        row: usize,
+        buffer: &Buffer,
         column: usize,
         rows: &Range<usize>,
     ) -> Option<(usize, usize)> {
-        let y = row.checked_sub(view.viewport.top)?;
-        let col = column.checked_sub(view.viewport.left)?;
-        (y < rows.len() && col < self.width - self.gutter)
-            .then_some((self.x + self.gutter + col, rows.start + y))
+        let (row, x) = if let Some(lines) = &self.wrapped {
+            let row = lines.index(buffer.cursor());
+            // At an exactly full line end, keep the insertion caret inside this pane.
+            (
+                row,
+                (column - lines.line(row).column).min(self.width - self.gutter - 1),
+            )
+        } else {
+            (buffer.row(), column.checked_sub(buffer.view.viewport.left)?)
+        };
+        let y = row.checked_sub(self.top(buffer))?;
+        (y < rows.len() && x < self.width - self.gutter)
+            .then_some((self.x + self.gutter + x, rows.start + y))
     }
 
     pub fn offset(&self, buffer: &Buffer, cell: CellPosition, rows: &Range<usize>) -> usize {
-        let viewport = &buffer.view_on(self.side).viewport;
-        let row = viewport.top
+        let row = self.top(buffer)
             + usize::from(cell.0)
                 .saturating_sub(rows.start)
                 .min(rows.len().saturating_sub(1));
-        if row >= buffer.rows() {
-            return buffer.text().len();
-        }
         let col = usize::from(cell.1)
             .saturating_sub(self.x)
             .min(self.width.saturating_sub(1));
+        if let Some(lines) = &self.wrapped {
+            if row >= lines.len() {
+                return buffer.text().len();
+            }
+            return lines.offset(buffer, row, col.saturating_sub(self.gutter));
+        }
+        if row >= buffer.rows() {
+            return buffer.text().len();
+        }
         if col < self.gutter {
             buffer.start(row)
         } else {
-            buffer.offset_at_column(row, viewport.left + col - self.gutter)
+            buffer.offset_at_column(
+                row,
+                buffer.view_on(self.side).viewport.left + col - self.gutter,
+            )
         }
     }
 
-    fn draw_row(
+    fn draw_gutter(
         &self,
         out: &mut impl Write,
         e: &Document,
-        y: usize,
+        row: usize,
+        continuation: bool,
         colors: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Color>> {
         let b = &e.buffer;
-        let view = b.view_on(self.side);
-        let row = view.viewport.top + y;
-        if row >= b.rows() {
-            return Ok(());
-        }
         let run = e.execution_for_source();
         let marked = run
             .and_then(Execution::entry_location)
             .is_some_and(|p| p.line as usize == row + 1);
         let failed = marked && run.is_some_and(|r| matches!(r.state, State::Failed(_)));
-        if self.gutter > 0 {
+        if continuation {
+            write!(out, "{:width$}", "", width = self.gutter)?;
+        } else if self.gutter > 0 {
             if colors {
                 queue!(
                     out,
                     SetForegroundColor(if e.syntax.is_none() {
                         Color::White
-                    } else if b.row_at(view.cursor()) == row {
+                    } else if b.row_at(b.view_on(self.side).cursor()) == row {
                         Color::Cyan
                     } else {
                         Color::DarkGrey
@@ -290,31 +376,45 @@ impl SourcePane {
             if marked {
                 queue!(out, SetAttribute(Attribute::Reverse))?;
             }
-            write!(
-                out,
-                "{:>digits$}{bp}{pointer}",
-                row + 1,
-                digits = self.gutter - 2
-            )?;
+            if self.gutter > 2 {
+                write!(out, "{:>digits$}", row + 1, digits = self.gutter - 2)?;
+            }
+            write!(out, "{bp}{pointer}")?;
             queue!(out, SetAttribute(Attribute::Reset))?;
         }
-        let background = (colors && e.syntax.is_some() && marked).then_some(if failed {
-            Color::DarkRed
-        } else {
-            Color::DarkBlue
-        });
-        self.code_line(out, e, row, colors, background)
+        Ok(
+            (colors && e.syntax.is_some() && marked).then_some(if failed {
+                Color::DarkRed
+            } else {
+                Color::DarkBlue
+            }),
+        )
     }
 
-    fn code_line(
+    fn draw_row(
         &self,
         out: &mut impl Write,
         e: &Document,
-        row: usize,
+        y: usize,
         colors: bool,
-        background: Option<Color>,
     ) -> io::Result<()> {
-        let start = e.buffer.start(row);
+        let b = &e.buffer;
+        let view = b.view_on(self.side);
+        let index = self.top(b) + y;
+        let (row, bytes, column, left) = if let Some(lines) = &self.wrapped {
+            if index >= lines.len() {
+                return Ok(());
+            }
+            let line = lines.line(index);
+            (line.row, lines.bytes(b, index), line.column, line.column)
+        } else {
+            if index >= b.rows() {
+                return Ok(());
+            }
+            (index, b.start(index)..b.end(index), 0, view.viewport.left)
+        };
+        let background = self.draw_gutter(out, e, row, bytes.start != b.start(row), colors)?;
+        let start = bytes.start;
         let spans = e
             .syntax
             .as_ref()
@@ -326,21 +426,20 @@ impl SourcePane {
             Color::Reset
         };
         let mut token = spans.partition_point(|t| t.piece.end <= start);
-        let view = e.buffer.view_on(self.side);
         let selection = view.selection(&e.buffer).or_else(|| e.found.clone());
         let mut previous = (Color::Reset, false);
-        let right = view.viewport.left + (self.width - self.gutter);
-        let mut col = 0;
+        let right = left + (self.width - self.gutter);
+        let mut col = column;
         if let Some(bg) = background {
             queue!(out, SetBackgroundColor(bg))?;
         }
-        for (byte, g) in e.buffer.line(row).grapheme_indices(true) {
+        for (byte, g) in b.text()[bytes.clone()].grapheme_indices(true) {
             if col >= right {
                 break;
             }
             let size = cell_width(g, col);
             let next = col + size;
-            let visible = next.min(right).saturating_sub(col.max(view.viewport.left));
+            let visible = next.min(right).saturating_sub(col.max(left));
             if visible > 0 {
                 let at = start + byte;
                 while spans.get(token).is_some_and(|t| t.piece.end <= at) {
@@ -366,7 +465,8 @@ impl SourcePane {
             }
             col = next;
         }
-        if col >= view.viewport.left
+        if bytes.end == b.end(row)
+            && col >= left
             && col < right
             && selection.is_some_and(|r| r.contains(&e.buffer.end(row)))
         {

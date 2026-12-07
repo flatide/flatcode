@@ -267,18 +267,20 @@ impl Diff {
         self.move_to(self.cursor.saturating_add_signed(delta), page);
     }
 
-    pub fn gutter(&self, width: usize) -> usize {
+    pub fn gutter(&self, width: usize, show_line_numbers: bool) -> usize {
         let digits = self.rows.len().max(1).ilog10() as usize + 1;
-        if width >= digits + 4 {
+        if show_line_numbers && width >= digits + 4 {
             digits + 3
         } else {
             width.min(1)
         }
     }
 
-    pub fn pan(&mut self, delta: isize, width: u16) {
+    pub fn pan(&mut self, delta: isize, width: u16, show_line_numbers: bool) {
         let pane = usize::from(width.saturating_sub(1)) / 2;
-        let content = pane.saturating_sub(self.gutter(pane)).max(1);
+        let content = pane
+            .saturating_sub(self.gutter(pane, show_line_numbers))
+            .max(1);
         self.column = self
             .column
             .saturating_add_signed(delta)

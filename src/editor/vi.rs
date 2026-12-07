@@ -157,6 +157,18 @@ impl Editor {
         if old.vi_command() {
             let count = self.vi.prefix.count();
             let bare = self.vi.prefix.keys.is_empty();
+            if bare
+                && self.buffer.view.wraps()
+                && key.modifiers.is_empty()
+                && matches!(key.code, KeyCode::Up | KeyCode::Down)
+            {
+                let n = count.unwrap_or(1).min(isize::MAX as usize) as isize;
+                let delta = if key.code == KeyCode::Up { -n } else { n };
+                self.buffer.vertical_screen(delta, old == Mode::ViVisual);
+                self.buffer.clamp_vi();
+                self.vi.reset(old);
+                return true;
+            }
             let c = match key.code {
                 KeyCode::Char(c) if printable(key) => {
                     Some(if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -198,7 +210,7 @@ impl Editor {
                     } else {
                         page as isize
                     };
-                    self.buffer.vertical(delta, true);
+                    self.buffer.vertical_screen(delta, true);
                     self.buffer.clamp_vi();
                     self.vi.reset(old);
                     return true;

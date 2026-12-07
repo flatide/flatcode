@@ -178,6 +178,8 @@ pub struct Editor {
     tabs: Vec<Document>,
     active: usize,
     pub file_panes: bool,
+    pub show_line_numbers: bool,
+    pub wrap_source: bool,
     pub diff: Option<Diff>,
     pub shell: Option<Shell>,
     pub quit: bool,
@@ -641,6 +643,8 @@ impl Editor {
             active: 0,
             runtime: None,
             file_panes: false,
+            show_line_numbers: true,
+            wrap_source: false,
             diff: None,
             shell: None,
             quit: false,
@@ -665,6 +669,15 @@ impl Editor {
             self.resize((width, height));
             return;
         }
+        if matches!(event, Event::Key(k) if k.modifiers == KeyModifiers::ALT && k.code == KeyCode::Char('n'))
+            && (self.diff.is_some()
+                || (matches!(self.panel, Panel::Editing) && !self.shell_focused()))
+        {
+            if matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press) {
+                self.set_line_numbers(!self.show_line_numbers);
+            }
+            return;
+        }
         if self.diff.is_some() {
             self.handle_diff(event, page.max(1));
             return;
@@ -672,6 +685,12 @@ impl Editor {
         if let Event::Key(k) = event {
             if k.kind != KeyEventKind::Release && matches!(self.panel, Panel::Editing) {
                 match (k.modifiers, k.code) {
+                    (KeyModifiers::ALT, KeyCode::Char('w')) if !self.shell_focused() => {
+                        if k.kind == KeyEventKind::Press {
+                            self.set_wrap(!self.wrap_source);
+                        }
+                        return;
+                    }
                     // Traditional terminals encode Ctrl+backslash as Ctrl+4 (0x1c).
                     (KeyModifiers::CONTROL, KeyCode::Char('\\' | '4')) if !self.shell_focused() => {
                         let open = self.file_panes || self.buffer.split_side().is_none();
@@ -953,7 +972,7 @@ impl Editor {
         self.size = size;
         if let Some(diff) = &mut self.diff {
             diff.fit(Diff::page(size.1));
-            diff.pan(0, size.0);
+            diff.pan(0, size.0, self.show_line_numbers);
         }
         let content_size = self.shell_content_size();
         if let Some(shell) = &mut self.shell {
@@ -1119,10 +1138,33 @@ impl Editor {
         }
     }
 
+    fn set_wrap(&mut self, wrap: bool) {
+        self.wrap_source = wrap;
+        self.message = if wrap {
+            "Line wrap on"
+        } else {
+            "Line wrap off"
+        }
+        .into();
+    }
+
+    fn set_line_numbers(&mut self, show: bool) {
+        self.show_line_numbers = show;
+        if let Some(diff) = &mut self.diff {
+            diff.pan(0, self.size.0, show);
+        }
+    }
+
     fn command(&mut self, input: &str) {
         let (cmd, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
         let arg = arg.trim_start();
         match (cmd, arg) {
+            ("set", "wrap") => self.set_wrap(true),
+            ("set", "nowrap") => self.set_wrap(false),
+            ("set", "wrap!") => self.set_wrap(!self.wrap_source),
+            ("set", "number" | "nu") => self.set_line_numbers(true),
+            ("set", "nonumber" | "nonu") => self.set_line_numbers(false),
+            ("set", "number!" | "nu!") => self.set_line_numbers(!self.show_line_numbers),
             ("w", "") => self.save(None, None),
             ("w", path) => self.save(Some(path.into()), None),
             ("q", "") => self.close_tab(),
@@ -1488,10 +1530,10 @@ impl Editor {
             {
                 self.format()
             }
-            KeyCode::Up => b.vertical(-1, shift),
-            KeyCode::Down => b.vertical(1, shift),
-            KeyCode::PageUp => b.vertical(-(page as isize), shift),
-            KeyCode::PageDown => b.vertical(page as isize, shift),
+            KeyCode::Up => b.vertical_screen(-1, shift),
+            KeyCode::Down => b.vertical_screen(1, shift),
+            KeyCode::PageUp => b.vertical_screen(-(page as isize), shift),
+            KeyCode::PageDown => b.vertical_screen(page as isize, shift),
             KeyCode::Home => b.go(b.start(b.row()), shift),
             KeyCode::End => b.go(b.end(b.row()), shift),
             KeyCode::Left | KeyCode::Right if doc.mode != Mode::ViNormal => {

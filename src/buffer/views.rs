@@ -21,6 +21,8 @@ impl Side {
 pub struct Viewport {
     pub top: usize,
     pub left: usize,
+    // Byte offset within the top logical line when viewing a soft wrap.
+    pub wrap_offset: usize,
     // A wheel gesture can leave this view's caret outside the viewport.
     pub cursor_when_scrolled: Option<usize>,
 }
@@ -30,10 +32,24 @@ pub struct BufferView {
     pub(super) cursor: usize,
     pub(super) anchor: Option<Anchor>,
     pub(super) preferred_column: Option<usize>,
+    pub(super) preferred_wrap_column: Option<usize>,
     pub viewport: Viewport,
+    pub(super) wrap_width: Option<usize>,
 }
 
 impl BufferView {
+    pub fn set_wrap_width(&mut self, width: Option<usize>) {
+        if self.wrap_width != width {
+            self.preferred_column = None;
+            self.preferred_wrap_column = None;
+            self.wrap_width = width;
+        }
+    }
+
+    pub fn wraps(&self) -> bool {
+        self.wrap_width.is_some()
+    }
+
     pub fn cursor(&self) -> usize {
         self.cursor
     }
@@ -147,8 +163,16 @@ impl Buffer {
         if let Some(anchor) = &mut view.anchor {
             anchor.at = rebase(anchor.at, selection_end == Some(anchor.at));
         }
-        let top = old_starts[view.viewport.top.min(old_starts.len() - 1)];
-        view.viewport.top = self.row_at(rebase(top, false));
+        let old_row = view.viewport.top.min(old_starts.len() - 1);
+        let old_end = old_starts
+            .get(old_row + 1)
+            .map_or_else(|| self.text.len() - inserted + range.len(), |next| next - 1);
+        let top = (old_starts[old_row] + view.viewport.wrap_offset).min(old_end);
+        let top = rebase(top, false);
+        view.viewport.top = self.row_at(top);
+        if view.viewport.wrap_offset > 0 {
+            view.viewport.wrap_offset = top - self.start(view.viewport.top);
+        }
         if view.viewport.left > 0 {
             view.viewport.left = view.viewport.left.min(self.column_at(view.cursor));
         }

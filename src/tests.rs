@@ -1492,6 +1492,10 @@ fn split_diff_clips_each_side_and_renders_markers_without_color() {
     assert_eq!(screen.cell(2, 2).unwrap().fgcolor(), vt100::Color::Default);
     assert!(screen.hide_cursor());
     assert!(!column(1, 0, 48).contains("마지막"));
+    modified(&mut e, KeyCode::Char('n'), KeyModifiers::ALT);
+    let hidden = rendered(&mut view, &mut e, size, false);
+    assert!(hidden.contents_between(2, 0, 2, 23).starts_with("-한"));
+    assert_eq!(hidden.contents_between(2, 24, 2, 28), "+new");
     for _ in 0..12 {
         key(&mut e, KeyCode::Right);
     }
@@ -2026,6 +2030,139 @@ fn result_only_keeps_diagnostics_and_the_error_handlers_return_value() {
 }
 
 #[test]
+fn line_numbers_toggle_across_split_panes_without_shifting_mouse_selection() {
+    let mut e = editor("alpha\nbeta", Mode::Standard);
+    let mut view = View::default();
+    let size = (49, 8);
+    ctrl(&mut e, '4');
+    let screen = rendered(&mut view, &mut e, size, false);
+    for x in [0, 25] {
+        assert_eq!(screen.contents_between(0, x, 0, x + 8), "1  alpha");
+    }
+    modified(&mut e, KeyCode::Char('n'), KeyModifiers::ALT);
+    let screen = rendered(&mut view, &mut e, size, false);
+    for x in [0, 25] {
+        assert_eq!(screen.contents_between(0, x, 0, x + 5), "alpha");
+    }
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), 26, 0),
+        size,
+    );
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), 29, 0),
+        size,
+    );
+    assert_eq!(&e.buffer.text()[e.buffer.selection().unwrap()], "lph");
+    e.buffer.breakpoints.insert(2);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(1, 25, 1, 31), "* beta");
+    modified(&mut e, KeyCode::Char('n'), KeyModifiers::ALT);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(1, 25, 1, 32), "2* beta");
+}
+
+#[test]
+fn editor_wrap_tracks_wide_graphemes_tabs_mouse_selection_and_physical_lines() {
+    let original = "abcdefgh한e\u{301}\tz\r\nnext";
+    let mut e = editor(original, Mode::Standard);
+    let mut view = View::default();
+    let size = (12, 8); // Nine cells after the gutter. The wide glyph needs two.
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(1, 0, 1, 7), "2  next");
+    modified(&mut e, KeyCode::Char('w'), KeyModifiers::ALT);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(0, 0, 0, 12), "1  abcdefgh");
+    assert_eq!(screen.contents_between(1, 0, 1, 12), "   한e\u{301} z");
+    assert_eq!(screen.contents_between(2, 0, 2, 7), "2  next");
+
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), 9, 0),
+        size,
+    );
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), 6, 1),
+        size,
+    );
+    assert_eq!(
+        &e.buffer.text()[e.buffer.selection().unwrap()],
+        "gh한e\u{301}"
+    );
+    assert_eq!(
+        rendered(&mut view, &mut e, size, false).cursor_position(),
+        (1, 6)
+    );
+    assert_eq!(e.buffer.text(), original);
+    assert!(!e.dirty());
+    typed(&mut e, "X");
+    assert_eq!(e.buffer.text(), "abcdefX\tz\r\nnext");
+    assert!(rendered(&mut view, &mut e, size, false)
+        .contents_between(0, 0, 0, 12)
+        .ends_with('z'));
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), original);
+    modified(&mut e, KeyCode::Char('w'), KeyModifiers::ALT);
+    key(&mut e, KeyCode::Home);
+    assert_eq!(
+        rendered(&mut view, &mut e, size, false).contents_between(1, 0, 1, 7),
+        "2  next"
+    );
+}
+
+#[test]
+fn wrapped_split_views_reflow_scroll_and_navigate_with_their_own_widths() {
+    let mut e = editor(
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        Mode::ViNormal,
+    );
+    typed(&mut e, ":set wrap");
+    key(&mut e, KeyCode::Enter);
+    ctrl(&mut e, '4');
+    let mut view = View::default();
+    let size = (27, 6); // Two 13-cell panes, each with ten text cells.
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(1, 3, 1, 13), "ABCDEFGHIJ");
+    assert_eq!(screen.contents_between(1, 17, 1, 27), "ABCDEFGHIJ");
+    let down = Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    view.handle(&mut e, down, size);
+    assert_eq!(e.buffer.cursor(), 10);
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 3, 1), size);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(0, 3, 0, 13), "UVWXYZabcd");
+    assert_eq!(screen.cursor_position(), (1, 17));
+
+    let screen = rendered(&mut view, &mut e, (35, 6), false);
+    assert_eq!(screen.contents_between(1, 21, 1, 35), "EFGHIJKLMNOPQR");
+    typed(&mut e, "2");
+    view.handle(
+        &mut e,
+        Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+        (35, 6),
+    );
+    assert_eq!(e.buffer.cursor(), 38);
+    // Switching wrap off keeps the logical position and original long line.
+    typed(&mut e, ":set nowrap");
+    key(&mut e, KeyCode::Enter);
+    assert!(!e.wrap_source);
+    assert_eq!(e.buffer.cursor(), 38);
+}
+
+#[test]
+fn vi_line_number_setting_applies_to_new_tabs() {
+    let mut e = editor("alpha", Mode::ViNormal);
+    typed(&mut e, ":set nonumber");
+    key(&mut e, KeyCode::Enter);
+    ctrl(&mut e, 'n');
+    assert!(!e.show_line_numbers);
+    typed(&mut e, ":set number");
+    key(&mut e, KeyCode::Enter);
+    assert!(e.show_line_numbers);
+}
+
+#[test]
 fn mouse_selection_tracks_both_scroll_offsets_and_the_line_number_gutter() {
     let mut e = editor(&"0123456789abcdef\n".repeat(24), Mode::Standard);
     let mut view = View::default();
@@ -2113,6 +2250,9 @@ fn paused_debugger_keeps_variables_beside_source_and_output_below() {
     assert_eq!(screen.contents_between(0, 59, 0, 60), "│");
     assert!(screen.contents_between(0, 60, 0, 90).contains("Variables"));
     assert!((1..10).any(|y| screen.contents_between(y, 60, y, 90).contains("value = 42")));
+    modified(&mut e, KeyCode::Char('n'), KeyModifiers::ALT);
+    let hidden = rendered(&mut view, &mut e, size, false);
+    assert_eq!(hidden.contents_between(4, 0, 4, 7), " >debug");
     assert!(screen
         .contents_between(10, 0, 10, 90)
         .contains("Debug paused | Output"));

@@ -92,7 +92,7 @@ pub(super) fn draw(
     let right = &editor.tabs()[diff.right_tab];
     let split = (width - 1) / 2;
     let right_width = width - split - 1;
-    let gutter = diff.gutter(split);
+    let gutter = diff.gutter(split, editor.show_line_numbers);
     queue!(out, Hide)?;
     clear_row(out, 0)?;
     queue!(out, SetAttribute(Attribute::Bold))?;

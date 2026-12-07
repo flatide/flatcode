@@ -58,6 +58,7 @@ impl Buffer {
         if let Some(a) = &mut self.view.anchor {
             std::mem::swap(&mut a.at, &mut self.view.cursor);
             self.view.preferred_column = None;
+            self.view.preferred_wrap_column = None;
         }
     }
 

@@ -5,7 +5,9 @@ use unicode_width::UnicodeWidthStr;
 
 mod vi;
 mod views;
+mod wrap;
 pub use views::{BufferView, Side};
+pub use wrap::WrappedLines;
 
 pub const TAB_STOP: usize = 4;
 
@@ -72,6 +74,7 @@ pub struct Buffer {
     starts: Vec<usize>,
     pub view: BufferView,
     split: Option<views::Split>,
+    wrap_cache: wrap::WrapCache,
     undo: VecDeque<Change>,
     redo: Vec<Change>,
     typing: bool,
@@ -86,6 +89,7 @@ impl Buffer {
             text,
             view: BufferView::default(),
             split: None,
+            wrap_cache: Default::default(),
             undo: VecDeque::new(),
             redo: Vec::new(),
             typing: false,
@@ -212,6 +216,7 @@ impl Buffer {
         });
         self.view.cursor = self.boundary(at);
         self.view.preferred_column = None;
+        self.view.preferred_wrap_column = None;
     }
 
     // ProperTee reports one-based lines and zero-based Unicode character columns.
