@@ -2406,7 +2406,7 @@ fn variable_selection_tracks_panned_graphemes_and_scrolled_rows() {
 
     view.handle(&mut e, mouse(down, x, y), size);
     view.handle(&mut e, mouse(drag, x, y + 1), size);
-    let end = crate::buffer::grapheme_at_column(&rows[index + 1], left).end;
+    let end = crate::buffer::grapheme_at_column(&rows[index + 1], left).start;
     let expected = format!("{}\n{}", &line[byte..], &rows[index + 1][..end]);
     let copy = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert!(matches!(view.handle(&mut e, copy, size),
@@ -2416,6 +2416,63 @@ fn variable_selection_tracks_panned_graphemes_and_scrolled_rows() {
         e.execution.as_ref().unwrap().state,
         State::Paused(_)
     ));
+}
+
+#[test]
+fn variables_drag_reaches_both_ends_and_stops_before_the_next_lines_first_character() {
+    use std::time::{Duration, Instant};
+    let mut e = editor("debug", Mode::Standard);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    let line = format!("{}한e\u{301}끝", "0123456789".repeat(9));
+    let run = e.execution.as_mut().unwrap();
+    let State::Paused(pause) = &mut run.state else {
+        unreachable!()
+    };
+    pause.inspector = vec![line.clone(), "다음".into()].into();
+
+    let mut view = View::default();
+    let size = (75, 14);
+    let x = size.0 - e.variables_width(usize::from(size.0)) as u16;
+    let right = size.0 - 1;
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    let first = 1;
+    let second = first + 1;
+    for (start, end) in [(x, right), (right, x)] {
+        view.handle(&mut e, mouse(down, start, first), size);
+        view.handle(&mut e, mouse(drag, end, first), size);
+        let mut now = Instant::now() + Duration::from_secs(1);
+        assert!(view.tick_selection(&mut e, size, now));
+        for _ in 0..line.len() {
+            now += Duration::from_millis(100);
+            if !view.tick_selection(&mut e, size, now) {
+                break;
+            }
+        }
+        assert!(view.poll_interval(None).is_none());
+        let screen = rendered(&mut view, &mut e, size, false);
+        let visible = screen.contents_between(first, x, first, size.0);
+        if end == right {
+            assert!(visible.ends_with("끝"));
+            assert!(screen.cell(first, right - 1).unwrap().inverse());
+        } else {
+            assert!(visible.starts_with("0123456789"));
+            assert!(screen.cell(first, x).unwrap().inverse());
+        }
+        assert!(matches!(view.handle(&mut e, mouse(up, end, first), size),
+            Update::Copy {text, pane: "Variables", ..} if text == line));
+    }
+
+    for (from, to) in [(first, second), (second, first)] {
+        view.handle(&mut e, mouse(down, x, from), size);
+        view.handle(&mut e, mouse(drag, x, to), size);
+        let screen = rendered(&mut view, &mut e, size, false);
+        assert!(!screen.cell(second, x).unwrap().inverse());
+        assert!(matches!(view.handle(&mut e, mouse(up, x, to), size),
+            Update::Copy {text, pane: "Variables", ..} if text == format!("{line}\n")));
+    }
 }
 
 #[test]

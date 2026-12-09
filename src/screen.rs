@@ -90,8 +90,27 @@ type CellPosition = (u16, u16);
 
 struct EdgeScroll {
     pointer: CellPosition,
-    delta: isize,
+    step: EdgeStep,
     next: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeStep {
+    Rows(isize),
+    Columns(isize),
+}
+
+fn edge_direction(cell: u16, range: Range<usize>) -> Option<isize> {
+    let cell = usize::from(cell);
+    if range.is_empty() || (range.len() == 1 && cell == range.start) {
+        None
+    } else if cell <= range.start {
+        Some(-1)
+    } else if cell >= range.end - 1 {
+        Some(1)
+    } else {
+        None
+    }
 }
 
 enum MouseDrag {
@@ -705,26 +724,28 @@ impl View {
     }
 
     fn track_edge(&mut self, pointer: CellPosition, panes: &PaneLayout, width: u16) {
-        let direction = self.selection_area(panes, width).and_then(|(rows, _)| {
-            let row = usize::from(pointer.0);
-            if rows.is_empty() || (rows.len() == 1 && row == rows.start) {
-                None
-            } else if row <= rows.start {
-                Some(-1)
-            } else if row >= rows.end - 1 {
-                Some(1)
-            } else {
-                None
+        let direction = self.selection_area(panes, width).and_then(|(rows, cols)| {
+            let vertical = edge_direction(pointer.0, rows).map(EdgeStep::Rows);
+            if let Some(MouseDrag::DebugText(s)) = &self.drag {
+                if s.pane() == DebugPane::Variables {
+                    let horizontal = edge_direction(pointer.1, cols).map(EdgeStep::Columns);
+                    // A sideways drag on the first or last row stays on that row.
+                    if s.started_on_row(pointer.0) {
+                        return horizontal.or(vertical);
+                    }
+                    return vertical.or(horizontal);
+                }
             }
+            vertical
         });
         match direction {
-            Some(delta) => {
-                if let Some(scroll) = self.edge_scroll.as_mut().filter(|s| s.delta == delta) {
+            Some(step) => {
+                if let Some(scroll) = self.edge_scroll.as_mut().filter(|s| s.step == step) {
                     scroll.pointer = pointer;
                 } else {
                     self.edge_scroll = Some(EdgeScroll {
                         pointer,
-                        delta,
+                        step,
                         next: Instant::now() + Duration::from_millis(250),
                     });
                 }
@@ -748,7 +769,7 @@ impl View {
         if now < scroll.next {
             return false;
         }
-        let (pointer, delta) = (scroll.pointer, scroll.delta);
+        let (pointer, step) = (scroll.pointer, scroll.step);
         let panes = PaneLayout::new(e, size, &mut self.first_file_pane);
         let changed = self
             .selection_area(&panes, size.0)
@@ -760,11 +781,17 @@ impl View {
                     usize::from(pointer.0).clamp(rows.start, rows.end - 1) as u16,
                     usize::from(pointer.1).clamp(cols.start, cols.end - 1) as u16,
                 );
-                self.scroll_selection(e, &panes, at, delta)
+                match step {
+                    EdgeStep::Rows(delta) => self.scroll_selection(e, &panes, at, delta),
+                    EdgeStep::Columns(delta) => match (&mut self.drag, &mut e.execution) {
+                        (Some(MouseDrag::DebugText(s)), Some(run)) => s.pan(run, at, delta),
+                        _ => false,
+                    },
+                }
             });
         self.edge_scroll = changed.then_some(EdgeScroll {
             pointer,
-            delta,
+            step,
             next: now + Duration::from_millis(80),
         });
         changed

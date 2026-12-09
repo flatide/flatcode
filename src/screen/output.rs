@@ -1,5 +1,5 @@
 use super::{highlighted_text, CellPosition, Update};
-use crate::buffer::grapheme_at_column;
+use crate::buffer::{display_width, grapheme_at_column};
 use crate::execution::{DebugPane, Execution, OutputHistory, State};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -114,6 +114,10 @@ impl DebugSelection {
         self.body == body && self.columns == columns
     }
 
+    pub fn started_on_row(&self, row: u16) -> bool {
+        self.down.0 == row
+    }
+
     fn position(&self, (row, col): CellPosition) -> Position {
         let row = usize::from(row).clamp(self.body.start, self.body.end - 1);
         let col = usize::from(col).clamp(self.columns.start, self.columns.end - 1);
@@ -131,6 +135,35 @@ impl DebugSelection {
 
     pub fn extend(&mut self, at: CellPosition) {
         self.head = Some(self.position(at));
+    }
+
+    pub fn pan(&mut self, run: &mut Execution, at: CellPosition, direction: isize) -> bool {
+        let SelectionLines::Variables(lines) = &self.lines else {
+            return false;
+        };
+        const STEP: usize = 4;
+        let left = if direction < 0 {
+            self.left.saturating_sub(STEP)
+        } else {
+            let row = self.first + usize::from(at.0) - self.body.start;
+            let Some(line) = lines.get(row) else {
+                return false;
+            };
+            // On a later line the exclusive endpoint can sit after the last glyph.
+            let width = display_width(line) + usize::from(row > self.anchor.line);
+            let limit = width.saturating_sub(self.columns.len());
+            if self.left >= limit {
+                return false;
+            }
+            (self.left + STEP).min(limit)
+        };
+        if self.left == left {
+            return false;
+        }
+        self.left = left;
+        run.variables_left = left;
+        self.extend(at);
+        true
     }
 
     pub fn scroll(&mut self, run: &mut Execution, at: CellPosition, delta: isize) -> bool {
@@ -156,10 +189,13 @@ impl DebugSelection {
         }
         let line = self.lines.line(row);
         let start = if row == first.line { first.start } else { 0 };
-        let end = if row == last.line {
-            last.end
-        } else {
+        let end = if row != last.line {
             line.len() + 1
+        } else if self.pane() == DebugPane::Variables && first.line != last.line {
+            // In a multiline selection the last position is a text boundary.
+            last.start
+        } else {
+            last.end
         };
         start..end
     }
