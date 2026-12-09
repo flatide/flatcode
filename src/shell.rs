@@ -243,7 +243,7 @@ impl Shell {
         Ok(())
     }
 
-    fn scroll_history(&mut self, delta: isize) {
+    pub fn scroll_history(&mut self, delta: isize) {
         self.term.scroll_display(Scroll::Delta(-delta as i32));
     }
 

@@ -133,7 +133,7 @@ impl DebugSelection {
         self.head = Some(self.position(at));
     }
 
-    pub fn scroll(&mut self, at: CellPosition, delta: isize) -> bool {
+    pub fn scroll(&mut self, run: &mut Execution, at: CellPosition, delta: isize) -> bool {
         if !self.body.contains(&usize::from(at.0)) || !self.columns.contains(&usize::from(at.1)) {
             return false;
         }
@@ -143,6 +143,7 @@ impl DebugSelection {
             return false;
         }
         self.first = first;
+        run.scroll_rows(self.pane(), delta, self.body.len());
         self.extend(at);
         true
     }

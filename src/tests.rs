@@ -2163,6 +2163,38 @@ fn vi_line_number_setting_applies_to_new_tabs() {
 }
 
 #[test]
+fn held_drag_scrolls_only_its_wrapped_split_and_stops_inside_or_on_cancel() {
+    use std::time::{Duration, Instant};
+    let mut e = editor(&"0123456789".repeat(30), Mode::Standard);
+    e.wrap_source = true;
+    ctrl(&mut e, '4');
+    let mut view = View::default();
+    let size = (27, 7); // Five display rows, ten text cells per split.
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    view.handle(&mut e, mouse(down, 17, 1), size);
+    assert!(view.poll_interval(None).is_none());
+    view.handle(&mut e, mouse(drag, 17, 6), size);
+    let now = Instant::now() + Duration::from_secs(1);
+    assert!(view.tick_selection(&mut e, size, now));
+    assert!(view.tick_selection(&mut e, size, now + Duration::from_secs(1)));
+    assert_eq!(e.buffer.selection(), Some(10..60));
+    assert_eq!(e.buffer.view_on(Side::Left).viewport.wrap_offset, 0);
+    view.handle(&mut e, mouse(drag, 17, 2), size);
+    assert!(view.poll_interval(None).is_none());
+    view.handle(&mut e, mouse(drag, 17, 0), size);
+    assert!(view.tick_selection(&mut e, size, now));
+    assert!(view.tick_selection(&mut e, size, now + Duration::from_secs(1)));
+    assert_eq!(e.buffer.selection(), Some(0..10));
+    assert!(!view.tick_selection(&mut e, size, now + Duration::from_secs(2)));
+    assert!(view.poll_interval(None).is_none());
+    view.handle(&mut e, mouse(drag, 17, 4), size);
+    view.handle(&mut e, Event::Key(KeyEvent::from(KeyCode::Esc)), size);
+    assert!(view.poll_interval(None).is_none());
+    assert!(e.buffer.selection().is_none());
+}
+
+#[test]
 fn mouse_selection_tracks_both_scroll_offsets_and_the_line_number_gutter() {
     let mut e = editor(&"0123456789abcdef\n".repeat(24), Mode::Standard);
     let mut view = View::default();
@@ -2418,6 +2450,31 @@ fn wheel_scrolls_paused_variables_from_the_top() {
             .is_some_and(|run| run.first_row(DebugPane::Variables, 5) == expected));
         assert_eq!(e.buffer.cursor(), cursor);
     }
+
+    // Holding the pointer beyond Variables scrolls this pane even over Output.
+    let lines = e.execution.as_ref().unwrap().variables().to_vec();
+    let x = size.0 - e.variables_width(usize::from(size.0)) as u16;
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), x, 1),
+        size,
+    );
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Drag(MouseButton::Left), x + 19, 10),
+        size,
+    );
+    let now = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    assert!(view.tick_selection(&mut e, size, now));
+    let copy = view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), x + 19, 10),
+        size,
+    );
+    assert!(
+        matches!(copy, Update::Copy {pane: "Variables", text, ..} if text == lines[3..=8].join("\n"))
+    );
+    assert_eq!(e.buffer.cursor(), cursor);
 }
 
 #[test]

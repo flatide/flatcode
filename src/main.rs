@@ -225,7 +225,10 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>) -> io::Result<()> {
         let execution_update = editor.poll_execution();
         // A mouse release can arrive in the same poll as a resize notification.
         let current_size = terminal::size()?;
-        if repaint == Repaint::All
+        let scrolled = current_size == size
+            && view.tick_selection(&mut editor, size, std::time::Instant::now());
+        if scrolled
+            || repaint == Repaint::All
             || current_size != size
             || (!view.terminal_selection && execution_update)
         {
@@ -235,7 +238,7 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>) -> io::Result<()> {
         } else if !view.terminal_selection && (shell_update || repaint == Repaint::Shell) {
             view.draw_shell_update(&mut output, &mut editor, size, colors)?;
         }
-        if let Some(timeout) = editor.poll_interval() {
+        if let Some(timeout) = view.poll_interval(editor.poll_interval()) {
             if !event::poll(timeout)? {
                 repaint = Repaint::None;
                 continue;

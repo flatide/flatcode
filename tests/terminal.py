@@ -1957,6 +1957,38 @@ def editor_mouse_session(binary, directory):
     assert path.read_bytes() == "Ae\u0301Z\r\nOK\r\ntail한e\u0301Z\r\nbe".encode()
 
 
+def drag_scroll_session(binary, directory):
+    path = directory / "drag-scroll.txt"
+    lines = [f"row-{i:02}" for i in range(1, 26)]
+    path.write_bytes("\r\n".join(lines).encode())
+    with Terminal(binary, directory, "--standard", path.name) as t:
+        t.expect("F1 Help")
+        t.left("down", 5, 2)
+        t.left("drag", 32, 22)  # hold still at the bottom of the editor
+        t.expect("Ln 25  Col 7")  # the timer runs even with no shell or debugger
+        t.left("up", 32, 22)
+        t.expect_clipboard("\r\n".join(lines[1:]))
+        t.send("\x11")
+        t.exited()
+
+    with Terminal(binary, directory, "--standard", path.name, env=SHELL_ENV) as t:
+        t.expect("F1 Help")
+        t.send("\x14")
+        t.expect("flat-test$ ")
+        t.send(r"printf '\033[2J\033[3J\033[H'; i=1; while [ $i -le 12 ]; do printf 'line%02d\n' $i; i=$((i+1)); done" + "\r")
+        t.expect("line12")
+        t.expect("flat-test$ ")
+        t.left("down", 6, 21)  # last digit of line12, just above the prompt
+        t.left("drag", 1, 13)  # first terminal text row
+        t.expect("(3 rows back)")
+        t.left("up", 1, 13)
+        t.expect_clipboard("\n".join(f"line{i:02}" for i in range(1, 13)))
+        t.send("exit\r")
+        t.expect("Terminal closed")
+        t.send("\x11")
+        t.exited()
+
+
 def line_comment_session(binary, directory):
     path = directory / "comments.tee"
     original = 'n=7\r\n  broken = )\r\n\t// 설명\r\n\tBAD(\r\nreturn n'.encode()
@@ -2116,9 +2148,10 @@ if __name__ == "__main__":
         shell_application_session(binary, Path(temp))
         wheel_session(binary, Path(temp))
         editor_mouse_session(binary, Path(temp))
+        drag_scroll_session(binary, Path(temp))
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 39 terminal sessions passed.")
+    print("All 40 terminal sessions passed.")

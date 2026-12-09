@@ -19,6 +19,7 @@ use crossterm::terminal::{Clear, ClearType};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vte::ansi::Color as AnsiColor;
@@ -64,6 +65,7 @@ const HELP: &[&str] = &[
 #[derive(Default)]
 pub struct View {
     drag: Option<MouseDrag>,
+    edge_scroll: Option<EdgeScroll>,
     first_file_pane: usize,
     pub terminal_selection: bool,
     shell_offset: usize,
@@ -85,6 +87,12 @@ pub enum Update {
 
 // (row, column) sorts in reading order, including for a backwards drag.
 type CellPosition = (u16, u16);
+
+struct EdgeScroll {
+    pointer: CellPosition,
+    delta: isize,
+    next: Instant,
+}
 
 enum MouseDrag {
     Source {
@@ -111,31 +119,40 @@ enum MouseDrag {
     },
 }
 
+type GridPosition = (i32, u16);
+
 struct TerminalSelection {
-    // The shell keeps reading its PTY while the user selects this frame.
+    // Negative grid lines are scrollback, so the anchor survives viewport movement.
     screen: Grid<Cell>,
-    anchor: CellPosition,
+    anchor: GridPosition,
     head: Option<CellPosition>,
 }
 
 impl TerminalSelection {
-    fn range(&self, head: CellPosition) -> Range<CellPosition> {
-        let clamp = |(row, col): CellPosition| {
-            (
-                row.min(self.screen.screen_lines() as u16 - 1),
-                col.min(self.screen.columns() as u16 - 1),
-            )
-        };
-        let anchor = clamp(self.anchor);
-        let head = clamp(head);
+    fn new(screen: &Grid<Cell>, (row, col): CellPosition) -> Self {
+        Self {
+            screen: screen.clone(),
+            anchor: (i32::from(row) - screen.display_offset() as i32, col),
+            head: None,
+        }
+    }
+
+    fn point(&self, (row, col): CellPosition) -> GridPosition {
+        let row = usize::from(row).min(self.screen.screen_lines() - 1);
+        let col = usize::from(col).min(self.screen.columns() - 1);
+        (row as i32 - self.screen.display_offset() as i32, col as u16)
+    }
+
+    fn range(&self, head: CellPosition) -> Range<GridPosition> {
+        let anchor = self.anchor;
+        let head = self.point(head);
         let (start_row, mut start_col) = anchor.min(head);
         let (end_row, end_col) = anchor.max(head);
-        let start =
-            &shell_row(&self.screen, usize::from(start_row))[Column(usize::from(start_col))];
+        let start = &self.screen[Line(start_row)][Column(usize::from(start_col))];
         if start.flags.contains(Flags::WIDE_CHAR_SPACER) {
             start_col = start_col.saturating_sub(1);
         }
-        let end = &shell_row(&self.screen, usize::from(end_row))[Column(usize::from(end_col))];
+        let end = &self.screen[Line(end_row)][Column(usize::from(end_col))];
         let width = 1 + u16::from(end.flags.contains(Flags::WIDE_CHAR));
         let after_end = end_col
             .saturating_add(width)
@@ -144,7 +161,7 @@ impl TerminalSelection {
     }
 
     fn text(&self, end: CellPosition) -> Option<String> {
-        if self.head.is_none() && end == self.anchor {
+        if self.head.is_none() && self.point(end) == self.anchor {
             return None;
         }
         let range = self.range(end);
@@ -152,7 +169,7 @@ impl TerminalSelection {
         let (end_row, end_col) = range.end;
         let mut text = String::new();
         for y in start_row..=end_row {
-            let row = shell_row(&self.screen, usize::from(y));
+            let row = &self.screen[Line(y)];
             let start = if y == start_row {
                 usize::from(start_col)
             } else {
@@ -503,7 +520,7 @@ fn shell_caret(
 fn draw_shell(
     out: &mut impl Write,
     screen: &Grid<Cell>,
-    selected: Option<Range<CellPosition>>,
+    selected: Option<Range<GridPosition>>,
     rows: &Range<usize>,
     width: usize,
     colors: bool,
@@ -554,7 +571,7 @@ fn draw_shell_row(
     y: usize,
     width: usize,
     colors: bool,
-    selected: Option<&Range<CellPosition>>,
+    selected: Option<&Range<GridPosition>>,
 ) -> io::Result<()> {
     let mut grapheme = String::new();
     clear_row(out, y)?;
@@ -564,7 +581,9 @@ fn draw_shell_row(
             continue;
         }
         let mut next = shell_style(cell, colors);
-        if selected.is_some_and(|r| r.contains(&(row as u16, col as u16))) {
+        if selected
+            .is_some_and(|r| r.contains(&(row as i32 - screen.display_offset() as i32, col as u16)))
+        {
             next.attributes.toggle(Attribute::Reverse);
         }
         if next != style {
@@ -666,7 +685,140 @@ fn draw_execution(
 }
 
 impl View {
+    fn selection_area(
+        &self,
+        panes: &PaneLayout,
+        width: u16,
+    ) -> Option<(Range<usize>, Range<usize>)> {
+        match self.drag.as_ref()? {
+            MouseDrag::Source { .. } => {
+                let pane = panes.source.active();
+                Some((panes.source.rows.clone(), pane.x..pane.x + pane.width))
+            }
+            MouseDrag::DebugText(s) => Some(panes.debug_text_area(s.pane(), width)),
+            MouseDrag::Terminal(_) => Some((
+                panes.terminal.start + 1..panes.terminal.end,
+                0..usize::from(width),
+            )),
+            _ => None,
+        }
+    }
+
+    fn track_edge(&mut self, pointer: CellPosition, panes: &PaneLayout, width: u16) {
+        let direction = self.selection_area(panes, width).and_then(|(rows, _)| {
+            let row = usize::from(pointer.0);
+            if rows.is_empty() || (rows.len() == 1 && row == rows.start) {
+                None
+            } else if row <= rows.start {
+                Some(-1)
+            } else if row >= rows.end - 1 {
+                Some(1)
+            } else {
+                None
+            }
+        });
+        match direction {
+            Some(delta) => {
+                if let Some(scroll) = self.edge_scroll.as_mut().filter(|s| s.delta == delta) {
+                    scroll.pointer = pointer;
+                } else {
+                    self.edge_scroll = Some(EdgeScroll {
+                        pointer,
+                        delta,
+                        next: Instant::now() + Duration::from_millis(250),
+                    });
+                }
+            }
+            None => self.edge_scroll = None,
+        }
+    }
+
+    pub fn poll_interval(&self, background: Option<Duration>) -> Option<Duration> {
+        let drag = self
+            .edge_scroll
+            .as_ref()
+            .map(|s| s.next.saturating_duration_since(Instant::now()));
+        background.into_iter().chain(drag).min()
+    }
+
+    pub fn tick_selection(&mut self, e: &mut Editor, size: (u16, u16), now: Instant) -> bool {
+        let Some(scroll) = &self.edge_scroll else {
+            return false;
+        };
+        if now < scroll.next {
+            return false;
+        }
+        let (pointer, delta) = (scroll.pointer, scroll.delta);
+        let panes = PaneLayout::new(e, size, &mut self.first_file_pane);
+        let changed = self
+            .selection_area(&panes, size.0)
+            .is_some_and(|(rows, cols)| {
+                if rows.is_empty() || cols.is_empty() {
+                    return false;
+                }
+                let at = (
+                    usize::from(pointer.0).clamp(rows.start, rows.end - 1) as u16,
+                    usize::from(pointer.1).clamp(cols.start, cols.end - 1) as u16,
+                );
+                self.scroll_selection(e, &panes, at, delta)
+            });
+        self.edge_scroll = changed.then_some(EdgeScroll {
+            pointer,
+            delta,
+            next: now + Duration::from_millis(80),
+        });
+        changed
+    }
+
+    fn scroll_selection(
+        &mut self,
+        e: &mut Editor,
+        panes: &PaneLayout,
+        at: CellPosition,
+        delta: isize,
+    ) -> bool {
+        match &mut self.drag {
+            Some(MouseDrag::Source { anchor, last_cell }) => {
+                let pane = panes.source.active();
+                if !pane.scroll(&mut e.buffer, delta, panes.source.rows.len()) {
+                    return false;
+                }
+                let head = pane.offset(&e.buffer, at, &panes.source.rows);
+                e.select_source(*anchor, head);
+                *last_cell = at;
+                e.buffer.view.viewport.cursor_when_scrolled = Some(e.buffer.cursor());
+            }
+            Some(MouseDrag::DebugText(selection)) => {
+                return e
+                    .execution
+                    .as_mut()
+                    .is_some_and(|run| selection.scroll(run, at, delta));
+            }
+            Some(MouseDrag::Terminal(selection)) => {
+                let before = selection.screen.display_offset();
+                selection
+                    .screen
+                    .scroll_display(alacritty_terminal::grid::Scroll::Delta(-delta as i32));
+                let after = selection.screen.display_offset();
+                if before == after {
+                    return false;
+                }
+                selection.head =
+                    Some(((usize::from(at.0) - panes.terminal.start - 1) as u16, at.1));
+                if let Some(shell) = &mut e.shell {
+                    shell.scroll_history(before as isize - after as isize);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub fn handle(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> Update {
+        if !matches!(event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Drag(MouseButton::Left))
+        {
+            self.edge_scroll = None;
+        }
         let toggle_mouse = matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press
             && k.code == KeyCode::Char('m') && k.modifiers == KeyModifiers::ALT);
         if self.terminal_selection {
@@ -789,24 +941,25 @@ impl View {
             let delta = match mouse.kind {
                 MouseEventKind::ScrollUp => -3,
                 MouseEventKind::ScrollDown => 3,
-                _ => return self.mouse_button(e, mouse, size.0, &panes),
+                _ => {
+                    let update = self.mouse_button(e, mouse, size.0, &panes);
+                    if mouse.kind == MouseEventKind::Drag(MouseButton::Left) {
+                        self.track_edge((mouse.row, mouse.column), &panes, size.0);
+                    }
+                    return update;
+                }
             };
-            if let Some(MouseDrag::DebugText(selection)) = &mut self.drag {
-                if !selection.scroll((mouse.row, mouse.column), delta) {
-                    return Update::None;
-                }
-                if let Some(run) = e.execution.as_mut() {
-                    let pane = selection.pane();
-                    let (rows, _) = panes.debug_text_area(pane, size.0);
-                    run.scroll_rows(pane, delta, rows.len());
-                }
-                return Update::Redraw;
+            if let Some((rows, cols)) = self.selection_area(&panes, size.0) {
+                return if rows.contains(&usize::from(mouse.row))
+                    && cols.contains(&usize::from(mouse.column))
+                    && self.scroll_selection(e, &panes, (mouse.row, mouse.column), delta)
+                {
+                    Update::Redraw
+                } else {
+                    Update::None
+                };
             }
-            let selecting_source = matches!(self.drag, Some(MouseDrag::Source { .. }));
-            if selecting_source && !panes.source.rows.contains(&usize::from(mouse.row)) {
-                return Update::None;
-            }
-            let canceled = !selecting_source && self.drag.take().is_some();
+            let canceled = self.drag.take().is_some();
             return if self.wheel(e, mouse, size.0, &panes, delta) || canceled {
                 Update::Redraw
             } else {
@@ -1032,11 +1185,10 @@ impl View {
                 let Some(shell) = e.visible_shell() else {
                     return Update::None;
                 };
-                self.drag = Some(MouseDrag::Terminal(Box::new(TerminalSelection {
-                    screen: shell.screen().clone(),
-                    anchor: terminal_cell,
-                    head: None,
-                })));
+                self.drag = Some(MouseDrag::Terminal(Box::new(TerminalSelection::new(
+                    shell.screen(),
+                    terminal_cell,
+                ))));
                 if e.shell_focused() {
                     e.message.clear();
                 }
@@ -1125,7 +1277,7 @@ impl View {
                         if !released {
                             selection.head = Some(terminal_cell);
                         } else if selection.head.is_none()
-                            && terminal_cell == selection.anchor
+                            && selection.point(terminal_cell) == selection.anchor
                             && terminal.contains(&row)
                             && row > terminal.start
                             && mouse.column < width
@@ -1185,23 +1337,9 @@ impl View {
             let Some(pane) = panes.source.hit(mouse.column) else {
                 return false;
             };
-            if matches!(self.drag, Some(MouseDrag::Source { .. }))
-                && (pane.tab != e.active_tab() || pane.side != panes.source.active().side)
-            {
-                return false;
-            }
             let buffer = e.tab_buffer_mut(pane.tab);
             if !pane.scroll(buffer, delta, source.len()) {
                 return false;
-            }
-            if let Some(MouseDrag::Source { anchor, .. }) = self.drag {
-                let pointer = (mouse.row, mouse.column);
-                let at = pane.offset(&e.buffer, pointer, source);
-                e.select_source(anchor, at);
-                self.drag = Some(MouseDrag::Source {
-                    anchor,
-                    last_cell: pointer,
-                });
             }
             let view = e.tab_buffer_mut(pane.tab).view_on_mut(pane.side);
             view.viewport.cursor_when_scrolled = Some(view.cursor());
@@ -1342,6 +1480,7 @@ impl View {
             _ => false,
         };
         if stale_drag {
+            self.edge_scroll = None;
             self.drag = None;
         }
         let selection = match &self.drag {
@@ -1702,11 +1841,7 @@ mod tests {
 
         parser.advance(&mut term, b"\x1b[?1049l");
         term.scroll_display(Scroll::Top);
-        let selection = TerminalSelection {
-            screen: term.grid().clone(),
-            anchor: (0, 0),
-            head: None,
-        };
+        let selection = TerminalSelection::new(term.grid(), (0, 0));
         assert_eq!(selection.text((3, 0)).as_deref(), Some("1234567한AB\nx"));
     }
 }
