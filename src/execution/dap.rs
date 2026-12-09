@@ -149,7 +149,7 @@ impl Client<'_> {
                 at,
                 thread,
                 reason,
-                inspector,
+                inspector: inspector.into(),
             }))
             .map_err(|_| io::Error::other("debug session closed"))
     }

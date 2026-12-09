@@ -1,6 +1,6 @@
 use super::{highlighted_text, CellPosition, Update};
 use crate::buffer::grapheme_at_column;
-use crate::execution::{DebugPane, Execution, OutputHistory};
+use crate::execution::{DebugPane, Execution, OutputHistory, State};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -13,20 +13,49 @@ struct Position {
     end: usize,
 }
 
-fn hit(lines: &OutputHistory, row: usize, column: usize) -> Option<Position> {
-    let (line, span) = lines.segment(row)?;
-    let bytes = grapheme_at_column(&lines[line][span.clone()], column);
-    Some(Position {
-        line,
-        start: span.start + bytes.start,
-        end: span.start + bytes.end,
-    })
+enum SelectionLines {
+    Output(Arc<OutputHistory>),
+    Variables(Arc<[String]>),
 }
 
-pub(super) struct OutputSelection {
-    lines: Arc<OutputHistory>,
-    pane: Range<usize>,
-    width: u16,
+impl SelectionLines {
+    fn segment(&self, row: usize) -> Option<(usize, Range<usize>)> {
+        match self {
+            Self::Output(history) => history.segment(row),
+            Self::Variables(lines) => lines.get(row).map(|line| (row, 0..line.len())),
+        }
+    }
+
+    fn rows(&self) -> usize {
+        match self {
+            Self::Output(history) => history.rows,
+            Self::Variables(lines) => lines.len(),
+        }
+    }
+
+    fn line(&self, index: usize) -> &str {
+        match self {
+            Self::Output(history) => &history[index],
+            Self::Variables(lines) => &lines[index],
+        }
+    }
+
+    fn hit(&self, row: usize, column: usize) -> Option<Position> {
+        let (line, span) = self.segment(row)?;
+        let bytes = grapheme_at_column(&self.line(line)[span.clone()], column);
+        Some(Position {
+            line,
+            start: span.start + bytes.start,
+            end: span.start + bytes.end,
+        })
+    }
+}
+
+pub(super) struct DebugSelection {
+    lines: SelectionLines,
+    body: Range<usize>,
+    columns: Range<usize>,
+    left: usize,
     first: usize,
     down: CellPosition,
     anchor: Position,
@@ -34,50 +63,70 @@ pub(super) struct OutputSelection {
     open_on_click: bool,
 }
 
-impl OutputSelection {
+impl DebugSelection {
     pub fn begin(
         run: &Execution,
-        pane: &Range<usize>,
-        width: u16,
+        pane: DebugPane,
+        body: Range<usize>,
+        columns: Range<usize>,
         at: CellPosition,
-        open_on_click: bool,
+        ctrl: bool,
     ) -> Option<Self> {
-        let (row, col) = at;
-        let body = pane.start + 1..pane.end;
-        if !body.contains(&usize::from(row)) || col >= width {
+        let (row, col) = (usize::from(at.0), usize::from(at.1));
+        if !body.contains(&row) || !columns.contains(&col) {
             return None;
         }
-        let first = run.first_row(DebugPane::Output, body.len());
-        let row = first + usize::from(row) - body.start;
-        let anchor = hit(&run.output, row, usize::from(col))?;
+        let (lines, left) = match pane {
+            DebugPane::Output => (SelectionLines::Output(Arc::clone(&run.output)), 0),
+            DebugPane::Variables => {
+                let State::Paused(pause) = &run.state else {
+                    return None;
+                };
+                (
+                    SelectionLines::Variables(Arc::clone(&pause.inspector)),
+                    run.variables_left,
+                )
+            }
+        };
+        let first = run.first_row(pane, body.len());
+        let anchor = lines.hit(first + row - body.start, left + col - columns.start)?;
         Some(Self {
-            lines: Arc::clone(&run.output),
-            pane: pane.clone(),
-            width,
+            lines,
+            body,
+            columns,
+            left,
             first,
             down: at,
             anchor,
             head: None,
-            open_on_click,
+            open_on_click: ctrl && pane == DebugPane::Output,
         })
     }
 
-    pub fn fits(&self, pane: &Range<usize>, width: u16) -> bool {
-        self.pane == *pane && self.width == width
+    pub fn pane(&self) -> DebugPane {
+        match self.lines {
+            SelectionLines::Output(_) => DebugPane::Output,
+            SelectionLines::Variables(_) => DebugPane::Variables,
+        }
+    }
+
+    pub fn fits(&self, body: Range<usize>, columns: Range<usize>) -> bool {
+        self.body == body && self.columns == columns
     }
 
     fn position(&self, (row, col): CellPosition) -> Position {
-        let row = usize::from(row).clamp(self.pane.start + 1, self.pane.end - 1);
-        let index = self.first + row - (self.pane.start + 1);
-        hit(&self.lines, index, usize::from(col.min(self.width - 1))).unwrap_or_else(|| {
-            let line = self.lines.len() - 1;
-            let end = self.lines[line].len();
-            Position {
-                line,
-                start: end,
-                end,
-            }
-        })
+        let row = usize::from(row).clamp(self.body.start, self.body.end - 1);
+        let col = usize::from(col).clamp(self.columns.start, self.columns.end - 1);
+        let index = self.first + row - self.body.start;
+        self.lines
+            .hit(index, self.left + col - self.columns.start)
+            .unwrap_or_else(|| {
+                // A drag into unused rows selects through the last logical line.
+                let last = self.lines.rows() - 1;
+                self.lines
+                    .hit(last, usize::MAX)
+                    .expect("selection has an anchor")
+            })
     }
 
     pub fn extend(&mut self, at: CellPosition) {
@@ -85,11 +134,10 @@ impl OutputSelection {
     }
 
     pub fn scroll(&mut self, at: CellPosition, delta: isize) -> bool {
-        if !(self.pane.start + 1..self.pane.end).contains(&usize::from(at.0)) || at.1 >= self.width
-        {
+        if !self.body.contains(&usize::from(at.0)) || !self.columns.contains(&usize::from(at.1)) {
             return false;
         }
-        let last = self.lines.rows.saturating_sub(self.pane.len() - 1);
+        let last = self.lines.rows().saturating_sub(self.body.len());
         let first = self.first.saturating_add_signed(delta).min(last);
         if self.first == first {
             return false;
@@ -105,7 +153,7 @@ impl OutputSelection {
         if !(first.line..=last.line).contains(&row) {
             return 0..0;
         }
-        let line = &self.lines[row];
+        let line = self.lines.line(row);
         let start = if row == first.line { first.start } else { 0 };
         let end = if row == last.line {
             last.end
@@ -118,13 +166,13 @@ impl OutputSelection {
     pub fn draw_row(&self, out: &mut impl Write, offset: usize) -> io::Result<()> {
         let row = self.first + offset;
         if let Some((index, span)) = self.lines.segment(row) {
-            let line = &self.lines[index];
+            let line = self.lines.line(index);
             let selected = self.selected_bytes(index);
             // Only a real newline gets a selectable cell after the text.
             let end = span.end + usize::from(span.end == line.len());
             let highlight = selected.start.saturating_sub(span.start)
                 ..selected.end.min(end).saturating_sub(span.start);
-            highlighted_text(out, &line[span], 0, usize::from(self.width), highlight)?;
+            highlighted_text(out, &line[span], self.left, self.columns.len(), highlight)?;
         }
         Ok(())
     }
@@ -134,10 +182,10 @@ impl OutputSelection {
         let mut text = String::new();
         let mut image = None;
         for row in self.anchor.line.min(head.line)..=self.anchor.line.max(head.line) {
-            let line = &self.lines[row];
+            let line = self.lines.line(row);
             let bytes = self.selected_bytes(row);
             let selected = &line[bytes.start..bytes.end.min(line.len())];
-            if self.anchor.line == head.line {
+            if self.pane() == DebugPane::Output && self.anchor.line == head.line {
                 image = crate::image_viewer::selected_path(selected).map(ToOwned::to_owned);
             }
             text.extend(selected.chars().map(|ch| {
@@ -153,7 +201,10 @@ impl OutputSelection {
         }
         (!text.is_empty()).then_some(Update::Copy {
             text,
-            pane: "Output",
+            pane: match self.pane() {
+                DebugPane::Output => "Output",
+                DebugPane::Variables => "Variables",
+            },
             image,
         })
     }
@@ -170,10 +221,10 @@ impl OutputSelection {
         if self.head.is_some() || at != self.down {
             self.extend(at);
         } else if self.open_on_click
-            && (self.pane.start + 1..self.pane.end).contains(&usize::from(at.0))
-            && at.1 < self.width
+            && self.body.contains(&usize::from(at.0))
+            && self.columns.contains(&usize::from(at.1))
         {
-            let line = &self.lines[self.anchor.line];
+            let line = self.lines.line(self.anchor.line);
             if self.anchor.start == self.anchor.end {
                 return Update::Redraw;
             }

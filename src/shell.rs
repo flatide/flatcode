@@ -1,7 +1,7 @@
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::term::cell::Cell;
-use alacritty_terminal::term::{Config, Osc52, TermMode};
+use alacritty_terminal::term::{Config, Osc52, TermDamage, TermMode};
 use alacritty_terminal::{Grid, Term};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
@@ -207,6 +207,18 @@ impl Shell {
             io::ErrorKind::Unsupported,
             "the embedded shell requires a Unix terminal",
         ))
+    }
+
+    pub fn damaged_rows(&mut self) -> Vec<usize> {
+        let height = self.term.screen_lines();
+        match self.term.damage() {
+            TermDamage::Full => (0..height).collect(),
+            TermDamage::Partial(lines) => lines.map(|line| line.line).collect(),
+        }
+    }
+
+    pub fn reset_damage(&mut self) {
+        self.term.reset_damage();
     }
 
     pub fn screen(&self) -> &Grid<Cell> {

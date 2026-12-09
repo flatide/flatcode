@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import shutil
@@ -576,6 +577,12 @@ def debug_session(binary, directory):
         t.expect("Result: 8")
         t.send("\x1b[19~")  # F8
         t.expect("line 1:1 (entry)")
+        t.left("down", 65, 2)  # first word in the Variables pane (96 columns)
+        t.left("drag", 70, 2)
+        t.expect("\x1b[7mLocals")
+        t.left("up", 70, 2)
+        t.expect_clipboard("Locals")
+        t.expect("Variables selection copied")
         t.left("down", 4, 1)
         t.left("drag", 7, 1)
         t.send("\x03")  # copy the source during a drag at a breakpoint
@@ -1112,6 +1119,14 @@ def debug_shell_focus_session(binary, directory):
         t.send("\x14")  # open the terminal while inspecting variables
         frame = shell_frame()
         assert b"Debug paused | Output" in frame and b"value = 42" in frame
+        t.expect("flat-test$ ")
+        t.expect("\x1b[?25h")
+        for send, key, prompt in [(t.send, "a", "flat-test$ a"), (t.paste, "b", "flat-test$ ab")]:
+            send(key)
+            frame = t.expect(prompt) + t.expect("\x1b[?25h")
+            cleared = re.findall(rb"\x1b\[(\d+);1H\x1b\[0m\x1b\[2K", frame)
+            assert cleared == [b"13"], cleared  # only the shell prompt row
+        t.send("\x15")  # discard the test command
 
         t.send("\x07c")  # focus the debugger and continue
         t.expect("waiting-for-shell")
@@ -1236,7 +1251,9 @@ def shell_focus_session(binary, directory):
         t.expect("Saved focus.tee")
         assert path.read_text() == "return 1+2" + tail
         (directory / "focus.resume").touch()
-        assert b"Editor focused" in t.expect("job-finished")
+        frame = t.expect("job-finished")
+        assert b"Saved focus.tee" not in frame and b"Ln 1  Col" not in frame
+        t.expect("\x1b8")  # restore the editor cursor after painting background shell output
 
         # Page by the source pane height; a search prompt keeps keyboard focus.
         t.send("\x1b[6~")
@@ -1377,7 +1394,7 @@ while True:
         t.send("\x14")
         t.expect("Shell focused")
         t.send(f"{shlex.quote(sys.executable)} {watcher.name}\r")
-        expect_size(10, "Shell")
+        t.expect("PTY-10x96")
         t.left("down", 8, 12)
         t.left("drag", 8, 9)
         expect_size(13, "Shell")  # already resized with the button down
@@ -1434,7 +1451,7 @@ while True:
         t.send("\x14")
         t.expect("Shell focused")
         t.send(f"{shlex.quote(sys.executable)} {watcher.name}\r")
-        expect_size(1, "Shell", 30, 80)  # a new shell inherits the same preference
+        t.expect("PTY-1x80")  # a new shell inherits the same preference
         t.send("\x07\x11")
         t.exited()
 
@@ -1571,7 +1588,6 @@ def terminal_selection_session(binary, directory):
                "while [ ! -f reveal ]; do sleep 0.03; done; "
                "printf '\\033[2J\\033[Hnew-%s\\n' frame\r")
         t.expect(".한e\u0301.")
-        t.expect("Drag to copy")
         t.left("down", 3, 14)
         t.expect("Release to copy")
         t.left("drag", 3, 13)

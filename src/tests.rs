@@ -3,7 +3,7 @@ use crate::editor::{Editor, Mode, Panel};
 use crate::execution::{DebugPane, Execution, State};
 use crate::file::ScriptFile;
 use crate::language::{format_buffer, Syntax};
-use crate::screen::View;
+use crate::screen::{Update, View};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -75,7 +75,7 @@ fn typed(e: &mut Editor, s: &str) {
 fn paste(e: &mut Editor, s: &str) {
     e.handle(Event::Paste(s.into()), 10, || {
         panic!("bracketed paste queried the desktop")
-    })
+    });
 }
 
 fn system_paste(e: &mut Editor, value: &str) {
@@ -2328,6 +2328,62 @@ fn debugger_divider_resizes_both_panes_and_preserves_the_chosen_width() {
     key(&mut e, KeyCode::F(8));
     wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
     divider(&mut view, &mut e, size, 70);
+}
+
+#[test]
+fn variable_selection_tracks_panned_graphemes_and_scrolled_rows() {
+    let mut e = editor(
+        "a=1\nb=2\nname = \"한e\u{301}끝\"\nx=3\ny=4\nz=5\ndebug",
+        Mode::Standard,
+    );
+    let size = (75, 14);
+    let mut view = View::default();
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    key(&mut e, KeyCode::F(8));
+    wait_execution(
+        &mut e,
+        |r| matches!(&r.state, State::Paused(p) if p.reason == "debug"),
+    );
+    let run = e.execution.as_mut().unwrap();
+    let rows = run.variables().to_vec();
+    let index = rows.iter().position(|line| line.contains("한")).unwrap();
+    let line = &rows[index];
+    let byte = line.find('한').unwrap();
+    let left = crate::buffer::display_width(&line[..byte]);
+    run.variables_left = left;
+    run.variables_scroll = index - 1;
+    let first = run.first_row(DebugPane::Variables, 5);
+    assert!(first > 0);
+    let y = (1 + index - first) as u16;
+    let x = size.0 - e.variables_width(usize::from(size.0)) as u16;
+    let cursor = e.buffer.cursor();
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert!(screen
+        .contents_between(y, x, y, size.0)
+        .starts_with("한e\u{301}끝"));
+    view.handle(&mut e, mouse(down, x + 2, y), size);
+    view.handle(&mut e, mouse(drag, x + 1, y), size);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert!(screen.cell(y, x).unwrap().inverse());
+    assert!(matches!(view.handle(&mut e, mouse(up, x + 1, y), size),
+        Update::Copy {text, pane: "Variables", image: None} if text == "한e\u{301}"));
+
+    view.handle(&mut e, mouse(down, x, y), size);
+    view.handle(&mut e, mouse(drag, x, y + 1), size);
+    let end = crate::buffer::grapheme_at_column(&rows[index + 1], left).end;
+    let expected = format!("{}\n{}", &line[byte..], &rows[index + 1][..end]);
+    let copy = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(matches!(view.handle(&mut e, copy, size),
+        Update::Copy {text, pane: "Variables", image: None} if text == expected));
+    assert_eq!(cursor, e.buffer.cursor());
+    assert!(matches!(
+        e.execution.as_ref().unwrap().state,
+        State::Paused(_)
+    ));
 }
 
 #[test]

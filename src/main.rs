@@ -21,7 +21,7 @@ use crossterm::style::{Attribute, SetAttribute};
 use crossterm::terminal::{
     self, DisableLineWrap, EnableLineWrap, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use editor::{Editor, Mode};
+use editor::{Editor, Mode, Repaint};
 use std::ffi::OsString;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
@@ -219,43 +219,49 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>) -> io::Result<()> {
     let mut view = screen::View::default();
     let colors = std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty());
     let mut size = (0, 0);
-    let mut redraw = true;
+    let mut repaint = Repaint::All;
     while !editor.quit {
         let shell_update = editor.poll_shell();
-        let update = editor.poll_execution() || shell_update;
+        let execution_update = editor.poll_execution();
         // A mouse release can arrive in the same poll as a resize notification.
         let current_size = terminal::size()?;
-        if redraw || (!view.terminal_selection && update) || current_size != size {
+        if repaint == Repaint::All
+            || current_size != size
+            || (!view.terminal_selection && execution_update)
+        {
             size = current_size;
             editor.resize(size);
             view.draw(&mut output, &mut editor, size, colors)?;
+        } else if !view.terminal_selection && (shell_update || repaint == Repaint::Shell) {
+            view.draw_shell_update(&mut output, &mut editor, size, colors)?;
         }
         if let Some(timeout) = editor.poll_interval() {
             if !event::poll(timeout)? {
-                redraw = false;
+                repaint = Repaint::None;
                 continue;
             }
         }
-        redraw = match view.handle(&mut editor, event::read()?, size) {
-            screen::Update::None => false,
-            screen::Update::Redraw => true,
+        repaint = match view.handle(&mut editor, event::read()?, size) {
+            screen::Update::None => Repaint::None,
+            screen::Update::Shell => Repaint::Shell,
+            screen::Update::Redraw => Repaint::All,
             screen::Update::TerminalSelection(active) => {
                 if active {
                     execute!(output, DisableMouseCapture)?;
                 } else {
                     execute!(output, EnableMouseCapture)?;
                 }
-                true
+                Repaint::All
             }
             screen::Update::Copy { text, pane, image } => {
                 editor.copy_output_text(text, pane, image);
-                true
+                Repaint::All
             }
             screen::Update::OpenImage(path) => {
                 if let Some(run) = editor.execution.as_mut() {
                     editor.message = run.images.open(path, false);
                 }
-                true
+                Repaint::All
             }
         };
         if let Some(text) = editor.take_system_copy() {

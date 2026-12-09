@@ -67,7 +67,7 @@ pub struct Pause {
     pub at: Location,
     pub thread: String,
     pub reason: &'static str,
-    pub inspector: Vec<String>,
+    pub inspector: Arc<[String]>,
 }
 
 fn clipped(s: &str) -> String {
@@ -139,7 +139,7 @@ impl Pause {
             at,
             thread: frame.thread_name().into(),
             reason,
-            inspector,
+            inspector: inspector.into(),
         }
     }
 }

@@ -173,6 +173,13 @@ pub enum ResizablePane {
     Terminal,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Repaint {
+    None,
+    Shell,
+    All,
+}
+
 pub struct Editor {
     pub runtime: Option<PathBuf>,
     tabs: Vec<Document>,
@@ -664,10 +671,10 @@ impl Editor {
         event: Event,
         page: usize,
         read_clipboard: impl FnOnce() -> io::Result<String>,
-    ) {
+    ) -> Repaint {
         if let Event::Resize(width, height) = event {
             self.resize((width, height));
-            return;
+            return Repaint::All;
         }
         if matches!(event, Event::Key(k) if k.modifiers == KeyModifiers::ALT && k.code == KeyCode::Char('n'))
             && (self.diff.is_some()
@@ -676,11 +683,11 @@ impl Editor {
             if matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press) {
                 self.set_line_numbers(!self.show_line_numbers);
             }
-            return;
+            return Repaint::All;
         }
         if self.diff.is_some() {
             self.handle_diff(event, page.max(1));
-            return;
+            return Repaint::All;
         }
         if let Event::Key(k) = event {
             if k.kind != KeyEventKind::Release && matches!(self.panel, Panel::Editing) {
@@ -689,29 +696,29 @@ impl Editor {
                         if k.kind == KeyEventKind::Press {
                             self.set_wrap(!self.wrap_source);
                         }
-                        return;
+                        return Repaint::All;
                     }
                     // Traditional terminals encode Ctrl+backslash as Ctrl+4 (0x1c).
                     (KeyModifiers::CONTROL, KeyCode::Char('\\' | '4')) if !self.shell_focused() => {
                         let open = self.file_panes || self.buffer.split_side().is_none();
                         self.set_current_split(open);
-                        return;
+                        return Repaint::All;
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('l')) if !self.shell_focused() => {
                         if self.file_panes {
                             self.cycle_tab(true);
-                            return;
+                            return Repaint::All;
                         }
                         if let Some(side) = self.buffer.split_side() {
                             self.focus_pane(side.other());
-                            return;
+                            return Repaint::All;
                         }
                     }
                     (mods, KeyCode::Left | KeyCode::Right)
                         if mods == KeyModifiers::ALT && !self.shell_focused() =>
                     {
                         self.cycle_tab(k.code == KeyCode::Right);
-                        return;
+                        return Repaint::All;
                     }
                     (mods, KeyCode::Tab | KeyCode::BackTab)
                         if mods.contains(KeyModifiers::CONTROL) && !self.shell_focused() =>
@@ -719,7 +726,7 @@ impl Editor {
                         self.cycle_tab(
                             k.code == KeyCode::Tab && !mods.contains(KeyModifiers::SHIFT),
                         );
-                        return;
+                        return Repaint::All;
                     }
                     (
                         KeyModifiers::CONTROL,
@@ -733,17 +740,17 @@ impl Editor {
                             'd' => self.start_diff(),
                             _ => self.quit_all(),
                         }
-                        return;
+                        return Repaint::All;
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('t')) => {
                         self.toggle_shell();
-                        return;
+                        return Repaint::All;
                     }
                     (KeyModifiers::CONTROL, KeyCode::Char('g'))
                         if self.visible_shell().is_some() =>
                     {
                         self.focus_shell(!self.shell_focused());
-                        return;
+                        return Repaint::All;
                     }
                     (mods, KeyCode::Left | KeyCode::Right)
                         if mods == (KeyModifiers::ALT | KeyModifiers::SHIFT) =>
@@ -757,7 +764,7 @@ impl Editor {
                                 current - 1
                             };
                             self.set_variables_width(width, requested);
-                            return;
+                            return Repaint::All;
                         }
                     }
                     (mods, KeyCode::Up | KeyCode::Down) if mods.contains(KeyModifiers::ALT) => {
@@ -775,7 +782,7 @@ impl Editor {
                             let rows = self.pane_height(pane, self.size.1);
                             let delta = if k.code == KeyCode::Up { 1 } else { -1 };
                             self.set_pane_height(pane, rows.saturating_add_signed(delta));
-                            return;
+                            return Repaint::All;
                         }
                     }
                     _ => {}
@@ -783,12 +790,18 @@ impl Editor {
             }
         }
         if let Some(shell) = self.shell.as_mut().filter(|s| s.pane == ShellPane::Focused) {
+            let before = shell.screen().display_offset();
             match event {
                 Event::Key(k) if k.kind != KeyEventKind::Release => shell.key(k),
                 Event::Paste(s) => shell.paste(&s),
                 _ => {}
             }
-            return;
+            // Ordinary input is queued for the child. Its PTY echo drives the repaint.
+            return if before != shell.screen().display_offset() {
+                Repaint::Shell
+            } else {
+                Repaint::None
+            };
         }
         let tab = (self.active, self.tabs.len());
         let revision = self.buffer.revision;
@@ -815,6 +828,7 @@ impl Editor {
         if self.mode == Mode::ViNormal {
             self.buffer.clamp_vi();
         }
+        Repaint::All
     }
 
     pub fn visible_shell(&self) -> Option<&Shell> {
