@@ -1,7 +1,7 @@
 use crate::buffer::{Buffer, LineComment, Side, TAB_STOP};
 use crate::diff::Diff;
-use crate::execution::{DebugPane, Execution, Kind};
-use crate::file::ScriptFile;
+use crate::execution::{DebugPane, Execution, Kind, SourceBreakpoints};
+use crate::file::{path_key, ScriptFile};
 use crate::language::{self, Completion, Syntax};
 use crate::runtime::{CheckResult, SyntaxCheck};
 use crate::shell::{self, Shell, ShellPane};
@@ -9,7 +9,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use propertee_cli::args::Options;
 use propertee_core::interp::DebugCommand;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
@@ -494,115 +494,6 @@ impl Document {
         }
     }
 
-    fn launch_with(&mut self, kind: Kind, options: Options, runtime: Option<&Path>) {
-        self.reset_pending_input();
-        self.found = None;
-        // Finish cancelling the old worker before the new script can produce side effects.
-        self.execution.take_if(|r| r.active());
-        match Execution::start(
-            kind,
-            self.buffer.text(),
-            self.file.path.as_deref(),
-            &self.buffer.breakpoints,
-            options,
-            runtime,
-        ) {
-            Ok(run) => {
-                self.execution = Some(Box::new(run));
-                self.execution_revision = self.buffer.revision;
-            }
-            Err(e) => self.message = format!("Could not start {}: {e}", kind.name()),
-        }
-    }
-
-    fn breakpoint(&mut self) {
-        let action = if self.buffer.toggle_breakpoint() {
-            "set"
-        } else {
-            "removed"
-        };
-        self.message = format!("Breakpoint {action} at line {}", self.buffer.row() + 1);
-    }
-
-    fn execution_key(&mut self, key: KeyEvent, page: usize, runtime: Option<&Path>) -> bool {
-        let Some(run) = self.execution.as_deref_mut() else {
-            return false;
-        };
-        if !run.active() {
-            match (key.modifiers, key.code) {
-                (KeyModifiers::ALT, KeyCode::Char('o')) => {
-                    if key.kind == KeyEventKind::Press {
-                        let focus = !run.focused;
-                        self.focus_output(focus);
-                    }
-                    return true;
-                }
-                (KeyModifiers::NONE, KeyCode::F(12)) => {
-                    if key.kind == KeyEventKind::Press {
-                        self.execution = None;
-                        self.reset_pending_input();
-                    }
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        if !run.focused {
-            return false;
-        }
-        self.message.clear();
-        match key.code {
-            KeyCode::Enter | KeyCode::Char('m')
-                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
-            {
-                if let Some(path) = run.images.selected.take() {
-                    self.message = run.images.open(path, key.code == KeyCode::Char('m'));
-                }
-            }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => run.stop(),
-            KeyCode::Char(_) if !printable(key) => {}
-            KeyCode::Esc if !run.active() => self.focus_output(false),
-            KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => run.stop(),
-            KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
-                self.launch_with(Kind::Run, Options::default(), runtime)
-            }
-            KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
-                self.launch_with(Kind::Debug, Options::default(), runtime)
-            }
-            KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
-            KeyCode::F(10) | KeyCode::Char('n') => run.resume(DebugCommand::StepOver),
-            KeyCode::F(11) if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                run.resume(DebugCommand::StepOut)
-            }
-            KeyCode::Char('o') => run.resume(DebugCommand::StepOut),
-            KeyCode::F(11) | KeyCode::Char('s') => run.resume(DebugCommand::StepInto),
-            KeyCode::F(9) | KeyCode::Char('b') => {
-                self.buffer.toggle_breakpoint();
-                run.sync_breakpoints(&self.buffer.breakpoints);
-            }
-            KeyCode::Tab | KeyCode::BackTab
-                if matches!(run.state, crate::execution::State::Paused(_)) =>
-            {
-                run.pane = match run.pane {
-                    DebugPane::Variables => DebugPane::Output,
-                    DebugPane::Output => DebugPane::Variables,
-                };
-            }
-            KeyCode::Up | KeyCode::Char('k') => self.buffer.vertical(-1, false),
-            KeyCode::Down | KeyCode::Char('j') => self.buffer.vertical(1, false),
-            KeyCode::PageUp => run.scroll_rows(run.pane, -(page as isize), page),
-            KeyCode::PageDown => run.scroll_rows(run.pane, page as isize, page),
-            KeyCode::Home => run.scroll_rows(run.pane, -isize::MAX, page),
-            KeyCode::End => run.scroll_rows(run.pane, isize::MAX, page),
-            KeyCode::Left if run.pane == DebugPane::Variables => {
-                run.variables_left = run.variables_left.saturating_sub(8)
-            }
-            KeyCode::Right if run.pane == DebugPane::Variables => run.pan_right(page),
-            _ => {}
-        }
-        true
-    }
-
     fn complete(&mut self, indent: bool) {
         if self.buffer.selection().is_some() {
             if indent {
@@ -641,7 +532,148 @@ impl Editor {
     }
 
     fn launch(&mut self, kind: Kind, options: Options) {
-        self.tabs[self.active].launch_with(kind, options, self.runtime.as_deref());
+        let mut breaks = SourceBreakpoints::new();
+        if kind == Kind::Debug {
+            for (index, doc) in self.tabs.iter().enumerate() {
+                if doc.buffer.breakpoints.is_empty() {
+                    continue;
+                }
+                let source = if index == self.active {
+                    None
+                } else if let Some(path) = &doc.file.path {
+                    Some(path_key(path).to_string_lossy().into_owned())
+                } else {
+                    continue;
+                };
+                breaks.insert(source, doc.buffer.breakpoints.clone());
+            }
+        }
+        self.reset_pending_input();
+        self.found = None;
+        // Finish cancelling the old worker before the new script can produce side effects.
+        self.execution.take_if(|r| r.active());
+        match Execution::start(
+            kind,
+            self.buffer.text(),
+            self.file.path.as_deref(),
+            breaks,
+            options,
+            self.runtime.as_deref(),
+        ) {
+            Ok(run) => {
+                self.execution = Some(Box::new(run));
+                self.execution_revision = self.buffer.revision;
+            }
+            Err(e) => self.message = format!("Could not start {}: {e}", kind.name()),
+        }
+    }
+
+    fn breakpoint(&mut self) {
+        let action = if self.buffer.toggle_breakpoint() {
+            "set"
+        } else {
+            "removed"
+        };
+        self.sync_current_breakpoints();
+        self.message = format!("Breakpoint {action} at line {}", self.buffer.row() + 1);
+    }
+
+    fn sync_current_breakpoints(&mut self) {
+        let lines = self.buffer.breakpoints.clone();
+        if let Some(run) = &mut self.execution {
+            run.sync_breakpoints(None, &lines);
+        }
+        if let Some(path) = self.file.path.clone() {
+            self.sync_module_breakpoints(&path, &lines);
+        }
+    }
+
+    fn sync_module_breakpoints(&mut self, path: &Path, lines: &BTreeSet<u32>) {
+        let source = path_key(path).to_string_lossy().into_owned();
+        for (i, doc) in self.tabs.iter_mut().enumerate() {
+            if i != self.active {
+                if let Some(run) = &mut doc.execution {
+                    run.sync_breakpoints(Some(source.clone()), lines);
+                }
+            }
+        }
+    }
+
+    fn execution_key(&mut self, key: KeyEvent, page: usize) -> bool {
+        let doc = &mut self.tabs[self.active];
+        let Some(run) = doc.execution.as_deref_mut() else {
+            return false;
+        };
+        if !run.active() {
+            match (key.modifiers, key.code) {
+                (KeyModifiers::ALT, KeyCode::Char('o')) => {
+                    if key.kind == KeyEventKind::Press {
+                        let focus = !run.focused;
+                        self.focus_output(focus);
+                    }
+                    return true;
+                }
+                (KeyModifiers::NONE, KeyCode::F(12)) => {
+                    if key.kind == KeyEventKind::Press {
+                        self.execution = None;
+                        self.reset_pending_input();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if !run.focused {
+            return false;
+        }
+        doc.message.clear();
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('m')
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            {
+                if let Some(path) = run.images.selected.take() {
+                    doc.message = run.images.open(path, key.code == KeyCode::Char('m'));
+                }
+            }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => run.stop(),
+            KeyCode::Char(_) if !printable(key) => {}
+            KeyCode::Esc if !run.active() => self.focus_output(false),
+            KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => run.stop(),
+            KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
+                self.launch(Kind::Run, Options::default())
+            }
+            KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
+                self.launch(Kind::Debug, Options::default())
+            }
+            KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
+            KeyCode::F(10) | KeyCode::Char('n') => run.resume(DebugCommand::StepOver),
+            KeyCode::F(11) if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                run.resume(DebugCommand::StepOut)
+            }
+            KeyCode::Char('o') => run.resume(DebugCommand::StepOut),
+            KeyCode::F(11) | KeyCode::Char('s') => run.resume(DebugCommand::StepInto),
+            KeyCode::F(9) | KeyCode::Char('b') => self.breakpoint(),
+            KeyCode::Tab | KeyCode::BackTab
+                if matches!(run.state, crate::execution::State::Paused(_)) =>
+            {
+                run.pane = match run.pane {
+                    DebugPane::Variables => DebugPane::Output,
+                    DebugPane::Output => DebugPane::Variables,
+                };
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.buffer.vertical(-1, false),
+            KeyCode::Down | KeyCode::Char('j') => self.buffer.vertical(1, false),
+            KeyCode::PageUp => run.scroll_rows(run.pane, -(page as isize), page),
+            KeyCode::PageDown => run.scroll_rows(run.pane, page as isize, page),
+            KeyCode::Home => run.scroll_rows(run.pane, -isize::MAX, page),
+            KeyCode::End => run.scroll_rows(run.pane, isize::MAX, page),
+            KeyCode::Left if run.pane == DebugPane::Variables => {
+                run.variables_left = run.variables_left.saturating_sub(8)
+            }
+            KeyCode::Right if run.pane == DebugPane::Variables => run.pan_right(page),
+            _ => {}
+        }
+        true
     }
 
     pub fn new(file: ScriptFile, mode: Mode) -> Self {
@@ -1060,6 +1092,7 @@ impl Editor {
             self.prompt(PromptKind::SaveAs(then), String::new());
             return;
         };
+        let previous_path = self.file.path.clone();
         let result = self.check_save_path(&path).and_then(|()| {
             let doc = &mut self.tabs[self.active];
             doc.file.save(path.clone(), doc.buffer.text())?;
@@ -1072,6 +1105,12 @@ impl Editor {
         });
         match result {
             Ok(()) => {
+                if let Some(old) =
+                    previous_path.filter(|old| old != &path && path_key(old) != path_key(&path))
+                {
+                    self.sync_module_breakpoints(&old, &BTreeSet::new());
+                }
+                self.sync_current_breakpoints();
                 self.message = format!("Saved {}", path.display());
                 if let Some(action) = then {
                     self.finish(action)
@@ -1102,7 +1141,7 @@ impl Editor {
                 continue;
             };
             let was_positioned = run.location().is_some();
-            if run.poll(&doc.buffer.breakpoints) {
+            if run.poll() {
                 if !was_positioned {
                     if let Some(at) = run.entry_location() {
                         doc.buffer.go_to_source(at.line, at.column);
@@ -1455,7 +1494,7 @@ impl Editor {
                 {
                     return;
                 }
-                if self.tabs[self.active].execution_key(k, page, self.runtime.as_deref()) {
+                if self.execution_key(k, page) {
                     return;
                 }
             }

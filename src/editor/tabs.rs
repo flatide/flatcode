@@ -217,6 +217,9 @@ impl Editor {
     pub(super) fn finish(&mut self, action: Action) {
         match action {
             Action::Close if self.tabs.len() > 1 => {
+                if let Some(path) = self.file.path.clone() {
+                    self.sync_module_breakpoints(&path, &Default::default());
+                }
                 self.tabs.remove(self.active);
                 self.active = self.active.min(self.tabs.len() - 1);
                 if self.tabs.len() == 1 {

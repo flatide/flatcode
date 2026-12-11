@@ -5,10 +5,11 @@ use propertee_cli::{args::Options, file_module_resolver::FileModuleResolver, jav
 use propertee_core::ast::StmtKind;
 use propertee_core::coop::AbortHandle;
 use propertee_core::interp::{BreakReason, Breakpoints, DebugCommand, DebugFrame, Sink};
+use propertee_core::module::{ModuleRequest, ModuleResolver};
 use propertee_core::task::SimpleTaskRunner;
 use propertee_core::value::format;
 use propertee_core::{Engine, EngineError, HandlerOutcome, Outcome, TeeError, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
@@ -166,9 +167,13 @@ impl State {
     }
 }
 
+// None identifies the entry buffer, including an untitled one. Module IDs are real file paths.
+pub type SourceBreakpoints = BTreeMap<Option<String>, BTreeSet<u32>>;
+type LiveBreakpoints = BTreeMap<Option<String>, Breakpoints>;
+
 enum Notice {
     Line(String),
-    Attached(Breakpoints),
+    Attached(LiveBreakpoints),
     Pause(Pause),
     End(State, Option<String>),
 }
@@ -241,13 +246,14 @@ struct Request {
     options: Options,
     entry: String,
     root: PathBuf,
-    breaks: BTreeSet<u32>,
+    breaks: SourceBreakpoints,
 }
 
 impl Request {
     fn execute(
         &self,
         engine: &Engine,
+        resolver: &FileModuleResolver,
         events: &SyncSender<Notice>,
         cancel: &AbortHandle,
         commands: Receiver<Control>,
@@ -275,8 +281,27 @@ impl Request {
         let mut session = engine.session(&self.options.props, out, err);
         let abort = session.abort_handle();
         let _link = cancel.on_abort(move || abort.abort());
-        let live = session.debug_breakpoints();
-        *live.lock().unwrap_or_else(|e| e.into_inner()) = self.breaks.clone();
+        let mut program = session.parse(&self.text)?;
+        let mut live = LiveBreakpoints::from([(None, session.debug_breakpoints())]);
+        // Register the resolved imports even if their tabs are opened after the entry pause.
+        for import in &program.imports {
+            let request = ModuleRequest {
+                module_id: import.module_id(),
+                version: import.version.as_ref().and_then(|v| v.digits.parse().ok()),
+            };
+            if let Ok(Some(module)) = resolver.resolve(&request) {
+                let lines = session.debug_breakpoints_for(&module.source_id);
+                live.insert(Some(module.source_id), lines);
+            }
+        }
+        for (source, lines) in &self.breaks {
+            if let Some(target) = live.get(source) {
+                target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone_from(lines);
+            }
+        }
         if events.send(Notice::Attached(live)).is_err() {
             return Err(EngineError::Aborted);
         }
@@ -300,10 +325,9 @@ impl Request {
             }
         })));
         if !self.options.result_only {
-            session.eval_with(&self.text, true)?;
+            session.eval_parsed(program, true)?;
             return Ok(Some("Debug session finished".into()));
         }
-        let mut program = session.parse(&self.text)?;
         if matches!(
             program.stmts.last().map(|s| &s.kind),
             Some(StmtKind::Expr { .. })
@@ -335,13 +359,14 @@ impl Request {
                 } else {
                     SimpleTaskRunner::new()
                 };
+                let resolver = Arc::new(resolver);
                 let engine = wiring::engine(
                     Arc::new(runner),
                     std::mem::take(&mut self.options.script_args),
                     &self.entry,
-                    Arc::new(resolver),
+                    resolver.clone(),
                 );
-                self.execute(&engine, &events, &cancel, commands)
+                self.execute(&engine, &resolver, &events, &cancel, commands)
             });
         let error_location = |e: &TeeError| {
             Location::reported(e.source_id.as_deref().unwrap_or(&self.entry), e.line, e.col)
@@ -387,14 +412,15 @@ impl Request {
 
 enum Control {
     Resume(DebugCommand),
-    Breakpoints(BTreeSet<u32>),
+    Breakpoints(Option<String>, BTreeSet<u32>),
 }
 
 struct Worker {
     cancel: AbortHandle,
     commands: Sender<Control>,
     external: bool,
-    live: Option<Breakpoints>,
+    live: Option<LiveBreakpoints>,
+    pending_breaks: SourceBreakpoints,
     events: Option<Receiver<Notice>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -443,7 +469,7 @@ impl Execution {
         kind: Kind,
         source: &str,
         path: Option<&Path>,
-        breaks: &BTreeSet<u32>,
+        breaks: SourceBreakpoints,
         options: Options,
         runtime: Option<&Path>,
     ) -> io::Result<Self> {
@@ -462,7 +488,7 @@ impl Execution {
             options,
             entry: entry.clone(),
             root,
-            breaks: breaks.clone(),
+            breaks,
         };
         let (tx, rx) = mpsc::sync_channel(128);
         let (commands, replies) = mpsc::channel();
@@ -494,6 +520,7 @@ impl Execution {
                 commands,
                 events: Some(rx),
                 live: None,
+                pending_breaks: SourceBreakpoints::new(),
                 thread: Some(thread),
             }),
         })
@@ -523,14 +550,26 @@ impl Execution {
         }
     }
 
-    pub fn sync_breakpoints(&self, breaks: &BTreeSet<u32>) {
-        let Some(worker) = &self.worker else { return };
+    pub fn sync_breakpoints(&mut self, source: Option<String>, lines: &BTreeSet<u32>) {
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
+        if self.kind != Kind::Debug {
+            return;
+        }
         if worker.external {
-            let _ = worker.commands.send(Control::Breakpoints(breaks.clone()));
+            let _ = worker
+                .commands
+                .send(Control::Breakpoints(source, lines.clone()));
         } else if let Some(live) = &worker.live {
-            live.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone_from(breaks);
+            if let Some(target) = live.get(&source) {
+                target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone_from(lines);
+            }
+        } else {
+            worker.pending_breaks.insert(source, lines.clone());
         }
     }
 
@@ -625,7 +664,7 @@ impl Execution {
     }
 
     // A bounded batch keeps input responsive during an output-heavy run.
-    pub fn poll(&mut self, breaks: &BTreeSet<u32>) -> bool {
+    pub fn poll(&mut self) -> bool {
         let mut changed = false;
         for _ in 0..256 {
             let Some(worker) = &mut self.worker else {
@@ -640,7 +679,9 @@ impl Execution {
                 Ok(Notice::Line(line)) => self.line(line),
                 Ok(Notice::Attached(live)) => {
                     worker.live = Some(live);
-                    self.sync_breakpoints(breaks);
+                    for (source, lines) in std::mem::take(&mut worker.pending_breaks) {
+                        self.sync_breakpoints(source, &lines);
+                    }
                 }
                 Ok(Notice::Pause(p)) if !matches!(self.state, State::Stopping) => {
                     self.state = State::Paused(p);

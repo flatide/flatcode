@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub enum Selection {
     Auto,
@@ -53,6 +54,46 @@ impl Temporary {
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn lists_option(help: &str, option: &str) -> bool {
+    help.lines()
+        .any(|line| line.split_whitespace().next() == Some(option))
+}
+
+// Probe without passing the script. Retrying a run to discover its options could
+// repeat file writes or shell commands.
+pub fn supports_show_result(runtime: &Path, cancelled: impl Fn() -> bool) -> io::Result<bool> {
+    let (capture, file) = Temporary::create()?;
+    let mut child = Command::new(runtime)
+        .process_group(0)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(file)
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Ok(false);
+            }
+            let mut bytes = Vec::new();
+            File::open(&capture.0)?
+                .take(65536)
+                .read_to_end(&mut bytes)?;
+            return Ok(lists_option(
+                &String::from_utf8_lossy(&bytes),
+                "--show-result",
+            ));
+        }
+        if cancelled() || Instant::now() >= deadline {
+            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+            child.wait()?;
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -115,10 +156,7 @@ impl SyntaxCheck {
                     "runtime --help failed ({status})"
                 )));
             }
-            if !text
-                .lines()
-                .any(|line| line.split_whitespace().next() == Some("--check"))
-            {
+            if !lists_option(&text, "--check") {
                 return Ok(Some(CheckResult::Builtin));
             }
             let file = File::create(&self.capture.0)?;

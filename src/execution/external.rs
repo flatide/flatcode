@@ -1,6 +1,6 @@
 //! Run the current buffer in an isolated runtime process; only stdin/stdout carry DAP.
 use super::{dap, AbortHandle, Control, Kind, Location, Notice, Request, State, LINE_BYTES};
-use crate::runtime::{diagnostic_position, Temporary};
+use crate::runtime::{diagnostic_position, supports_show_result, Temporary};
 use propertee_core::value::{format, Value};
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::io::{self, BufRead, BufReader, Read};
@@ -133,6 +133,8 @@ fn execute(
         }
         if request.options.result_only {
             cmd.arg("--result-only");
+        } else if supports_show_result(runtime, || cancel.is_aborted()).unwrap_or(false) {
+            cmd.arg("--show-result");
         }
         if !request.options.props.is_empty() {
             let props = format::json(&Value::object(request.options.props.clone()))

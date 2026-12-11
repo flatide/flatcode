@@ -2070,6 +2070,32 @@ def external_runtime_session(binary, directory, runtime):
         t.exited()
     assert script.read_text() == 'PRINT("on disk")'
 
+    # Exercise module breakpoints configured before launch and added to a paused session.
+    script.write_text("import math as m\na = 1\nx = m::inc(a)\nreturn m::inc(x)")
+    next_tab = "\x1b[1;3C"
+    f8, f9 = "\x1b[19~", "\x1b[20~"
+    for before_launch in (True, False):
+        with Terminal(binary, project, "--standard", "--runtime", runtime, script.name,
+                      "math.tee", columns=240) as t:
+            t.expect("F1 Help")
+            if not before_launch:
+                t.send(f8)
+                t.expect("line 2:1 (entry)")
+            t.send(next_tab + "\x1b[B" + f9)
+            t.expect("Breakpoint set at line 2")
+            t.send(next_tab + f8)
+            if before_launch:
+                t.expect("line 2:1 (entry)")
+                t.send(f8)
+            t.expect("line 2:5 (breakpoint)")
+            t.expect("math.tee")
+            t.send(next_tab + f9)
+            t.expect("Breakpoint removed at line 2")
+            t.send(next_tab + f8)
+            t.expect("Debug finished | Output")
+            t.send("\x11")
+            t.exited()
+
     # Recalled options and quoted arguments must survive both argv and DAP serialization.
     state = directory / "state"
     history = state / "flatcode/run-args.history"

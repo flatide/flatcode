@@ -1962,6 +1962,65 @@ fn editing_after_an_error_keeps_the_diagnostic_without_marking_changed_source() 
     assert!(e.execution.is_none());
 }
 
+#[test]
+fn external_run_requests_logs_and_result_only_when_supported() {
+    use crate::execution::Kind;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new();
+    let runtime = dir.path("propertee2");
+    let runs = dir.path("runs");
+    let script = dir.path("entry.tee");
+    let source = "PRINT(\"log\")\nreturn 42";
+    for (supported, result_only, expected) in [
+        (true, false, vec!["log", "Result: 42"]),
+        (false, false, vec!["log"]),
+        (true, true, vec!["42"]),
+    ] {
+        let option = if supported {
+            "--show-result"
+        } else {
+            "--other"
+        };
+        fs::write(
+            &runtime,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--help" ]; then echo '  {option}  available option'; exit; fi
+cd "$2" || exit 1
+echo run >> runs
+case "$3" in
+    --result-only) echo 42 ;;
+    --show-result) echo log; echo 'Result: 42' ;;
+    *) echo log ;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&runs, "").unwrap();
+        let mut e = editor(source, Mode::Standard);
+        e.execution = Some(Box::new(
+            Execution::start(
+                Kind::Run,
+                source,
+                Some(&script),
+                Default::default(),
+                Options {
+                    result_only,
+                    ..Options::default()
+                },
+                Some(&runtime),
+            )
+            .unwrap(),
+        ));
+        let run = wait_execution(&mut e, |r| !r.active());
+        assert!(matches!(run.state, State::Finished));
+        assert_eq!(run.output.iter().collect::<Vec<_>>(), expected);
+        assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n");
+    }
+}
+
 fn result_only_session(source: &str, kind: crate::execution::Kind) -> Box<Execution> {
     let mut e = editor(source, Mode::Standard);
     let options = Options {
@@ -1969,7 +2028,7 @@ fn result_only_session(source: &str, kind: crate::execution::Kind) -> Box<Execut
         ..Options::default()
     };
     e.execution = Some(Box::new(
-        Execution::start(kind, source, None, &e.buffer.breakpoints, options, None).unwrap(),
+        Execution::start(kind, source, None, Default::default(), options, None).unwrap(),
     ));
     loop {
         let run = wait_execution(&mut e, |r| {
@@ -2619,6 +2678,55 @@ fn debugger_steps_into_over_and_out_with_live_breakpoints_and_scopes() {
     let run = wait_execution(&mut e, |r| !r.active());
     assert!(matches!(run.state, State::Finished));
     assert!(run.output.iter().any(|s| s == "8"));
+}
+
+#[test]
+fn imported_module_breakpoints_follow_the_resolved_file_and_update_while_paused() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    let module = dir.path("math.2.tee");
+    let other = dir.path("math.1.tee");
+    let function = "function inc(n) do\n    result = n + 1\n    return result\nend";
+    for path in [&module, &other] {
+        fs::write(path, function).unwrap();
+    }
+    fs::write(
+        &entry,
+        "import math as m\na = 1\nb = m::inc(a)\nreturn m::inc(b)",
+    )
+    .unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![entry, other, module.clone()]).unwrap();
+    e.select_tab(1);
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::F(9)); // This version and the entry both have a line 2.
+    e.select_tab(2);
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::F(9));
+
+    e.select_tab(0);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    let check_stop = |e: &mut Editor, line| {
+        key(e, KeyCode::F(8));
+        let run = wait_execution(e, |r| !r.active() || matches!(r.state, State::Paused(_)));
+        assert!(
+            matches!(&run.state, State::Paused(p) if p.reason == "breakpoint"
+            && p.at.line == line && Path::new(&p.at.source) == module.canonicalize().unwrap())
+        );
+    };
+    check_stop(&mut e, 3);
+    e.select_tab(2);
+    key(&mut e, KeyCode::F(9)); // Clear the only breakpoint on this module.
+    key(&mut e, KeyCode::Up);
+    key(&mut e, KeyCode::F(9));
+    e.select_tab(0);
+    check_stop(&mut e, 2);
+    key(&mut e, KeyCode::F(8));
+    let run = wait_execution(&mut e, |r| {
+        !r.active() || matches!(r.state, State::Paused(_))
+    });
+    assert!(matches!(run.state, State::Finished));
 }
 
 #[test]

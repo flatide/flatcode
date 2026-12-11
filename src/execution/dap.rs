@@ -62,7 +62,7 @@ impl Client<'_> {
         }
     }
 
-    fn breakpoints(&mut self, lines: &BTreeSet<u32>) -> io::Result<()> {
+    fn breakpoints(&mut self, source: Option<&str>, lines: &BTreeSet<u32>) -> io::Result<()> {
         let points = lines
             .iter()
             .map(|&line| obj([("line", Value::Int(i64::from(line)))]).into())
@@ -70,7 +70,10 @@ impl Client<'_> {
         self.request(
             "setBreakpoints",
             obj([
-                ("source", obj([("path", self.output.program.into())]).into()),
+                (
+                    "source",
+                    obj([("path", source.unwrap_or(self.output.program).into())]).into(),
+                ),
                 ("breakpoints", points.into()),
             ]),
         )?;
@@ -190,7 +193,12 @@ impl Client<'_> {
         )?;
         // ProperTee 0.5.1 ignores stopOnEntry. Temporary breakpoints find the first
         // executable line even when a newer runtime accepts syntax unknown to the editor.
-        let mut breaks = request.breaks.clone();
+        let mut entry_breaks = request.breaks.get(&None).cloned().unwrap_or_default();
+        for (source, lines) in &request.breaks {
+            if source.is_some() {
+                self.breakpoints(source.as_deref(), lines)?;
+            }
+        }
         let entry_points = request
             .text
             .lines()
@@ -198,7 +206,7 @@ impl Client<'_> {
             .filter(|(_, line)| !line.trim().is_empty())
             .map(|(i, _)| (i + 1) as u32)
             .collect();
-        self.breakpoints(&entry_points)?;
+        self.breakpoints(None, &entry_points)?;
         self.request("configurationDone", Obj::new())?;
         let mut first = true;
         let mut thread_id = 0;
@@ -217,10 +225,11 @@ impl Client<'_> {
                         };
                         self.request(name, obj([("threadId", thread_id.into())]))?;
                     }
-                    Control::Breakpoints(lines) => {
-                        breaks = lines;
-                        if !first {
-                            self.breakpoints(&breaks)?;
+                    Control::Breakpoints(source, lines) => {
+                        if source.is_some() || !first {
+                            self.breakpoints(source.as_deref(), &lines)?;
+                        } else {
+                            entry_breaks = lines;
                         }
                     }
                 }
@@ -239,7 +248,7 @@ impl Client<'_> {
                 "output" => self.output_event(&frame)?,
                 "stopped" => {
                     if first {
-                        self.breakpoints(&breaks)?;
+                        self.breakpoints(None, &entry_breaks)?;
                     }
                     let body = as_map(frame.get("body"));
                     thread_id = int_or_zero(body.get("threadId"));
