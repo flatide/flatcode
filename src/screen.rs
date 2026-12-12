@@ -1593,9 +1593,9 @@ impl View {
         let source_cursor = active
             .cursor(b, col, &panes.source.rows)
             .filter(|_| b.in_visual() || b.cursor() >= b.selection_anchor());
+        let editing = matches!(e.panel, Panel::Editing) && !shell_focused;
         let matching = if source_cursor.is_some()
-            && matches!(e.panel, Panel::Editing)
-            && !shell_focused
+            && editing
             && !self.terminal_selection
             && focused_run.is_none()
             && b.selection().is_none()
@@ -1898,7 +1898,15 @@ impl View {
             } else {
                 SetCursorStyle::SteadyBar
             };
-            queue!(out, MoveTo(x as u16, y as u16), shape, Show)?;
+            queue!(out, MoveTo(x as u16, y as u16), shape)?;
+            // Keep the caret at the match start without reversing the first cell twice.
+            let on_match = editing
+                && e.found
+                    .as_ref()
+                    .is_some_and(|hit| hit.contains(&b.cursor()));
+            if !on_match {
+                queue!(out, Show)?;
+            }
         }
         out.flush()?;
         if let Some(shell) = &mut e.shell {

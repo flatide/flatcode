@@ -866,6 +866,52 @@ fn standard_selection_clipboard_and_wrapping_search() {
 }
 
 #[test]
+fn find_highlights_the_entire_match_without_a_block_cursor_on_the_first_cell() {
+    let mut e = editor_for(Some("search.tee"), " abc abc ", Mode::Standard);
+    e.show_line_numbers = false;
+    let mut view = View::default();
+    ctrl(&mut e, 'f');
+    typed(&mut e, "abc");
+    for (keycode, modifiers, start) in [
+        (KeyCode::Enter, KeyModifiers::NONE, 1),
+        (KeyCode::F(3), KeyModifiers::NONE, 5),
+        (KeyCode::F(3), KeyModifiers::SHIFT, 1),
+    ] {
+        modified(&mut e, keycode, modifiers);
+        let screen = rendered(&mut view, &mut e, (40, 8), true);
+        for col in 0..9 {
+            assert_eq!(
+                screen.cell(0, col).unwrap().inverse(),
+                (start..start + 3).contains(&col)
+            );
+        }
+        assert_eq!(screen.cursor_position(), (0, start));
+        assert!(screen.hide_cursor());
+    }
+    typed(&mut e, "x");
+    assert_eq!(e.buffer.text(), " xabc abc ");
+    let screen = rendered(&mut view, &mut e, (40, 8), true);
+    assert!(!screen.hide_cursor());
+    assert!(!screen.cell(0, 2).unwrap().inverse());
+}
+
+#[test]
+fn vi_find_highlights_a_single_wide_character() {
+    let mut e = editor("a한b", Mode::ViNormal);
+    e.show_line_numbers = false;
+    let mut view = View::default();
+    typed(&mut e, "/한");
+    key(&mut e, KeyCode::Enter);
+    let screen = rendered(&mut view, &mut e, (40, 8), false);
+    assert_eq!(screen.cell(0, 1).unwrap().contents(), "한");
+    assert!(screen.cell(0, 1).unwrap().inverse());
+    assert!(!screen.cell(0, 3).unwrap().inverse());
+    assert!(screen.hide_cursor());
+    typed(&mut e, "l");
+    assert!(!rendered(&mut view, &mut e, (40, 8), false).hide_cursor());
+}
+
+#[test]
 fn system_paste_replaces_the_selection_once_and_preserves_it_for_an_empty_clipboard() {
     let mut e = editor("first\r\nold", Mode::Standard);
     ctrl(&mut e, 'c');
