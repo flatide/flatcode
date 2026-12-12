@@ -408,7 +408,12 @@ impl Document {
             self.message = "Formatting is off for plain text".into();
             return;
         }
-        self.message = match language::format_buffer(&mut self.buffer) {
+        let result = if self.file.has_extension("json") {
+            language::format_json_buffer(&mut self.buffer)
+        } else {
+            language::format_buffer(&mut self.buffer)
+        };
+        self.message = match result {
             Ok(true) => "Formatted".into(),
             Ok(false) => "Already formatted".into(),
             Err(e) => e,

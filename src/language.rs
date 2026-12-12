@@ -415,8 +415,18 @@ pub fn format_buffer(buffer: &mut Buffer) -> Result<bool, String> {
             "Format stopped because it would change the script’s tokens.".into()
         }
     })?;
+    Ok(apply_format(buffer, &formatted))
+}
+
+pub fn format_json_buffer(buffer: &mut Buffer) -> Result<bool, String> {
+    let formatted = format::json(buffer.text())?;
+    Ok(apply_format(buffer, &formatted))
+}
+
+fn apply_format(buffer: &mut Buffer, formatted: &str) -> bool {
+    let source = buffer.text();
     if formatted == source {
-        return Ok(false);
+        return false;
     }
     // The formatter preserves the tokens. Keep the caret before the same non-space character.
     let count = source[..buffer.cursor()]
@@ -428,6 +438,6 @@ pub fn format_buffer(buffer: &mut Buffer) -> Result<bool, String> {
         .filter(|(_, c)| !c.is_whitespace())
         .nth(count)
         .map_or(formatted.len(), |(at, _)| at);
-    buffer.replace(0..source.len(), &formatted, cursor);
-    Ok(true)
+    buffer.replace(0..source.len(), formatted, cursor);
+    true
 }

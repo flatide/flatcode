@@ -645,6 +645,61 @@ fn formatting_is_an_undoable_edit_and_partial_tokens_are_preserved() {
 }
 
 #[test]
+fn json_formatting_puts_each_entry_on_its_own_line_without_rewriting_values() {
+    let source = r#"{"z":[1.20e-03,{"a":"한, \":{}[]\u0020","a":null},true],"b": [ ],"c":{ }}"#;
+    let expected = r#"{
+    "z": [
+        1.20e-03,
+        {
+            "a": "한, \":{}[]\u0020",
+            "a": null
+        },
+        true
+    ],
+    "b": [],
+    "c": {}
+}"#;
+    let mut e = editor_for(Some("config.JsOn"), source, Mode::Standard);
+    let at = source.find('한').unwrap();
+    e.buffer.go(at, false);
+    key(&mut e, KeyCode::F(4));
+    assert_eq!(e.buffer.text(), expected);
+    assert_eq!(e.buffer.cursor(), expected.find('한').unwrap());
+    key(&mut e, KeyCode::F(4));
+    assert_eq!(e.message, "Already formatted");
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), source);
+    assert_eq!(e.buffer.cursor(), at);
+}
+
+#[test]
+fn vi_format_expands_json_arrays_and_preserves_crlf_and_script_layout() {
+    let source = "[1,2,[3]]\r\n";
+    for (file, expected) in [
+        (
+            "items.json",
+            "[\r\n    1,\r\n    2,\r\n    [\r\n        3\r\n    ]\r\n]\r\n",
+        ),
+        ("items.tee", "[1, 2, [3]]\r\n"),
+    ] {
+        let mut e = editor_for(Some(file), source, Mode::ViNormal);
+        typed(&mut e, ":format");
+        key(&mut e, KeyCode::Enter);
+        assert_eq!(e.buffer.text(), expected);
+    }
+}
+
+#[test]
+fn invalid_json_is_left_untouched_when_formatting() {
+    let source = r#"{"items":[1,2,]}"#;
+    let mut e = editor_for(Some("items.json"), source, Mode::Standard);
+    key(&mut e, KeyCode::F(4));
+    assert!(e.message.contains("Invalid JSON"), "{}", e.message);
+    assert_eq!(e.buffer.text(), source);
+    assert_eq!(e.buffer.revision, 0);
+}
+
+#[test]
 fn formatting_preserves_multiline_tokens_and_aligns_continuations_and_comments() {
     let source =
         "x=\n MAP(\n a,- n\n)\nliteral= \"한\r\n   \\\"끝\"\n/* raw\n  z */\nz=1        // hi\t\n";

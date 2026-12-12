@@ -213,14 +213,54 @@ fn signature(source: &str) -> impl Iterator<Item = (PieceKind, &str)> {
         .map(|p| (p.kind, token_text(p, source)))
 }
 
-pub(super) fn format(source: &str) -> Result<String, FormatError> {
-    let newline = source.find(['\r', '\n']).map_or("\n", |i| {
+fn line_ending(source: &str) -> &str {
+    source.find(['\r', '\n']).map_or("\n", |i| {
         if source[i..].starts_with("\r\n") {
             "\r\n"
         } else {
             &source[i..i + 1]
         }
-    });
+    })
+}
+
+pub(super) fn json(source: &str) -> Result<String, String> {
+    // Validate first, then copy the original tokens to preserve duplicate keys,
+    // string escapes and the exact spelling of numbers, including exponents.
+    propertee_core::value::json::parse(source).map_err(|err| format!("Format stopped. {err}"))?;
+    let newline = line_ending(source);
+    let mut out = String::with_capacity(source.len());
+    let mut depth = 0;
+    let mut previous = "";
+    for (_, text) in signature(source) {
+        let closing = matches!(text, "}" | "]");
+        if closing {
+            depth -= 1;
+        }
+        let new_line = match previous {
+            "{" | "[" => !closing,
+            "," => true,
+            _ => closing,
+        };
+        if new_line {
+            out.push_str(newline);
+            out.extend(std::iter::repeat_n(' ', depth * TAB_STOP));
+        } else if previous == ":" {
+            out.push(' ');
+        }
+        out.push_str(text);
+        if matches!(text, "{" | "[") {
+            depth += 1;
+        }
+        previous = text;
+    }
+    if source.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']) {
+        out.push_str(newline);
+    }
+    Ok(out)
+}
+
+pub(super) fn format(source: &str) -> Result<String, FormatError> {
+    let newline = line_ending(source);
     let mut out = String::with_capacity(source.len());
     let mut layout = Layout::default();
     let mut unclosed_comment = None;
