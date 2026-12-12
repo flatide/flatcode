@@ -1178,6 +1178,152 @@ fn session_tracks_save_as_and_starts_blank_if_nothing_remains() {
 }
 
 #[test]
+fn session_restores_file_pane_widths_visible_group_and_view_settings() {
+    use crate::editor::ResizablePane;
+    let dir = Scratch::new();
+    let state = dir.path("state");
+    let paths = ["a", "b", "c", "d"].map(|name| dir.path(name));
+    for path in &paths {
+        fs::write(path, "0123456789".repeat(30)).unwrap();
+    }
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    let mut view = View::default();
+    e.split_open_files();
+    e.set_divider_ratio(4, 1, (1, 3));
+    e.set_divider_ratio(4, 2, (3, 5));
+    e.set_divider_ratio(2, 1, (1, 4));
+    e.set_pane_preference(ResizablePane::Terminal, Some(8));
+    e.set_pane_preference(ResizablePane::Output, Some(6));
+    e.preferred_variables_cols = Some(32);
+    modified(&mut e, KeyCode::Char('n'), KeyModifiers::ALT);
+    modified(&mut e, KeyCode::Char('w'), KeyModifiers::ALT);
+    e.select_tab(3);
+    let size = (33, 9);
+    rendered(&mut view, &mut e, size, false);
+    e.select_tab(2);
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 6, 2), size);
+    let before = rendered(&mut view, &mut e, size, false);
+    assert!(e.buffer.view.viewport.wrap_offset > 0);
+    view.handle(
+        &mut e,
+        Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)),
+        size,
+    );
+    e.save_session(&state).unwrap();
+    let mut restored = Editor::from_session(Mode::Standard, &state).unwrap();
+    assert!(restored.file_panes && restored.wrap_source && !restored.show_line_numbers);
+    assert_eq!((restored.active_tab(), restored.first_file_pane), (2, 2));
+    assert_eq!(restored.pane_preference(ResizablePane::Terminal), Some(8));
+    assert_eq!(restored.pane_preference(ResizablePane::Output), Some(6));
+    assert_eq!(restored.preferred_variables_cols, Some(32));
+    let mut new_view = View::default();
+    let after = rendered(&mut new_view, &mut restored, size, false);
+    assert_eq!(after.contents(), before.contents());
+    assert_eq!(after.hide_cursor(), before.hide_cursor());
+    for width in [100, 140, 27, 3] {
+        let size = (width, 12);
+        let a = rendered(&mut view, &mut e, size, false);
+        let b = rendered(&mut new_view, &mut restored, size, false);
+        assert_eq!(a.contents(), b.contents());
+    }
+}
+
+#[test]
+fn session_restores_both_views_of_a_file_and_the_focused_side() {
+    let dir = Scratch::new();
+    let state = dir.path("state");
+    let path = dir.path("rows.tee");
+    let lines: String = (1..=40)
+        .map(|n| format!("// row {n:02} {}\n", "x".repeat(80)))
+        .collect();
+    fs::write(&path, lines).unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![path]).unwrap();
+    let mut view = View::default();
+    let size = (85, 12);
+    ctrl(&mut e, '4');
+    e.set_divider_ratio(2, 1, (1, 3));
+    e.buffer.go_to_source(36, 76);
+    rendered(&mut view, &mut e, size, false);
+    ctrl(&mut e, 'l');
+    e.buffer.go_to_source(4, 2);
+    let before = rendered(&mut view, &mut e, size, false);
+    assert_eq!(e.buffer.split_side(), Some(Side::Left));
+    assert!(e.buffer.view_on(Side::Right).viewport.left > 0);
+    e.save_session(&state).unwrap();
+    let mut restored = Editor::from_session(Mode::Standard, &state).unwrap();
+    let after = rendered(&mut View::default(), &mut restored, size, false);
+    assert_eq!(after.contents(), before.contents());
+    assert_eq!(after.cursor_position(), before.cursor_position());
+    ctrl(&mut restored, 'l');
+    assert_eq!(restored.buffer.split_side(), Some(Side::Right));
+    assert_eq!((restored.buffer.row(), restored.buffer.column()), (35, 76));
+    restored.save_session(&state).unwrap();
+    let right = Editor::from_session(Mode::Standard, &state).unwrap();
+    assert_eq!(right.buffer.split_side(), Some(Side::Right));
+    assert_eq!(right.buffer.view_on(Side::Left).cursor(), e.buffer.cursor());
+}
+
+#[test]
+fn session_reopens_the_compared_pair_and_handles_missing_files() {
+    let dir = Scratch::new();
+    let state = dir.path("state");
+    let paths = ["a", "b", "c"].map(|name| dir.path(name));
+    for path in &paths {
+        fs::write(path, "line\n".repeat(40)).unwrap();
+    }
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    ctrl(&mut e, '4');
+    e.split_open_files();
+    e.select_tab(1);
+    typed(&mut e, "discard");
+    e.select_tab(0);
+    ctrl(&mut e, 'd');
+    key(&mut e, KeyCode::Tab);
+    key(&mut e, KeyCode::End);
+    let cursor = e.diff.as_ref().unwrap().cursor;
+    ctrl(&mut e, 'q');
+    typed(&mut e, "d");
+    assert!(e.quit);
+    e.save_session(&state).unwrap();
+    fs::remove_file(&paths[1]).unwrap();
+    let mut restored = Editor::from_session(Mode::Standard, &state).unwrap();
+    let diff = restored.diff.as_ref().unwrap();
+    assert_eq!((diff.right_tab, diff.cursor), (1, cursor));
+    key(&mut restored, KeyCode::Esc);
+    assert!(restored.file_panes);
+    ctrl(&mut restored, 'p');
+    assert_eq!(restored.buffer.split_side(), Some(Side::Right));
+    fs::remove_file(&paths[2]).unwrap();
+    let one = Editor::from_session(Mode::Standard, &state).unwrap();
+    assert!(one.diff.is_none() && !one.file_panes);
+    assert_eq!(one.tabs().len(), 1);
+}
+
+#[test]
+fn sessions_without_layout_records_load_and_invalid_dividers_are_ignored() {
+    let dir = Scratch::new();
+    let path = dir.path("old.tee");
+    fs::write(&path, "line\ntext").unwrap();
+    let old = format!("flatcode-tabs-v1\x001\t1\t2\t{}\0", path.display());
+    fs::write(dir.path("session"), &old).unwrap();
+    let old_editor = Editor::from_session(Mode::Standard, &dir.0).unwrap();
+    assert_eq!(
+        (old_editor.buffer.row(), old_editor.buffer.column()),
+        (1, 2)
+    );
+    assert!(old_editor.show_line_numbers && !old_editor.wrap_source && !old_editor.file_panes);
+    fs::write(
+        dir.path("session"),
+        format!("{old}@mirror 1 0\0@dividers 3 4 1 4\0@view bad\0"),
+    )
+    .unwrap();
+    let mut e = Editor::from_session(Mode::Standard, &dir.0).unwrap();
+    assert_eq!(e.divider_ratio(2, 1), (1, 2));
+    e.file_panes = true;
+    assert_eq!(e.divider_ratio(3, 1), (1, 3));
+}
+
+#[test]
 fn tabs_keep_selection_undo_and_breakpoints_and_share_the_clipboard() {
     let dir = Scratch::new();
     let a = dir.path("a.tee");

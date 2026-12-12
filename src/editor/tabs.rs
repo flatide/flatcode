@@ -211,9 +211,12 @@ impl Editor {
             .map(|i| (self.active + i) % count)
             .filter(|&i| self.tabs[i].dirty())
             .collect();
+        let diff = self.diff.take().map(Box::new);
         self.finish(Action::Quit {
             remaining: dirty,
             active: self.active,
+            first_file_pane: self.first_file_pane,
+            diff,
         });
     }
 
@@ -245,13 +248,22 @@ impl Editor {
             Action::Quit {
                 mut remaining,
                 active,
+                first_file_pane,
+                diff,
             } => {
                 if let Some(index) = remaining.pop() {
                     self.select_tab(index);
-                    self.panel = Panel::Confirm(Action::Quit { remaining, active });
+                    self.panel = Panel::Confirm(Action::Quit {
+                        remaining,
+                        active,
+                        first_file_pane,
+                        diff,
+                    });
                 } else {
-                    // Save the tab the user was editing, not the last confirmation prompt.
+                    // Prompts can move the focus and scroll the visible group of panes.
                     self.active = active;
+                    self.first_file_pane = first_file_pane;
+                    self.diff = diff.map(|d| *d);
                     self.quit = true;
                 }
             }

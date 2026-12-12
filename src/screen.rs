@@ -71,7 +71,6 @@ const HELP: &[&str] = &[
 pub struct View {
     drag: Option<MouseDrag>,
     edge_scroll: Option<EdgeScroll>,
-    first_file_pane: usize,
     pub terminal_selection: bool,
     shell_offset: usize,
     shell_hint: String,
@@ -244,7 +243,7 @@ impl PaneLayout {
         (rows.start.saturating_add(1)..rows.end, cols)
     }
 
-    fn new(e: &Editor, (width, height): (u16, u16), first_file_pane: &mut usize) -> Self {
+    fn new(e: &mut Editor, (width, height): (u16, u16)) -> Self {
         let body = e.body_rows(height);
         let terminal_rows = e
             .visible_shell()
@@ -261,12 +260,7 @@ impl PaneLayout {
         let variables = width - variables_width..width;
         let source_width = variables.start - usize::from(!variables.is_empty());
         Self {
-            source: SourceLayout::new(
-                e,
-                source_width,
-                body.start..execution_start,
-                first_file_pane,
-            ),
+            source: SourceLayout::new(e, source_width, body.start..execution_start),
             variables,
             execution: execution_start..terminal_start,
             terminal: terminal_start..body.end,
@@ -815,7 +809,7 @@ impl View {
             return false;
         }
         let (pointer, step) = (scroll.pointer, scroll.step);
-        let panes = PaneLayout::new(e, size, &mut self.first_file_pane);
+        let panes = PaneLayout::new(e, size);
         let changed = self
             .selection_area(&panes, size.0)
             .is_some_and(|(rows, cols)| {
@@ -924,7 +918,7 @@ impl View {
             );
             return Update::Redraw;
         }
-        let panes = PaneLayout::new(e, size, &mut self.first_file_pane);
+        let panes = PaneLayout::new(e, size);
         if let Event::Mouse(mouse) = event {
             // A file-pane divider also runs through the aligned file tabs.
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -1130,9 +1124,10 @@ impl View {
             .set_wrap_width(panes.source.active().wrap_width());
         let repaint = e.handle(event, page.max(1), crate::clipboard::read);
         if previous == source_view(e)
+            && !e.quit
             && !source_was_hidden
             && e.diff.is_none()
-            && !matches!(e.panel, Panel::Browser(_) | Panel::Help)
+            && !matches!(e.panel, Panel::Browser(_) | Panel::Help | Panel::Confirm(_))
             && input
             && (!shell_focused || !e.shell_focused())
         {
@@ -1518,7 +1513,7 @@ impl View {
             run.resize_output(width);
         }
         let total_body = height.saturating_sub(2);
-        let panes = PaneLayout::new(e, size, &mut self.first_file_pane);
+        let panes = PaneLayout::new(e, size);
         let body = panes.source.rows.len();
         if !matches!(e.panel, Panel::Browser(_) | Panel::Help) {
             panes.source.follow(&mut e.buffer);

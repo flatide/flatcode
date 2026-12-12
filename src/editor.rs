@@ -56,6 +56,8 @@ pub enum Action {
     Quit {
         remaining: Vec<usize>,
         active: usize,
+        first_file_pane: usize,
+        diff: Option<Box<Diff>>,
     },
 }
 
@@ -192,6 +194,7 @@ pub struct Editor {
     tabs: Vec<Document>,
     active: usize,
     pub file_panes: bool,
+    pub(crate) first_file_pane: usize,
     pub show_line_numbers: bool,
     pub wrap_source: bool,
     pub diff: Option<Diff>,
@@ -742,6 +745,7 @@ impl Editor {
             active: 0,
             runtime: None,
             file_panes: false,
+            first_file_pane: 0,
             show_line_numbers: true,
             wrap_source: false,
             diff: None,

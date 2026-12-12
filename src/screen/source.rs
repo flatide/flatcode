@@ -32,7 +32,7 @@ pub(super) struct SourcePane {
 }
 
 impl SourceLayout {
-    pub fn new(editor: &Editor, width: usize, rows: Range<usize>, first_file: &mut usize) -> Self {
+    pub fn new(editor: &mut Editor, width: usize, rows: Range<usize>) -> Self {
         let active = editor.active_tab();
         let side = editor.buffer.split_side();
         let mirror = !editor.file_panes && side.is_some() && width >= 3;
@@ -42,8 +42,8 @@ impl SourceLayout {
             let count = capacity.min(editor.tabs().len());
             let first = (active + 1).saturating_sub(count);
             let last = active.min(editor.tabs().len() - count);
-            *first_file = (*first_file).clamp(first, last);
-            (count, active - *first_file)
+            editor.first_file_pane = editor.first_file_pane.clamp(first, last);
+            (count, active - editor.first_file_pane)
         } else if mirror {
             (2, usize::from(side == Some(Side::Right)))
         } else {
@@ -59,7 +59,7 @@ impl SourceLayout {
         let panes = (0..count)
             .map(|i| {
                 let tab = if editor.file_panes {
-                    *first_file + i
+                    editor.first_file_pane + i
                 } else {
                     active
                 };

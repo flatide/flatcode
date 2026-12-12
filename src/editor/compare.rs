@@ -13,7 +13,7 @@ impl Editor {
         Ok(editor)
     }
 
-    fn show_diff(&mut self, right: usize) {
+    pub(super) fn show_diff(&mut self, right: usize) {
         self.reset_pending_input();
         self.panel = Panel::Editing;
         self.diff = Some(Diff::new(
@@ -69,10 +69,7 @@ impl Editor {
         if key.modifiers == KeyModifiers::CONTROL {
             match key.code {
                 KeyCode::Char('d') => self.diff = None,
-                KeyCode::Char('q') => {
-                    self.diff = None;
-                    self.quit_all();
-                }
+                KeyCode::Char('q') => self.quit_all(),
                 _ => {}
             }
             return;

@@ -42,8 +42,8 @@ Usage: flatcode [--runtime PROGRAM | --bundled] [--vi | --standard] [--no-sessio
        flatcode --version     Show editor and ProperTee versions (also -V)
        flatcode --licenses    Show copyright and third-party license texts
 
-With no files, reopen the last session's tabs and cursor positions. Explicit paths open by themselves.
-Use --no-session to skip restoring and saving tabs. A new path is created on save.
+With no files, restore tabs, splits, cursor positions and view settings. Explicit paths open by themselves.
+Use --no-session to skip restoring and saving the session. A new path is created on save.
 Use --split a.tee b.tee [c.tee ...] to edit files side by side, or --split a.tee for two views.
 Use --vi to start in vi normal mode, or --standard for direct text entry.
 F7/F8 runtime: --runtime PROGRAM, then FLATCODE_RUNTIME, then propertee2 in PATH.
@@ -232,6 +232,7 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>, session: bool) -> io:
                 Editor::from_paths(mode, paths)?
             };
             if split {
+                editor.diff = None;
                 editor.split_open_files();
             }
             editor

@@ -328,6 +328,44 @@ def reopen_tabs_session(binary, directory):
         t.exited()
 
 
+def reopen_layout_session(binary, directory):
+    env = {"XDG_STATE_HOME": str(directory / "layout-state"), "NO_COLOR": "1"}
+    a, b = (directory / name for name in ("left.txt", "right.txt"))
+    a.write_text("left file")
+    b.write_text("\n".join(f"row-{number:02}" for number in range(1, 41)))
+    with Terminal(binary, directory, "--standard", "--split", a.name, b.name,
+                  env=env, columns=81) as t:
+        t.expect("EDIT [Pane 1/2]")
+        t.left("down", 41, 1)
+        t.left("drag", 28, 1)
+        t.left("up", 28, 1)
+        t.send("\x0c")
+        t.expect("EDIT [Pane 2/2]")
+        t.send("\x11")
+        t.exited()
+    with Terminal(binary, directory, "--standard", env=env, columns=81) as t:
+        frame = t.expect("EDIT [Pane 2/2]")
+        assert b"left file" in frame and b"row-01" in frame
+        assert "\x1b[2;28H│".encode() in frame
+        t.send("\x10\x1c")  # Switch from separate files to two views of the right file.
+        t.expect("EDIT [Split Right]")
+        t.send("\x1b[1;5F")
+        t.expect("Ln 40  Col 7")
+        t.send("\x0c")
+        t.expect("EDIT [Split Left]")
+        t.send("\x11")
+        t.exited()
+    with Terminal(binary, directory, "--standard", env=env, columns=81) as t:
+        frame = t.expect("EDIT [Split Left]")
+        assert b"row-01" in frame and b"row-40" in frame
+        t.expect("Ln 1  Col 1")
+        t.send("\x0c")
+        t.expect("EDIT [Split Right]")
+        t.expect("Ln 40  Col 7")
+        t.send("\x11")
+        t.exited()
+
+
 def file_tabs_session(binary, directory):
     root = directory / "tabs"
     root.mkdir()
@@ -2235,6 +2273,7 @@ if __name__ == "__main__":
         file_browser_session(binary, Path(temp))
         file_tabs_session(binary, Path(temp))
         reopen_tabs_session(binary, Path(temp))
+        reopen_layout_session(binary, Path(temp))
         file_syntax_session(binary, Path(temp))
         current_file_split_session(binary, Path(temp))
         multi_file_split_session(binary, Path(temp))
@@ -2268,4 +2307,4 @@ if __name__ == "__main__":
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 45 terminal sessions passed.")
+    print("All 48 terminal sessions passed.")

@@ -1,6 +1,7 @@
 use super::{Document, Editor, Mode};
+use crate::buffer::{Buffer, BufferView, Side};
 use crate::file::{path_key, write_state, ScriptFile};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
@@ -8,6 +9,95 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 const HEADER: &[u8] = b"flatcode-tabs-v1\0";
+
+// Keep the original tab records intact. Older readers skip @ records, and
+// per-tab layout records apply only to the path immediately preceding them.
+fn layout_record(bytes: &[u8]) -> Option<(&str, Vec<usize>)> {
+    let mut fields = std::str::from_utf8(bytes).ok()?.split_ascii_whitespace();
+    let tag = fields.next()?;
+    let values = fields.map(str::parse).collect::<Result<_, _>>().ok()?;
+    Some((tag, values))
+}
+
+fn write_viewport(file: &mut fs::File, view: &BufferView) -> io::Result<()> {
+    let pos = view.viewport;
+    let scrolled = pos.cursor_when_scrolled == Some(view.cursor());
+    write!(
+        file,
+        " {} {} {} {}\0",
+        pos.top,
+        pos.left,
+        pos.wrap_offset,
+        u8::from(scrolled)
+    )
+}
+
+fn restore_cursor(buffer: &mut Buffer, row: usize, column: usize, mode: Mode) {
+    let row = row.min(buffer.rows() - 1);
+    buffer.go(buffer.offset_at_column(row, column), false);
+    if mode == Mode::ViNormal {
+        buffer.clamp_vi();
+    }
+}
+
+fn restore_viewport(buffer: &mut Buffer, values: &[usize]) {
+    let &[top, left, offset, scrolled] = values else {
+        return;
+    };
+    let top = top.min(buffer.rows() - 1);
+    let line = buffer.line(top);
+    let offset = line.floor_char_boundary(offset.min(line.len()));
+    let left = left.min(buffer.column());
+    let cursor = buffer.cursor();
+    let pos = &mut buffer.view.viewport;
+    pos.top = top;
+    pos.left = left;
+    pos.wrap_offset = offset;
+    pos.cursor_when_scrolled = (scrolled == 1).then_some(cursor);
+}
+
+fn valid_ratio(n: usize, d: usize) -> bool {
+    d != 0 && d <= usize::from(u16::MAX) && n <= d
+}
+
+impl Document {
+    fn save_layout(&self, file: &mut fs::File) -> io::Result<()> {
+        let buffer = &self.buffer;
+        file.write_all(b"@view")?;
+        write_viewport(file, &buffer.view)?;
+        if let Some((n, d)) = self.mirror_divider {
+            write!(file, "@mirror {n} {d}\0")?;
+        }
+        if let Some(focus) = buffer.split_side() {
+            let other = buffer.view_on(focus.other());
+            let row = buffer.row_at(other.cursor());
+            let column = buffer.column_at(other.cursor());
+            write!(
+                file,
+                "@split {} {row} {column}",
+                u8::from(focus == Side::Right)
+            )?;
+            write_viewport(file, other)?;
+        }
+        Ok(())
+    }
+
+    fn restore_layout(&mut self, tag: &str, values: &[usize]) {
+        match (tag, values) {
+            ("@view", pos) => restore_viewport(&mut self.buffer, pos),
+            ("@mirror", &[n, d]) if valid_ratio(n, d) => self.mirror_divider = Some((n, d)),
+            ("@split", &[right, row, column, ref pos @ ..]) if right <= 1 && pos.len() == 4 => {
+                let focus = if right == 1 { Side::Right } else { Side::Left };
+                self.buffer.open_split();
+                self.buffer.focus_side(focus.other());
+                restore_cursor(&mut self.buffer, row, column, self.mode);
+                restore_viewport(&mut self.buffer, pos);
+                self.buffer.focus_side(focus);
+            }
+            _ => {}
+        }
+    }
+}
 
 // Paths are native Unix bytes. Only NUL is unavailable in a file name.
 struct SavedTab<'a> {
@@ -38,10 +128,61 @@ impl<'a> SavedTab<'a> {
 }
 
 impl Editor {
+    fn save_layout(&self, file: &mut fs::File) -> io::Result<()> {
+        write!(
+            file,
+            "@layout {} {} {} {} {} {}\0",
+            u8::from(self.file_panes),
+            u8::from(self.show_line_numbers),
+            u8::from(self.wrap_source),
+            self.preferred_shell_rows.unwrap_or_default(),
+            self.preferred_output_rows.unwrap_or_default(),
+            self.preferred_variables_cols.unwrap_or_default()
+        )?;
+
+        // A narrow window can show only a subset of the files. Each visible
+        // pane count has its own ordered set of divider fractions.
+        let counts: BTreeSet<_> = self.file_dividers.keys().map(|&(count, _)| count).collect();
+        for count in counts {
+            file.write_all(b"@dividers")?;
+            for boundary in 1..count {
+                let (n, d) = self
+                    .file_dividers
+                    .get(&(count, boundary))
+                    .copied()
+                    .unwrap_or((boundary, count));
+                write!(file, " {n} {d}")?;
+            }
+            file.write_all(b"\0")?;
+        }
+        Ok(())
+    }
+
+    fn restore_dividers(&mut self, values: &[usize]) {
+        // Reject the whole row on a crossed or invalid divider. The renderer
+        // relies on monotonically increasing edges at every terminal width.
+        let mut previous = (0, 1);
+        let (pairs, remainder) = values.as_chunks::<2>();
+        if !remainder.is_empty() || pairs.len() >= usize::from(u16::MAX) {
+            return;
+        }
+        for &[n, d] in pairs {
+            if !valid_ratio(n, d) || n * previous.1 < previous.0 * d {
+                return;
+            }
+            previous = (n, d);
+        }
+        let count = pairs.len() + 1;
+        for (i, &[n, d]) in pairs.iter().enumerate() {
+            self.file_dividers.insert((count, i + 1), (n, d));
+        }
+    }
+
     pub fn save_session(&self, directory: &Path) -> io::Result<()> {
         fs::create_dir_all(directory)?;
         write_state(&directory.join("session"), |file| {
             file.write_all(HEADER)?;
+            self.save_layout(file)?;
             for (index, doc) in self.tabs.iter().enumerate() {
                 let Some(path) = &doc.file.path else { continue };
                 if doc.file.original.is_none() {
@@ -57,6 +198,13 @@ impl Editor {
                 )?;
                 file.write_all(path.as_os_str().as_bytes())?;
                 file.write_all(b"\0")?;
+                doc.save_layout(file)?;
+                if index == self.first_file_pane {
+                    file.write_all(b"@first\0")?;
+                }
+                if let Some(diff) = self.diff.as_ref().filter(|d| d.right_tab == index) {
+                    write!(file, "@diff {} {} {}\0", diff.cursor, diff.top, diff.column)?;
+                }
             }
             Ok(())
         })
@@ -73,13 +221,46 @@ impl Editor {
             .strip_prefix(HEADER)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid session header"))?;
         let mut seen = HashMap::new();
-        let mut tabs = Vec::new();
-        let mut active = 0;
-        for tab in records.split(|&byte| byte == 0).filter_map(SavedTab::parse) {
+        let mut tabs: Vec<Document> = Vec::new();
+        let mut active = None;
+        let mut current: Option<usize> = None;
+        let mut comparison = None;
+        for record in records.split(|&byte| byte == 0) {
+            if record.starts_with(b"@") {
+                let Some((tag, values)) = layout_record(record) else {
+                    continue;
+                };
+                match (tag, values.as_slice()) {
+                    ("@layout", &[files, numbers, wrap, shell, output, variables]) => {
+                        editor.file_panes = files == 1;
+                        editor.show_line_numbers = numbers != 0;
+                        editor.wrap_source = wrap == 1;
+                        let size = |n| (1..=usize::from(u16::MAX)).contains(&n).then_some(n);
+                        editor.preferred_shell_rows = size(shell);
+                        editor.preferred_output_rows = size(output);
+                        editor.preferred_variables_cols = size(variables);
+                    }
+                    ("@dividers", ratios) => editor.restore_dividers(ratios),
+                    ("@first", []) => editor.first_file_pane = current.unwrap_or_default(),
+                    ("@diff", &[cursor, top, column]) => {
+                        comparison = current.map(|right| (right, cursor, top, column));
+                    }
+                    _ => {
+                        if let Some(index) = current {
+                            tabs[index].restore_layout(tag, &values);
+                        }
+                    }
+                }
+                continue;
+            }
+            current = None;
+            let Some(tab) = SavedTab::parse(record) else {
+                continue;
+            };
             let key = path_key(tab.path);
             if let Some(&index) = seen.get(&key) {
                 if tab.active {
-                    active = index;
+                    active = Some(index);
                 }
                 continue;
             }
@@ -91,21 +272,28 @@ impl Editor {
                 continue;
             }
             let mut doc = Document::new(file, mode);
-            let row = tab.row.min(doc.buffer.rows() - 1);
-            let cursor = doc.buffer.offset_at_column(row, tab.column);
-            doc.buffer.go(cursor, false);
-            if mode == Mode::ViNormal {
-                doc.buffer.clamp_vi();
-            }
+            restore_cursor(&mut doc.buffer, tab.row, tab.column, mode);
+            current = Some(tabs.len());
             if tab.active {
-                active = tabs.len();
+                active = current;
             }
             seen.insert(key, tabs.len());
             tabs.push(doc);
         }
+        editor.file_panes &= tabs.len() > 1;
         if !tabs.is_empty() {
             editor.tabs = tabs;
-            editor.active = active;
+            editor.active = active.unwrap_or_default();
+        }
+        if let (Some(left), Some((right, cursor, top, column))) = (active, comparison) {
+            if left != right {
+                editor.show_diff(right);
+                if let Some(diff) = &mut editor.diff {
+                    diff.cursor = cursor.min(diff.rows.len().saturating_sub(1));
+                    diff.top = top.min(diff.cursor);
+                    diff.column = column;
+                }
+            }
         }
         Ok(editor)
     }
