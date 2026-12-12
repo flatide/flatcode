@@ -20,6 +20,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod arguments;
 mod browser;
 mod compare;
+mod session;
 mod tabs;
 mod vi;
 use arguments::ArgumentHistory;
@@ -52,7 +53,10 @@ impl Mode {
 
 pub enum Action {
     Close,
-    Quit(Vec<usize>),
+    Quit {
+        remaining: Vec<usize>,
+        active: usize,
+    },
 }
 
 pub enum PromptKind {

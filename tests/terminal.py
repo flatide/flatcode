@@ -26,12 +26,15 @@ class Terminal:
         self.resize(24, columns)
         self.original = termios.tcgetattr(self.slave)
         self.pending = b""
+        # Isolate session state unless a restart test supplies a shared directory.
+        self.state = tempfile.TemporaryDirectory()
         self.process = subprocess.Popen(
             [binary, "--bundled", *args], cwd=directory, stdin=self.slave, stdout=self.slave,
             stderr=self.slave, start_new_session=True,
             # Keep copies off the runner's real desktop unless a test supplies a display.
             env={**os.environ, "TERM": "xterm-256color", "NO_COLOR": "", "SSH_TTY": "/dev/pts/test",
                  "DISPLAY": "", "WAYLAND_DISPLAY": "", "XDG_SESSION_TYPE": "",
+                 "XDG_STATE_HOME": self.state.name,
                  **(env or {})},
         )
 
@@ -87,6 +90,7 @@ class Terminal:
         self.process.wait()
         os.close(self.slave)
         os.close(self.master)
+        self.state.cleanup()
 
 
 def standard_session(binary, directory):
@@ -278,6 +282,50 @@ def file_syntax_session(binary, directory):
         t.send("\x11")
         t.exited()
     assert (directory / "plain.log").read_text() == source
+
+
+def reopen_tabs_session(binary, directory):
+    root = directory / "restore"
+    root.mkdir()
+    state = directory / "restore-state"
+    env = {"XDG_STATE_HOME": str(state), "NO_COLOR": "1"}
+    a, b, c = (root / name for name in ("one.tee", "두 번째.txt", "closed.tee"))
+    a.write_text("original")
+    b.write_text("old\nabc")
+    c.write_text("closed")
+    next_tab = "\x1b[1;3C"
+    with Terminal(binary, root, "--standard", a.name, b.name, c.name, env=env) as t:
+        t.expect("F1 Help")
+        t.send("X" + next_tab + next_tab + "\x17")
+        t.expect("EDIT  " + b.name)
+        t.send("\x1b[B\x1b[C")
+        t.expect("Ln 2  Col 2")
+        t.send("\x11")
+        t.expect("Unsaved changes")
+        t.send("d")
+        t.exited()
+    session = state / "flatcode/session"
+    saved = session.read_bytes()
+    assert a.read_text() == "original"
+    with Terminal(binary, directory, "--no-session", env=env) as t:
+        t.expect("[untitled]")
+        t.send("\x11")
+        t.exited()
+    assert session.read_bytes() == saved
+    b.write_text("changed on disk\nxyz")
+    with Terminal(binary, directory, "--standard", env=env, columns=180) as t:
+        frame = t.expect("Ln 2  Col 2")
+        assert b"1 one.tee" in frame and "\x1b[7m2 두 번째.txt".encode() in frame
+        assert b"closed.tee" not in frame and b"changed on disk" in frame
+        t.send(next_tab)
+        t.expect("original")
+        t.send("\x11")
+        t.exited()
+    with Terminal(binary, root, "--standard", c.name, env=env) as t:
+        frame = t.expect("F1 Help")
+        assert b"EDIT  closed.tee" in frame and b"one.tee" not in frame
+        t.send("\x11")
+        t.exited()
 
 
 def file_tabs_session(binary, directory):
@@ -2186,6 +2234,7 @@ if __name__ == "__main__":
         help_shortcut_session(binary, Path(temp))
         file_browser_session(binary, Path(temp))
         file_tabs_session(binary, Path(temp))
+        reopen_tabs_session(binary, Path(temp))
         file_syntax_session(binary, Path(temp))
         current_file_split_session(binary, Path(temp))
         multi_file_split_session(binary, Path(temp))
@@ -2219,4 +2268,4 @@ if __name__ == "__main__":
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 41 terminal sessions passed.")
+    print("All 45 terminal sessions passed.")

@@ -1,6 +1,6 @@
 use super::{Editor, Input, Panel};
 use crate::execution::Kind;
-use crate::file::temporary_file;
+use crate::file::{state_directory, write_state};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use propertee_cli::args::{parse_props, Options};
 use std::fs::{self, OpenOptions};
@@ -357,15 +357,8 @@ pub struct ArgumentHistory {
 
 impl ArgumentHistory {
     pub(super) fn user() -> Self {
-        let directory = |var: &str| {
-            std::env::var_os(var)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        };
-        let state = directory("XDG_STATE_HOME")
-            .or_else(|| directory("HOME").map(|p| p.join(".local/state")));
         Self {
-            path: state.map(|p| p.join("flatcode/run-args.history")),
+            path: state_directory().map(|dir| dir.join("run-args.history")),
             ..Self::default()
         }
     }
@@ -412,18 +405,12 @@ impl ArgumentHistory {
         let lock = options.open(path.with_extension("lock"))?;
         lock.lock()?;
         let entries = self.merged(path)?;
-        let (temp, mut file) = temporary_file(directory, true)?;
-        let result = (|| {
+        write_state(path, |file| {
             for entry in &entries {
                 writeln!(file, "{entry}")?;
             }
-            file.sync_all()?;
-            fs::rename(&temp, path)
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(temp);
-            return Err(e);
-        }
+            Ok(())
+        })?;
         self.entries = entries;
         self.pending.clear();
         Ok(())

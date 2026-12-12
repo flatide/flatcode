@@ -37,12 +37,13 @@ const HELP: &str = concat!(
     "flatcode ",
     env!("CARGO_PKG_VERSION"),
     " — full-screen ProperTee editor
-Usage: flatcode [--runtime PROGRAM | --bundled] [--vi | --standard] [--split] [--] [FILE ...]
+Usage: flatcode [--runtime PROGRAM | --bundled] [--vi | --standard] [--no-session] [--split] [--] [FILE ...]
        flatcode [--runtime PROGRAM | --bundled] [--vi | --standard] --diff [--] LEFT RIGHT
        flatcode --version     Show editor and ProperTee versions (also -V)
        flatcode --licenses    Show copyright and third-party license texts
 
-Open UTF-8 scripts in separate tabs, or start an untitled buffer. A new path is created on save.
+With no files, reopen the last session's tabs and cursor positions. Explicit paths open by themselves.
+Use --no-session to skip restoring and saving tabs. A new path is created on save.
 Use --split a.tee b.tee [c.tee ...] to edit files side by side, or --split a.tee for two views.
 Use --vi to start in vi normal mode, or --standard for direct text entry.
 F7/F8 runtime: --runtime PROGRAM, then FLATCODE_RUNTIME, then propertee2 in PATH.
@@ -80,7 +81,12 @@ enum Files {
 use runtime::Selection;
 
 enum Args {
-    Edit(Mode, Files, Selection),
+    Edit {
+        mode: Mode,
+        files: Files,
+        runtime: Selection,
+        session: bool,
+    },
     Help,
     Licenses,
     Version(Selection),
@@ -97,6 +103,7 @@ fn args(mut values: impl Iterator<Item = OsString>) -> Result<Args, String> {
     let mut options = true;
     let mut diff = false;
     let mut split = false;
+    let mut session = true;
     let mut runtime = Selection::Auto;
     let mut version = false;
     while let Some(arg) = values.next() {
@@ -125,6 +132,10 @@ fn args(mut values: impl Iterator<Item = OsString>) -> Result<Args, String> {
                 }
                 Some("--standard") => {
                     mode = Mode::Standard;
+                    continue;
+                }
+                Some("--no-session") => {
+                    session = false;
                     continue;
                 }
                 Some("--diff") => {
@@ -161,7 +172,12 @@ fn args(mut values: impl Iterator<Item = OsString>) -> Result<Args, String> {
     } else {
         Files::Tabs { paths, split }
     };
-    Ok(Args::Edit(mode, files, runtime))
+    Ok(Args::Edit {
+        mode,
+        files,
+        runtime,
+        session,
+    })
 }
 
 struct Terminal;
@@ -197,15 +213,24 @@ impl Drop for Terminal {
     }
 }
 
-fn run(mode: Mode, files: Files, runtime: Option<PathBuf>) -> io::Result<()> {
+fn run(mode: Mode, files: Files, runtime: Option<PathBuf>, session: bool) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other(
             "interactive editing requires a terminal on stdin and stdout",
         ));
     }
+    let state = file::state_directory().filter(|_| session);
     let mut editor = match files {
         Files::Tabs { paths, split } => {
-            let mut editor = Editor::from_paths(mode, paths)?;
+            let mut editor = if let Some(dir) = state.as_deref().filter(|_| paths.is_empty()) {
+                Editor::from_session(mode, dir).unwrap_or_else(|err| {
+                    let mut editor = Editor::new(file::ScriptFile::default(), mode);
+                    editor.message = format!("Could not restore tabs: {err}");
+                    editor
+                })
+            } else {
+                Editor::from_paths(mode, paths)?
+            };
             if split {
                 editor.split_open_files();
             }
@@ -214,7 +239,7 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>) -> io::Result<()> {
         Files::Diff(paths) => Editor::from_diff_paths(mode, paths)?,
     };
     editor.runtime = runtime;
-    let _terminal = Terminal::enter()?;
+    let terminal = Terminal::enter()?;
     let mut output = BufWriter::new(io::stdout().lock());
     let mut view = screen::View::default();
     let colors = std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty());
@@ -272,6 +297,12 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>) -> io::Result<()> {
             editor.message.push_str(destination);
         }
     }
+    drop(terminal);
+    if let Some(dir) = state {
+        if let Err(err) = editor.save_session(&dir) {
+            eprintln!("flatcode: could not save tabs: {err}");
+        }
+    }
     Ok(())
 }
 
@@ -325,9 +356,14 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Args::Edit(mode, files, runtime)) => {
+        Ok(Args::Edit {
+            mode,
+            files,
+            runtime,
+            session,
+        }) => {
             let runtime = runtime.resolve();
-            if let Err(e) = run(mode, files, runtime) {
+            if let Err(e) = run(mode, files, runtime, session) {
                 eprintln!("flatcode: {e}");
                 return ExitCode::FAILURE;
             }

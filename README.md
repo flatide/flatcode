@@ -18,6 +18,8 @@ flatcode --version
 
 ```sh
 cargo build --release --locked
+./target/release/flatcode
+./target/release/flatcode --no-session
 ./target/release/flatcode example.tee
 ./target/release/flatcode --vi example.tee
 ./target/release/flatcode main.tee helpers.tee
@@ -26,7 +28,9 @@ cargo build --release --locked
 ./target/release/flatcode --diff before.tee after.tee
 ```
 
-경로를 생략하면 빈 문서로 시작합니다. 새 경로는 처음 저장할 때 파일로 생성됩니다. 기본 입력 방식은 일반 모드이며, 환경 변수 `PROPERTEE2_EDIT_MODE`를 `vi` 또는 `vim`으로 설정하면 vi 모드로 시작합니다. 실행 인자 `--standard` 또는 `--vi`가 환경 설정보다 우선합니다.
+파일 경로 없이 `flatcode`를 실행하면 마지막에 열어 둔 파일을 복원합니다. 경로를 지정하면 해당 파일만 열고, 새 경로는 처음 저장할 때 파일로 생성됩니다. 이전 세션을 유지한 채 빈 문서로 시작하려면 `flatcode --no-session`을 사용하세요.
+
+기본 입력 방식은 일반 모드이며, 환경 변수 `PROPERTEE2_EDIT_MODE`를 `vi` 또는 `vim`으로 설정하면 vi 모드로 시작합니다. 실행 인자 `--standard` 또는 `--vi`가 환경 설정보다 우선합니다.
 
 x86-64 Linux용 배포 파일을 갱신하려면 다음 명령을 사용하세요.
 
@@ -96,6 +100,10 @@ ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Al
 `Alt+←`·`Alt+→` 또는 탭 위의 마우스 휠로 이전·다음 탭에 갑니다. Mac에서는 `Alt`가 `Option`입니다. `Ctrl+Tab`을 구분해 전송하는 터미널에서는 `Ctrl+Tab`·`Ctrl+Shift+Tab`도 사용할 수 있습니다. vi 명령은 `:tabn`, `:tabp`, `:tabnew`입니다.
 
 `Ctrl+W` 또는 vi의 `:q`는 현재 탭을 닫습니다. 마지막 탭을 닫으면 편집기를 종료합니다. `Ctrl+Q`로 전체를 종료할 때는 수정된 탭마다 저장·버리기·취소를 선택합니다.
+
+**탭 복원** — `Ctrl+Q`로 종료하면 탭 순서와 선택한 탭, 파일별 커서 위치를 기억합니다. 다른 폴더에서 다시 실행해도 각 파일의 최신 내용을 디스크에서 읽습니다. 저장한 적 없는 새 문서, 삭제됐거나 읽을 수 없는 파일은 건너뜁니다. 복원할 파일이 없으면 빈 문서로 시작합니다.
+
+세션 파일 `$XDG_STATE_HOME/flatcode/session`(기본값 `~/.local/state/flatcode/session`)에는 파일의 절대 경로와 탭·커서 정보만 저장합니다. 저장하지 않은 편집 내용은 복구되지 않습니다. `--no-session`을 붙이면 해당 실행에서는 세션을 읽거나 갱신하지 않습니다.
 
 소스에서 드래그하고 놓거나 선택 영역에서 `Ctrl+C`를 누르면 코드가 시스템 클립보드와 편집기 클립보드에 일반 텍스트로 복사됩니다. 탭과 줄바꿈은 보존하고 색상·커서 이동 등의 터미널 제어 코드는 제거합니다. 드래그 중 `Esc`를 누르면 취소됩니다.
 

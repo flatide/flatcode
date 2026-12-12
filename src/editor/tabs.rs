@@ -211,7 +211,10 @@ impl Editor {
             .map(|i| (self.active + i) % count)
             .filter(|&i| self.tabs[i].dirty())
             .collect();
-        self.finish(Action::Quit(dirty));
+        self.finish(Action::Quit {
+            remaining: dirty,
+            active: self.active,
+        });
     }
 
     pub(super) fn finish(&mut self, action: Action) {
@@ -239,11 +242,16 @@ impl Editor {
                 }
             }
             Action::Close => self.quit = true,
-            Action::Quit(mut remaining) => {
+            Action::Quit {
+                mut remaining,
+                active,
+            } => {
                 if let Some(index) = remaining.pop() {
                     self.select_tab(index);
-                    self.panel = Panel::Confirm(Action::Quit(remaining));
+                    self.panel = Panel::Confirm(Action::Quit { remaining, active });
                 } else {
+                    // Save the tab the user was editing, not the last confirmation prompt.
+                    self.active = active;
                     self.quit = true;
                 }
             }

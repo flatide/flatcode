@@ -1089,6 +1089,95 @@ fn file_browser_preserves_native_names_and_the_route_through_a_directory_symlink
 }
 
 #[test]
+fn session_restores_saved_paths_and_carets_while_skipping_unavailable_files() {
+    let dir = Scratch::new();
+    let state = dir.path("state");
+    let first = dir.path("first.tee");
+    let missing = dir.path("gone.tee");
+    let invalid = dir.path("binary");
+    let last = dir.path("작업\t문서\n이름.txt");
+    let draft = dir.path("never-saved.tee");
+    let paths = vec![
+        first.clone(),
+        missing.clone(),
+        invalid.clone(),
+        last.clone(),
+        draft,
+    ];
+    for path in &paths[..4] {
+        fs::write(path, "first\n한\t글abc\nlast").unwrap();
+    }
+    let mut e = Editor::from_paths(Mode::Standard, paths).unwrap();
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::Right);
+    key(&mut e, KeyCode::Right);
+    let first_cursor = e.buffer.cursor();
+    ctrl(&mut e, 'n');
+    typed(&mut e, "private draft");
+    e.select_tab(3);
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::End);
+    ctrl(&mut e, 'q');
+    typed(&mut e, "d");
+    assert!(e.quit);
+    e.save_session(&state).unwrap();
+    let data = fs::read(state.join("session")).unwrap();
+    assert!(!data
+        .windows(b"private draft".len())
+        .any(|w| w == b"private draft"));
+    assert!(!data
+        .windows(b"never-saved".len())
+        .any(|w| w == b"never-saved"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(state.join("session"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+    }
+    fs::remove_file(missing).unwrap();
+    fs::write(invalid, [0xff]).unwrap();
+    fs::write(&last, "changed").unwrap();
+    let restored = Editor::from_session(Mode::Standard, &state).unwrap();
+    assert_eq!((restored.tabs().len(), restored.active_tab()), (2, 1));
+    assert_eq!(restored.tabs()[0].file.path.as_ref(), Some(&first));
+    assert_eq!(restored.tabs()[0].buffer.cursor(), first_cursor);
+    assert_eq!(restored.file.path.as_ref(), Some(&last));
+    assert_eq!(restored.buffer.text(), "changed");
+    assert_eq!(restored.buffer.cursor(), "changed".len());
+    assert!(restored.syntax.is_none());
+    let vi = Editor::from_session(Mode::ViNormal, &state).unwrap();
+    assert_eq!(vi.buffer.cursor(), "change".len());
+}
+
+#[test]
+fn session_tracks_save_as_and_starts_blank_if_nothing_remains() {
+    let dir = Scratch::new();
+    let state = dir.path("state");
+    let saved = dir.path("saved.tee");
+    let mut e = Editor::from_session(Mode::Standard, &state).unwrap();
+    assert!(e.file.path.is_none());
+    typed(&mut e, "return 7");
+    ctrl(&mut e, 'q');
+    typed(&mut e, "s");
+    prompt_value(&mut e, &saved);
+    assert!(e.quit);
+    e.save_session(&state).unwrap();
+    let restored = Editor::from_session(Mode::Standard, &state).unwrap();
+    assert_eq!(restored.file.path.as_ref(), Some(&saved));
+    assert_eq!(restored.buffer.text(), "return 7");
+    fs::remove_file(saved).unwrap();
+    let blank = Editor::from_session(Mode::Standard, &state).unwrap();
+    assert_eq!(blank.tabs().len(), 1);
+    assert!(blank.file.path.is_none() && !blank.dirty());
+}
+
+#[test]
 fn tabs_keep_selection_undo_and_breakpoints_and_share_the_clipboard() {
     let dir = Scratch::new();
     let a = dir.path("a.tee");
@@ -1546,7 +1635,7 @@ fn diff_cli_requires_two_paths_and_accepts_option_names_after_double_dash() {
     assert!(parse(&["--split", "--diff", "a", "b"]).is_err());
     assert!(matches!(
         parse(&["--vi", "--diff", "--", "--left", "right"]),
-        Ok(Args::Edit(Mode::ViNormal, Files::Diff([a, b]), crate::runtime::Selection::Auto)) if a == Path::new("--left") && b == Path::new("right")
+        Ok(Args::Edit { mode: Mode::ViNormal, files: Files::Diff([a, b]), runtime: crate::runtime::Selection::Auto, session: true }) if a == Path::new("--left") && b == Path::new("right")
     ));
 }
 

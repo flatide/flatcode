@@ -98,6 +98,37 @@ pub(crate) fn temporary_file(dir: &Path, private: bool) -> io::Result<(PathBuf, 
     }
 }
 
+pub(crate) fn state_directory() -> Option<PathBuf> {
+    let directory = |key: &str| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    directory("XDG_STATE_HOME")
+        .or_else(|| directory("HOME").map(|home| home.join(".local/state")))
+        .map(|dir| dir.join("flatcode"))
+}
+
+// Publish private user state in one rename, so a reader never sees a partial write.
+pub(crate) fn write_state(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing state directory"))?;
+    let (temp, mut file) = temporary_file(directory, true)?;
+    let result = (|| {
+        write(&mut file)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
 fn write_script(path: &Path, text: &str, expected: Option<&str>) -> io::Result<()> {
     // Replace the target of an existing symlink, keeping the user's link intact.
     let target = if expected.is_some() {
