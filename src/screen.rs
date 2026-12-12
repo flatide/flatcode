@@ -810,7 +810,7 @@ impl View {
                 if !pane.scroll(&mut e.buffer, delta, panes.source.rows.len()) {
                     return false;
                 }
-                let head = pane.offset(&e.buffer, at, &panes.source.rows);
+                let head = pane.drag_offset(&e.buffer, at, &panes.source.rows, *anchor);
                 e.select_source(*anchor, head);
                 *last_cell = at;
                 e.buffer.view.viewport.cursor_when_scrolled = Some(e.buffer.cursor());
@@ -1228,10 +1228,11 @@ impl View {
                 match &mut drag {
                     MouseDrag::Source { anchor, last_cell } => {
                         if pointer != *last_cell && !panes.source.rows.is_empty() {
-                            let at = panes.source.active().offset(
+                            let at = panes.source.active().drag_offset(
                                 &e.buffer,
                                 pointer,
                                 &panes.source.rows,
+                                *anchor,
                             );
                             e.select_source(*anchor, at);
                             *last_cell = pointer;
@@ -1525,7 +1526,10 @@ impl View {
         let b = &e.buffer;
         let row = b.row();
         let col = b.column();
-        let source_cursor = active.cursor(b, col, &panes.source.rows);
+        // A terminal block cursor can invert the first highlighted cell a second time.
+        let source_cursor = active
+            .cursor(b, col, &panes.source.rows)
+            .filter(|_| b.in_visual() || b.cursor() >= b.selection_anchor());
         let mut props_caret = None;
         queue!(out, Hide)?;
         if panes.source.rows.start > 0 {

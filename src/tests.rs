@@ -2254,6 +2254,46 @@ fn held_drag_scrolls_only_its_wrapped_split_and_stops_inside_or_on_cancel() {
 }
 
 #[test]
+fn upward_drag_into_line_numbers_keeps_the_first_character_visible_and_copied() {
+    let size = (16, 9);
+    let source = "before\r\n한e\u{301}0123456789ABC\r\ntail";
+    for mode in [Mode::Standard, Mode::ViNormal] {
+        for wrapped in [false, true] {
+            let mut e = editor(source, mode);
+            e.wrap_source = wrapped;
+            let mut view = View::default();
+            let tail = if wrapped { 3 } else { 2 };
+            view.handle(
+                &mut e,
+                mouse(MouseEventKind::Down(MouseButton::Left), 8, tail),
+                size,
+            );
+            // In wrap mode the pointer is beside the continuation of line 2.
+            for kind in [
+                MouseEventKind::Drag(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                view.handle(&mut e, mouse(kind, 0, tail - 1), size);
+                let screen = rendered(&mut view, &mut e, size, true);
+                assert_eq!(e.buffer.cursor(), e.buffer.start(1));
+                assert!(screen.cell(1, 3).unwrap().inverse());
+                assert!(screen.hide_cursor());
+            }
+            assert_eq!(
+                e.take_system_copy().as_deref(),
+                Some("한e\u{301}0123456789ABC\r\ntail")
+            );
+            view.handle(
+                &mut e,
+                mouse(MouseEventKind::Down(MouseButton::Left), 3, 1),
+                size,
+            );
+            assert!(!rendered(&mut view, &mut e, size, true).hide_cursor());
+        }
+    }
+}
+
+#[test]
 fn mouse_selection_tracks_both_scroll_offsets_and_the_line_number_gutter() {
     let mut e = editor(&"0123456789abcdef\n".repeat(24), Mode::Standard);
     let mut view = View::default();

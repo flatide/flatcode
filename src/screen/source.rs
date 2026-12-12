@@ -332,6 +332,22 @@ impl SourcePane {
         }
     }
 
+    pub fn drag_offset(
+        &self,
+        buffer: &Buffer,
+        cell: CellPosition,
+        rows: &Range<usize>,
+        anchor: usize,
+    ) -> usize {
+        let head = self.offset(buffer, cell, rows);
+        // The gutter belongs to the whole numbered line, even beside a soft wrap.
+        if head < anchor && self.gutter > 0 && usize::from(cell.1) < self.x + self.gutter {
+            buffer.start(buffer.row_at(head))
+        } else {
+            head
+        }
+    }
+
     fn draw_gutter(
         &self,
         out: &mut impl Write,

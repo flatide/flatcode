@@ -1791,6 +1791,12 @@ def x11_clipboard_roundtrip(binary, directory):
     env = {"DISPLAY": display, "PATH": str(directory / "no-helpers"), "XDG_SESSION_TYPE": "x11"}
     with Terminal(binary, directory, "--standard", path.name, env=env) as t:
         t.expect("F1 Help")
+        # Drag up from the start of line 2 into line 1's number.
+        t.left("down", 4, 2)
+        t.left("drag", 1, 1)
+        t.left("up", 1, 1)
+        t.expect("Copied (X11 clipboard)")
+        assert subprocess.check_output(readers[0], timeout=5) == "ETX 복사\r\n".encode()
         t.left("down", 4, 1)
         t.left("drag", 40, 2)
         t.left("up", 40, 2)
