@@ -55,7 +55,7 @@ const HELP: &[&str] = &[
     "Debug: c continue, Tab scroll focus, drag Variables to copy",
     "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
-    "Type ( after a function name to see parameters. Esc hides the hint.",
+    "Ctrl+click function  Go to definition   (  Show parameters   Esc  Hide hint",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
     "Alt+M  Select with the terminal mouse, then right-click Copy   Esc  Resume editing",
@@ -122,6 +122,7 @@ enum MouseDrag {
     Source {
         anchor: usize,
         last_cell: CellPosition,
+        follow_definition: bool,
     },
     Terminal(Box<TerminalSelection>),
     DebugText(DebugSelection),
@@ -848,11 +849,16 @@ impl View {
         delta: isize,
     ) -> bool {
         match &mut self.drag {
-            Some(MouseDrag::Source { anchor, last_cell }) => {
+            Some(MouseDrag::Source {
+                anchor,
+                last_cell,
+                follow_definition,
+            }) => {
                 let pane = panes.source.active();
                 if !pane.scroll(&mut e.buffer, delta, panes.source.rows.len()) {
                     return false;
                 }
+                *follow_definition = false;
                 let head = pane.drag_offset(&e.buffer, at, &panes.source.rows, *anchor);
                 e.select_source(*anchor, head);
                 *last_cell = at;
@@ -1207,9 +1213,14 @@ impl View {
                     };
                     e.buffer.view.viewport.cursor_when_scrolled = None;
                     e.select_source(anchor, at);
+                    // A gutter or blank cell can map to a nearby text offset.
+                    let follow_definition = mouse.modifiers == KeyModifiers::CONTROL
+                        && pane.cursor(&e.buffer, e.buffer.column(), &panes.source.rows)
+                            == Some((usize::from(mouse.column), row));
                     self.drag = Some(MouseDrag::Source {
                         anchor,
                         last_cell: pointer,
+                        follow_definition,
                     });
                     return Update::Redraw;
                 }
@@ -1269,7 +1280,16 @@ impl View {
                 };
                 let released = matches!(mouse.kind, MouseEventKind::Up(_));
                 match &mut drag {
-                    MouseDrag::Source { anchor, last_cell } => {
+                    MouseDrag::Source {
+                        anchor,
+                        last_cell,
+                        follow_definition,
+                    } => {
+                        if released && *follow_definition && pointer == *last_cell {
+                            e.follow_definition(*anchor);
+                            return Update::Redraw;
+                        }
+                        *follow_definition = false;
                         if pointer != *last_cell && !panes.source.rows.is_empty() {
                             let at = panes.source.active().drag_offset(
                                 &e.buffer,

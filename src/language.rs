@@ -121,6 +121,12 @@ impl Syntax {
         syntax
     }
 
+    fn is_builtin(&self, name: &str) -> bool {
+        self.builtins
+            .binary_search_by(|b| b.as_str().cmp(name))
+            .is_ok()
+    }
+
     pub fn refresh(&mut self, source: &str) {
         let mut pieces: Vec<_> = pieces(source).collect();
         // The runtime reads an unfinished block comment as adjacent '/' and '*' tokens.
@@ -143,14 +149,7 @@ impl Syntax {
                         Color::Yellow
                     }
                     PieceKind::Keyword => Color::Magenta,
-                    PieceKind::Identifier
-                        if self
-                            .builtins
-                            .binary_search_by(|b| b.as_str().cmp(text))
-                            .is_ok() =>
-                    {
-                        Color::Cyan
-                    }
+                    PieceKind::Identifier if self.is_builtin(text) => Color::Cyan,
                     PieceKind::Integer => Color::Yellow,
                     PieceKind::String => Color::Green,
                     PieceKind::LineComment | PieceKind::BlockComment => Color::DarkGrey,
@@ -163,9 +162,9 @@ impl Syntax {
             .collect();
     }
 
-    fn code_tokens(&self, end: usize) -> impl DoubleEndedIterator<Item = Piece> + '_ {
+    fn code_tokens(&self, range: Range<usize>) -> impl DoubleEndedIterator<Item = Piece> + '_ {
         use PieceKind::*;
-        self.tokens[..end]
+        self.tokens[range]
             .iter()
             .map(|t| t.piece)
             .filter(|p| !matches!(p.kind, Whitespace | LineComment | BlockComment))
@@ -173,7 +172,7 @@ impl Syntax {
 
     // A bare ::name on the next line is a property, not a call on the preceding identifier.
     fn qualifier<'a>(&self, source: &'a str, before: usize) -> Option<&'a str> {
-        let mut tokens = self.code_tokens(before).rev();
+        let mut tokens = self.code_tokens(0..before).rev();
         let separator = tokens.next()?;
         if separator.text(source) != "::" {
             return None;
@@ -184,10 +183,56 @@ impl Syntax {
         .then(|| alias.text(source))
     }
 
+    pub fn call_at<'a>(&self, source: &'a str, at: usize) -> Option<(&'a str, Option<&'a str>)> {
+        let index = self.tokens.partition_point(|t| t.piece.end <= at);
+        let id = self.tokens.get(index)?.piece;
+        let next = self.code_tokens(index + 1..self.tokens.len()).next()?;
+        if id.kind != PieceKind::Identifier || next.text(source) != "(" {
+            return None;
+        }
+        let name = id.text(source);
+        if let Some(alias) = self.qualifier(source, index) {
+            return Some((name, Some(alias)));
+        }
+        let previous = self
+            .code_tokens(0..index)
+            .next_back()
+            .map(|p| p.text(source));
+        if self.is_builtin(name) || matches!(previous, Some("function" | "::")) {
+            return None;
+        }
+        Some((name, None))
+    }
+
+    // A call can be incomplete, so use the same declaration header for navigation
+    // and parameter hints without requiring the entire buffer to parse.
+    fn function_header(
+        &self,
+        source: &str,
+        name: &str,
+    ) -> Option<(Piece, impl Iterator<Item = Piece> + '_)> {
+        let mut tokens = self.code_tokens(0..self.tokens.len());
+        while let Some(keyword) = tokens.next() {
+            if keyword.text(source) != "function" {
+                continue;
+            }
+            let id = tokens.next()?;
+            if id.text(source) == name && tokens.next()?.text(source) == "(" {
+                return Some((id, tokens));
+            }
+        }
+        None
+    }
+
+    pub fn definition_range(&self, source: &str, name: &str) -> Option<Range<usize>> {
+        let (id, _) = self.function_header(source, name)?;
+        Some(id.start..id.end)
+    }
+
     // The call itself may be unfinished. Parse only the matching import declaration.
     fn find_import(&self, source: &str, alias: &str) -> Option<Import> {
         let mut tokens = self
-            .code_tokens(self.tokens.len())
+            .code_tokens(0..self.tokens.len())
             .filter(|p| p.kind != PieceKind::Semicolon);
         while let Some(start) = tokens.next() {
             if start.text(source) != "import" {
@@ -203,15 +248,19 @@ impl Syntax {
         None
     }
 
+    pub fn imported_module(&self, source: &str, path: &Path, alias: &str) -> Option<ModuleSource> {
+        let import = self.find_import(source, alias)?;
+        let resolver = FileModuleResolver::new(path.parent()?).ok()?;
+        resolve_import(&resolver, &import)
+    }
+
     fn module_functions(
         &self,
         source: &str,
         path: &Path,
         alias: &str,
     ) -> Option<impl Iterator<Item = Arc<FunctionDef>>> {
-        let import = self.find_import(source, alias)?;
-        let resolver = FileModuleResolver::new(path.parent()?).ok()?;
-        let module = resolve_import(&resolver, &import)?;
+        let module = self.imported_module(source, path, alias)?;
         let program = parser::parse(&module.source, &module.source_id).ok()?;
         Some(
             program

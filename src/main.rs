@@ -63,6 +63,7 @@ Drag a vertical divider to resize split files, views or Variables (Alt+Shift+Lef
 Mouse wheel scrolls the pane under the pointer
 In Output, Ctrl+click an image path or drag it and press Enter (m for a new window)
 In the editor, click to move the caret and drag or Shift+click to select
+Ctrl+click a function call to jump to its definition in this file or an imported module
 Ctrl+V paste from the system clipboard    Vi p/P paste from the editor register
 Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line

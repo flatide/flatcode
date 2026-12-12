@@ -97,6 +97,65 @@ impl Editor {
         }
     }
 
+    pub fn follow_definition(&mut self, at: usize) {
+        let Some(syntax) = &self.syntax else { return };
+        let source = self.buffer.text();
+        let Some((name, alias)) = syntax.call_at(source, at) else {
+            return;
+        };
+        let mut target = self.active;
+        let mut unopened = None;
+        if let Some(alias) = alias {
+            let Some(module) = self
+                .file
+                .path
+                .as_deref()
+                .and_then(|path| syntax.imported_module(source, path, alias))
+            else {
+                self.message = format!("Cannot resolve module: {alias}");
+                return;
+            };
+            // The resolver returns the canonical file name. Prefer the live buffer,
+            // including any declarations added or moved since the last save.
+            let path = PathBuf::from(module.source_id);
+            if let Some(index) = self.tabs.iter().position(|doc| {
+                doc.file
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| path_key(p) == path)
+            }) {
+                target = index;
+            } else {
+                let file = ScriptFile {
+                    path: Some(path),
+                    original: Some(module.source),
+                };
+                unopened = Some(Document::new(file, self.new_tab_mode()));
+            }
+        }
+        let doc = unopened.as_ref().unwrap_or(&self.tabs[target]);
+        if !matches!(doc.panel, Panel::Editing) {
+            self.message = "Finish the prompt in the target tab first".into();
+            return;
+        }
+        let Some(range) = doc
+            .syntax
+            .as_ref()
+            .and_then(|s| s.definition_range(doc.buffer.text(), name))
+        else {
+            self.message = format!("Function definition not found: {name}");
+            return;
+        };
+        if let Some(doc) = unopened {
+            target = self.tabs.len();
+            self.tabs.push(doc);
+        }
+        self.select_tab(target);
+        self.buffer.view.viewport.cursor_when_scrolled = None;
+        self.select_source(range.start, range.start);
+        self.found = Some(range);
+    }
+
     pub(super) fn new_tab(&mut self) {
         self.tabs
             .push(Document::new(ScriptFile::default(), self.new_tab_mode()));

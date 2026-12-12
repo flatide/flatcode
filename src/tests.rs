@@ -230,6 +230,116 @@ fn tab_lists_functions_from_the_imported_version_even_in_an_incomplete_call() {
 }
 
 #[test]
+fn ctrl_click_follows_a_wrapped_call_in_the_clicked_split_in_both_modes() {
+    let text =
+        "return \"한\" .. greet(1)\n// function greet()\nfunction greet(n) do\nreturn n\nend";
+    for mode in [Mode::Standard, Mode::ViNormal] {
+        let mut e = editor_for(Some("sample.tee"), text, mode);
+        e.show_line_numbers = false;
+        e.wrap_source = true;
+        ctrl(&mut e, '4');
+        let mut view = View::default();
+        let size = (33, 12);
+        let before = rendered(&mut view, &mut e, size, false);
+        assert_eq!(before.cell(1, 1).unwrap().contents(), "e");
+        ctrl_click(&mut view, &mut e, size, 1, 1);
+        assert_eq!(e.buffer.split_side(), Some(Side::Left));
+        assert_eq!(e.buffer.view_on(Side::Right).cursor(), 0);
+        assert_eq!((e.buffer.row(), e.buffer.column()), (2, 9));
+        let after = rendered(&mut view, &mut e, size, false);
+        let (y, x) = after.cursor_position();
+        assert_eq!(after.contents_between(y, x, y, x + 5), "greet");
+        assert!(after.cell(y, x + 1).unwrap().inverse());
+        assert!(e.buffer.selection().is_none() && !e.dirty());
+        assert!(e.take_system_copy().is_none());
+    }
+}
+
+fn ctrl_click(view: &mut View, e: &mut Editor, size: (u16, u16), column: u16, row: u16) {
+    let down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::CONTROL,
+    };
+    view.handle(e, Event::Mouse(down), size);
+    // The user may release Ctrl before the mouse button.
+    view.handle(
+        e,
+        mouse(MouseEventKind::Up(MouseButton::Left), column, row),
+        size,
+    );
+}
+
+#[test]
+fn ctrl_click_resolves_import_versions_and_uses_unsaved_module_definitions() {
+    let dir = Scratch::new();
+    fs::create_dir(dir.path("lib")).unwrap();
+    let entry = dir.path("main.tee");
+    let old = dir.path("lib/math.1.tee");
+    let latest = dir.path("lib/math.2.tee");
+    fs::write(&old, "function inc(n) do return n end").unwrap();
+    fs::write(&latest, "// newest\nfunction inc(n) do return n + 1 end").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![entry]).unwrap();
+    paste(&mut e, "import lib.math.1 as old\nimport lib.math as m\nold::inc(1)\nm::inc(2)\nfunction inc() do end");
+    let mut view = View::default();
+    let size = (80, 15);
+    ctrl_click(&mut view, &mut e, size, 9, 2);
+    assert_eq!(e.file.path, Some(old.canonicalize().unwrap()));
+    assert_eq!((e.buffer.row(), e.buffer.column()), (0, 9));
+    e.select_tab(0);
+    // The new tab bar shifts all text down by one row.
+    ctrl_click(&mut view, &mut e, size, 7, 4);
+    assert_eq!(e.file.path, Some(latest.canonicalize().unwrap()));
+    assert_eq!((e.buffer.row(), e.buffer.column()), (1, 9));
+    key(&mut e, KeyCode::Home);
+    paste(&mut e, "// moved locally\n");
+    e.select_tab(0);
+    ctrl_click(&mut view, &mut e, size, 6, 4);
+    assert_eq!((e.tabs().len(), e.active_tab()), (3, 2));
+    assert_eq!((e.buffer.row(), e.buffer.column()), (2, 9));
+    assert!(e.tabs()[0].dirty() && e.dirty());
+    assert!(!fs::read_to_string(latest)
+        .unwrap()
+        .contains("moved locally"));
+}
+
+#[test]
+fn ctrl_click_skips_non_calls_and_does_not_open_unresolved_targets() {
+    let dir = Scratch::new();
+    fs::write(dir.path("math.tee"), "function other() do end").unwrap();
+    let text = "import math as m\n// inc()\n\"inc()\"\ninc = 1\nPRINT(inc)\nm::inc()\nmissing::inc()\ninc()\nfunction inc() do end";
+    let mut e = Editor::from_paths(Mode::Standard, vec![dir.path("main.tee")]).unwrap();
+    paste(&mut e, text);
+    let mut view = View::default();
+    let size = (70, 16);
+    for (x, y) in [(6, 1), (4, 2), (3, 3), (4, 4), (1, 7)] {
+        ctrl_click(&mut view, &mut e, size, x, y);
+        assert_eq!(e.buffer.row(), y as usize);
+        assert!(e.found.is_none() && e.message.is_empty());
+    }
+    ctrl_click(&mut view, &mut e, size, 7, 5);
+    assert!(e.message.contains("not found"));
+    ctrl_click(&mut view, &mut e, size, 13, 6);
+    assert!(e.message.contains("missing"));
+    assert_eq!(e.tabs().len(), 1);
+    let down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 3,
+        row: 7,
+        modifiers: KeyModifiers::CONTROL,
+    };
+    view.handle(&mut e, Event::Mouse(down), size);
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), 6, 7),
+        size,
+    );
+    assert_eq!(e.take_system_copy().as_deref(), Some("inc"));
+    assert_eq!(e.buffer.row(), 7);
+}
+
+#[test]
 fn module_completion_hides_leading_underscores_even_after_typing_one() {
     let dir = Scratch::new();
     fs::write(

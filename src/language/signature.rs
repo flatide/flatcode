@@ -97,7 +97,7 @@ impl Syntax {
                 "(" | "[" | "{" if depth > 0 => depth -= 1,
                 "," if depth == 0 => argument += 1,
                 "(" => {
-                    let mut before = self.code_tokens(index).rev();
+                    let mut before = self.code_tokens(0..index).rev();
                     if before.next()?.kind == PieceKind::Identifier {
                         if before.next().is_some_and(|p| p.text(source) == "function") {
                             return None;
@@ -113,27 +113,16 @@ impl Syntax {
         None
     }
 
-    // A call under construction can make the program unparseable. Read just
-    // the declaration header, including declarations later in the buffer.
     fn local_parameters(&self, source: &str, name: &str) -> Option<String> {
-        let mut pieces = self.code_tokens(self.tokens.len());
-        while let Some(piece) = pieces.next() {
-            if piece.text(source) != "function" || pieces.next()?.text(source) != name {
-                continue;
+        let (_, pieces) = self.function_header(source, name)?;
+        let mut params = Vec::new();
+        for p in pieces {
+            match p.text(source) {
+                ")" => return Some(params.join(", ")),
+                "," => {}
+                id if p.kind == PieceKind::Identifier => params.push(id),
+                _ => return None,
             }
-            if pieces.next()?.text(source) != "(" {
-                return None;
-            }
-            let mut params = Vec::new();
-            for p in pieces {
-                match p.text(source) {
-                    ")" => return Some(params.join(", ")),
-                    "," => {}
-                    id if p.kind == PieceKind::Identifier => params.push(id),
-                    _ => return None,
-                }
-            }
-            break;
         }
         None
     }
@@ -144,7 +133,7 @@ impl Syntax {
         index: usize,
         path: Option<&Path>,
     ) -> Option<Signature> {
-        let id = self.code_tokens(index).next_back()?;
+        let id = self.code_tokens(0..index).next_back()?;
         let name = id.text(source);
         let before = self.tokens.partition_point(|t| t.piece.end <= id.start);
         let label = if let Some(alias) = self.qualifier(source, before) {
