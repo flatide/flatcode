@@ -220,11 +220,13 @@ impl SourceLayout {
         editor: &Editor,
         y: usize,
         colors: bool,
+        matching: Option<usize>,
     ) -> io::Result<()> {
         let row = y - self.rows.start;
         for pane in &self.panes {
             pane.start_column(out, y)?;
-            pane.draw_row(out, &editor.tabs()[pane.tab], row, colors)?;
+            let matching = matching.filter(|_| pane.tab == editor.active_tab());
+            pane.draw_row(out, &editor.tabs()[pane.tab], row, colors, matching)?;
         }
         Ok(())
     }
@@ -410,6 +412,7 @@ impl SourcePane {
         e: &Document,
         y: usize,
         colors: bool,
+        matching: Option<usize>,
     ) -> io::Result<()> {
         let b = &e.buffer;
         let view = b.view_on(self.side);
@@ -427,6 +430,7 @@ impl SourcePane {
             (index, b.start(index)..b.end(index), 0, view.viewport.left)
         };
         let background = self.draw_gutter(out, e, row, bytes.start != b.start(row), colors)?;
+        let underline_error = background.is_none() && self.marker == Some(((row + 1) as u32, true));
         let start = bytes.start;
         let spans = e
             .syntax
@@ -440,11 +444,13 @@ impl SourcePane {
         };
         let mut token = spans.partition_point(|t| t.piece.end <= start);
         let selection = view.selection(&e.buffer).or_else(|| e.found.clone());
-        let mut previous = (Color::Reset, false);
+        let mut previous = (Color::Reset, false, false);
         let right = left + (self.width - self.gutter);
         let mut col = column;
         if let Some(bg) = background {
             queue!(out, SetBackgroundColor(bg))?;
+        } else if underline_error {
+            queue!(out, SetAttribute(Attribute::Underlined))?;
         }
         for (byte, g) in b.text()[bytes.clone()].grapheme_indices(true) {
             if col >= right {
@@ -460,19 +466,29 @@ impl SourcePane {
                 }
                 let color = spans.get(token).map_or(base_color, |t| t.color);
                 let selected = selection.as_ref().is_some_and(|r| r.contains(&at));
-                if (color, selected) != previous {
-                    queue!(
-                        out,
-                        SetAttribute(Attribute::Reset),
-                        SetForegroundColor(color)
-                    )?;
-                    if let Some(bg) = background {
+                let matched = matching == Some(at) && !selected;
+                if (color, selected, matched) != previous {
+                    let (fg, bg) = if matched && colors && e.syntax.is_some() {
+                        (Color::Black, Some(Color::Yellow))
+                    } else {
+                        (color, background)
+                    };
+                    queue!(out, SetAttribute(Attribute::Reset), SetForegroundColor(fg))?;
+                    if let Some(bg) = bg {
                         queue!(out, SetBackgroundColor(bg))?;
+                    } else if underline_error {
+                        queue!(out, SetAttribute(Attribute::Underlined))?;
                     }
                     if selected {
                         queue!(out, SetAttribute(Attribute::Reverse))?;
+                    } else if matched {
+                        queue!(
+                            out,
+                            SetAttribute(Attribute::Bold),
+                            SetAttribute(Attribute::Underlined)
+                        )?;
                     }
-                    previous = (color, selected);
+                    previous = (color, selected, matched);
                 }
                 glyph(out, g, size, visible)?;
             }

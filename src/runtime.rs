@@ -1,3 +1,4 @@
+use crate::execution::Location;
 use crate::file::temporary_file;
 use crate::language::script_source;
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -180,7 +181,9 @@ impl SyntaxCheck {
         let message = text
             .trim()
             .replace(self.snapshot.0.to_string_lossy().as_ref(), &entry);
-        let at = diagnostic_position(&message, &entry);
+        let at = diagnostic_location(&message, &entry)
+            .filter(|at| at.source == entry)
+            .map(|at| (at.line, at.column));
         let message = if message.is_empty() {
             format!("runtime --check failed ({status})")
         } else {
@@ -200,26 +203,49 @@ impl Drop for SyntaxCheck {
     }
 }
 
-pub fn diagnostic_position(message: &str, entry: &str) -> Option<(u32, u32)> {
-    let position = if let Some(error) = message.strip_prefix("Runtime error: Runtime Error at ") {
-        let error = error
-            .strip_prefix("line ")
-            .or_else(|| error.strip_prefix(entry)?.strip_prefix(" line "))?;
-        error.split_once(": ")?.0
+// Both the bundled engine and the CLI report one-based character columns.
+// The CLI adds a prefix, and imported modules carry their own source path.
+pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
+    fn location(source: &str, position: &str) -> Option<Location> {
+        let (line, column) = position.split_once(':')?;
+        let line = line.parse().ok()?;
+        let column = column.parse::<u32>().ok()?.checked_sub(1)?;
+        (line > 0 && !source.is_empty()).then(|| Location {
+            source: source.to_owned(),
+            line,
+            column,
+        })
+    }
+
+    let message = message.strip_prefix("[stderr] ").unwrap_or(message);
+    let message = [
+        "Runtime error: ",
+        "[HANDLER ERROR] ",
+        "[THREAD ERROR] ",
+        "[MONITOR ERROR] ",
+    ]
+    .into_iter()
+    .find_map(|prefix| message.strip_prefix(prefix))
+    .unwrap_or(message);
+    if let Some(error) = message.strip_prefix("Runtime Error at ") {
+        if let Some(rest) = error.strip_prefix("line ") {
+            return location(entry, rest.split_once(": ")?.0);
+        }
+        // A directory name can itself contain " line " or a colon.
+        return error.match_indices(" line ").find_map(|(i, sep)| {
+            let position = error[i + sep.len()..].split_once(": ")?.0;
+            location(&error[..i], position)
+        });
+    }
+    let (source, position) = if let Some(named) = message.strip_prefix("propertee2: ") {
+        named
+            .split_once(": syntax error at ")
+            .or_else(|| named.split_once(": load error at "))?
     } else {
-        let error = message
-            .strip_prefix("propertee2: ")?
-            .strip_prefix(entry)?
-            .strip_prefix(": ")?;
-        error
+        let position = message
             .strip_prefix("syntax error at ")
-            .or_else(|| error.strip_prefix("load error at "))?
-            .split_once(" - ")?
-            .0
+            .or_else(|| message.strip_prefix("load error at "))?;
+        (entry, position)
     };
-    let (line, column) = position.split_once(':')?;
-    Some((
-        line.parse().ok()?,
-        column.parse::<u32>().ok()?.saturating_sub(1),
-    ))
+    location(source, position.split_once(" - ")?.0)
 }

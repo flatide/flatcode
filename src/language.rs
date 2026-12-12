@@ -249,7 +249,7 @@ impl Syntax {
                 .and_then(|path| self.module_functions(source, path, alias))
                 .into_iter()
                 .flatten()
-                .filter(|f| f.name.name.starts_with(prefix))
+                .filter(|f| !f.name.name.starts_with('_') && f.name.name.starts_with(prefix))
                 .map(|f| f.name.name.clone())
                 .collect();
             choices.sort_unstable();
@@ -282,6 +282,43 @@ impl Syntax {
             choices: choices.into_iter().map(str::to_owned).collect(),
             selected: 0,
         })
+    }
+}
+
+pub fn matching_parenthesis(buffer: &Buffer, syntax: Option<&Syntax>) -> Option<usize> {
+    let bytes = buffer.text().as_bytes();
+    let cursor = buffer.cursor();
+    let current = *bytes.get(cursor)?;
+    if !matches!(current, b'(' | b')') {
+        return None;
+    }
+    let mut depth = 0;
+    let visit = |at: usize| {
+        match bytes[at] {
+            ch if ch == current => depth += 1,
+            b'(' | b')' if depth == 0 => return Some(at),
+            b'(' | b')' => depth -= 1,
+            _ => {}
+        }
+        None
+    };
+    if let Some(syntax) = syntax {
+        // Walk standalone symbols, skipping entire strings and comments in one step.
+        let tokens = &syntax.tokens;
+        let i = tokens.partition_point(|t| t.piece.end <= cursor);
+        if tokens.get(i)?.piece.kind != PieceKind::Symbol {
+            return None;
+        }
+        let symbol = |t: &Token| (t.piece.kind == PieceKind::Symbol).then_some(t.piece.start);
+        if current == b'(' {
+            tokens[i + 1..].iter().filter_map(symbol).find_map(visit)
+        } else {
+            tokens[..i].iter().rev().filter_map(symbol).find_map(visit)
+        }
+    } else if current == b'(' {
+        (cursor + 1..bytes.len()).find_map(visit)
+    } else {
+        (0..cursor).rev().find_map(visit)
     }
 }
 

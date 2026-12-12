@@ -1,6 +1,6 @@
 //! Run the current buffer in an isolated runtime process; only stdin/stdout carry DAP.
 use super::{dap, AbortHandle, Control, Kind, Location, Notice, Request, State, LINE_BYTES};
-use crate::runtime::{diagnostic_position, supports_show_result, Temporary};
+use crate::runtime::{diagnostic_location, supports_show_result, Temporary};
 use propertee_core::value::{format, Value};
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::io::{self, BufRead, BufReader, Read};
@@ -21,25 +21,18 @@ pub(super) struct Output<'a> {
 
 impl Output<'_> {
     pub fn line(&self, line: &str, stderr: bool) -> io::Result<()> {
-        let line = line.trim_end_matches('\r');
-        // The CLI includes the snapshot in syntax diagnostics. Leave script output verbatim.
-        let line = if (stderr && line.starts_with("propertee2: "))
-            || line.starts_with("Runtime error: Runtime Error at ")
-        {
-            line.replacen(self.program, self.entry, 1)
-        } else {
-            line.to_owned()
-        };
-        if let Some((line, column)) = diagnostic_position(&line, self.entry) {
-            *self.diagnostic.lock().unwrap() = Some(Location {
-                source: self.entry.into(),
-                line,
-                column,
-            });
-        }
         let prefix = if stderr { "[stderr] " } else { "" };
+        let mut line = format!("{prefix}{}", line.trim_end_matches('\r'));
+        if let Some(mut at) = diagnostic_location(&line, self.entry) {
+            // A snapshot is temporary. Its diagnostic always refers to the entry buffer.
+            if at.source == self.program {
+                line = line.replacen(self.program, self.entry, 1);
+                self.entry.clone_into(&mut at.source);
+            }
+            *self.diagnostic.lock().unwrap() = Some(at);
+        }
         self.events
-            .send(Notice::Line(format!("{prefix}{line}")))
+            .send(Notice::Line(line))
             .map_err(|_| io::Error::other("output closed"))
     }
 

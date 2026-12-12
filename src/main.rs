@@ -287,7 +287,7 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>, session: bool) -> io:
                 Repaint::All
             }
             screen::Update::OpenImage(path) => {
-                if let Some(run) = editor.execution.as_mut() {
+                if let Some(run) = editor.current_execution_mut() {
                     editor.message = run.images.open(path, false);
                 }
                 Repaint::All

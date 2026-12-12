@@ -2,7 +2,7 @@ use crate::buffer::{Buffer, Side};
 use crate::editor::{Editor, Mode, Panel};
 use crate::execution::{DebugPane, Execution, State};
 use crate::file::ScriptFile;
-use crate::language::{format_buffer, Syntax};
+use crate::language::{format_buffer, matching_parenthesis, Syntax};
 use crate::screen::{Update, View};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -230,6 +230,30 @@ fn tab_lists_functions_from_the_imported_version_even_in_an_incomplete_call() {
 }
 
 #[test]
+fn module_completion_hides_leading_underscores_even_after_typing_one() {
+    let dir = Scratch::new();
+    fs::write(
+        dir.path("math.tee"),
+        "function _helper(n) do return n end\nfunction add_one(n) do return n + 1 end",
+    )
+    .unwrap();
+    let mut e = Editor::new(
+        ScriptFile::open(dir.path("main.tee")).unwrap(),
+        Mode::Standard,
+    );
+    paste(&mut e, "import math as m\nm::");
+    key(&mut e, KeyCode::Tab);
+    assert_eq!(e.completion.as_ref().unwrap().choices, ["add_one"]);
+    key(&mut e, KeyCode::Esc);
+    typed(&mut e, "_");
+    key(&mut e, KeyCode::Tab);
+    assert!(e.completion.is_none());
+    assert!(e.buffer.text().ends_with("m::_"));
+    typed(&mut e, "helper(");
+    assert_eq!(e.signature.as_ref().unwrap().label, "m::_helper(n)");
+}
+
+#[test]
 fn module_completion_ignores_builtins_comments_and_strings() {
     let dir = Scratch::new();
     let path = dir.path("main.tee");
@@ -308,6 +332,129 @@ fn parameter_hints_use_unsaved_declarations_and_resolved_module_parameters() {
     key(&mut e, KeyCode::Esc);
     assert!(e.signature.is_none());
     assert!(matches!(e.mode, Mode::ViNormal));
+}
+
+#[test]
+fn matching_parentheses_skip_strings_and_comments_in_both_directions() {
+    let text = r#"f("한글 \")", // )
+    g(1), /* ( */ "("
+)"#;
+    let mut e = editor_for(Some("nested.tee"), text, Mode::Standard);
+    let inner = text.find("(1)").unwrap();
+    let pairs = [(1, text.len() - 1), (inner, inner + 2)];
+    for (at, _) in text.match_indices(['(', ')']) {
+        e.buffer.go(at, false);
+        let expected = pairs.iter().find_map(|&(a, b)| {
+            if a == at {
+                Some(b)
+            } else if b == at {
+                Some(a)
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            matching_parenthesis(&e.buffer, e.syntax.as_ref()),
+            expected,
+            "at {at}"
+        );
+    }
+    for text in ["(1", ")", "(()", "( /* )", "( \"unfinished )"] {
+        let e = editor_for(Some("partial.tee"), text, Mode::Standard);
+        assert_eq!(
+            matching_parenthesis(&e.buffer, e.syntax.as_ref()),
+            None,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn matching_parenthesis_follows_the_caret_without_coloring_adjacent_text() {
+    let mut e = editor_for(Some("calls.tee"), "(1)+(2)", Mode::Standard);
+    let mut view = View::default();
+    let size = (30, 6);
+    e.show_line_numbers = false;
+    let screen = rendered(&mut view, &mut e, size, true);
+    assert_eq!(screen.cursor_position(), (0, 0));
+    let mate = screen.cell(0, 2).unwrap();
+    let background = if crossterm::style::Colored::ansi_color_disabled() {
+        vt100::Color::Default
+    } else {
+        vt100::Color::Idx(11)
+    };
+    assert_eq!(mate.bgcolor(), background);
+    assert!(mate.underline() && mate.bold());
+    assert_eq!(screen.cell(0, 3).unwrap().bgcolor(), vt100::Color::Default);
+    key(&mut e, KeyCode::Right);
+    let screen = rendered(&mut view, &mut e, size, true);
+    assert!(!screen.cell(0, 2).unwrap().underline());
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        view.handle(&mut e, mouse(kind, 6, 0), size);
+    }
+    let screen = rendered(&mut view, &mut e, size, true);
+    assert_eq!(screen.cursor_position(), (0, 6));
+    for x in 0..7 {
+        assert_eq!(screen.cell(0, x).unwrap().underline(), x == 4);
+    }
+    key(&mut e, KeyCode::Delete);
+    assert!(!rendered(&mut view, &mut e, size, true)
+        .cell(0, 4)
+        .unwrap()
+        .underline());
+    ctrl(&mut e, 'z');
+    assert!(rendered(&mut view, &mut e, size, true)
+        .cell(0, 4)
+        .unwrap()
+        .underline());
+}
+
+#[test]
+fn matching_parentheses_follow_soft_wraps_in_vi_without_syntax_colors() {
+    let mut e = editor("(한글123456789)x", Mode::ViNormal);
+    e.show_line_numbers = false;
+    e.wrap_source = true;
+    let mut view = View::default();
+    let size = (12, 6);
+    let screen = rendered(&mut view, &mut e, size, true);
+    let mate = screen.cell(1, 2).unwrap();
+    assert_eq!(mate.contents(), ")");
+    assert!(mate.underline() && mate.bold());
+    assert_eq!(mate.bgcolor(), vt100::Color::Default);
+    assert_eq!(mate.fgcolor(), screen.cell(1, 1).unwrap().fgcolor());
+    typed(&mut e, "$h");
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.cursor_position(), (1, 2));
+    assert!(screen.cell(0, 0).unwrap().underline());
+    assert!(!screen.cell(1, 2).unwrap().underline());
+}
+
+#[test]
+fn matching_parentheses_stay_in_the_active_document_across_splits() {
+    let dir = Scratch::new();
+    let paths = ["first.tee", "second.json"].map(|name| dir.path(name));
+    for path in &paths {
+        fs::write(path, format!("({})", "\n".repeat(20))).unwrap();
+    }
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    e.show_line_numbers = false;
+    e.split_open_files();
+    let mut view = View::default();
+    let size = (41, 8);
+    ctrl(&mut e, 'l');
+    ctrl(&mut e, 'p');
+    ctrl(&mut e, '4');
+    modified(&mut e, KeyCode::End, KeyModifiers::CONTROL);
+    key(&mut e, KeyCode::Left);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert!(screen.cell(1, 0).unwrap().underline());
+    ctrl(&mut e, 'p');
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.cell(1, 0).unwrap().contents(), "(");
+    assert!(!screen.cell(1, 0).unwrap().underline());
 }
 
 #[test]
@@ -2324,6 +2471,173 @@ fn finished_output_survives_editing_and_tab_switches_until_replaced_or_closed() 
     key(&mut e, KeyCode::F(12));
     assert!(e.visible_execution().is_none());
     assert_eq!(e.buffer.text(), "return 7");
+}
+
+#[test]
+fn output_diagnostics_require_positions_and_preserve_the_source_path() {
+    use crate::runtime::diagnostic_location;
+    let path = "/project: test/line line 2/helpers.tee";
+    for message in [
+        format!("[stderr] [THREAD ERROR] Runtime Error at {path} line 7:4: bad call"),
+        format!("[MONITOR ERROR] Runtime Error at {path} line 7:4: bad call"),
+        format!("[stderr] propertee2: {path}: load error at 7:4 - missing name"),
+    ] {
+        let at = diagnostic_location(&message, "main.tee").unwrap();
+        assert_eq!((at.source.as_str(), at.line, at.column), (path, 7, 3));
+    }
+    for message in [
+        "PRINT: Runtime Error at line 1:2: text",
+        "[stderr] Runtime exited with status 1",
+        "Runtime Error at line 0:1: invalid",
+        "syntax error at 3:0 - invalid",
+    ] {
+        assert!(diagnostic_location(message, "main.tee").is_none());
+    }
+}
+
+#[test]
+fn output_error_click_uses_the_wrapped_logical_line_and_keeps_drag_copy() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    let module = dir.path("math.tee");
+    fs::write(&entry, "import math as m\nreturn m::inc(1)").unwrap();
+    fs::write(&module, "function inc(n) do\n  FAIL(\"bad input\")\nend").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![entry]).unwrap();
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert_eq!(run.location().unwrap().line, 2);
+    let mut view = View::default();
+    let size = (36, 24);
+    rendered(&mut view, &mut e, size, false);
+    let run = e.visible_execution().unwrap();
+    assert!(run.output.rows > 1 && run.output.len() == 1);
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    view.handle(&mut e, mouse(down, 0, 12), size);
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Drag(MouseButton::Left), 6, 12),
+        size,
+    );
+    let copied = view.handle(&mut e, mouse(up, 6, 12), size);
+    assert!(matches!(copied, Update::Copy { text, .. } if text == "Runtime"));
+    assert_eq!(e.tabs().len(), 1);
+
+    // The second visual row has no error prefix of its own.
+    view.handle(&mut e, mouse(down, 5, 13), size);
+    assert_eq!(e.tabs().len(), 1);
+    view.handle(&mut e, mouse(up, 5, 13), size);
+    assert_eq!(
+        e.file.path.as_deref(),
+        Some(module.canonicalize().unwrap().as_path())
+    );
+    assert_eq!((e.buffer.row(), e.buffer.column()), (1, 2));
+    assert!(e.visible_execution().is_some() && e.focused_execution().is_none());
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert!(screen.contents().contains("2 !  FAIL"));
+    assert!(screen.cell(2, 5).unwrap().underline());
+    assert!(!screen.cell(3, 5).unwrap().underline());
+    modified(&mut e, KeyCode::Char('o'), KeyModifiers::ALT);
+    paste(&mut e, "ignored");
+    assert!(!e.dirty());
+    key(&mut e, KeyCode::Esc);
+    typed(&mut e, "x");
+    assert!(e.dirty() && e.source_location(1).is_none());
+    assert!(e.visible_execution().is_some());
+    key(&mut e, KeyCode::F(12));
+    assert!(e.visible_execution().is_none());
+    e.select_tab(0);
+    assert!(e.visible_execution().is_none());
+}
+
+#[test]
+fn output_error_click_revisits_unsaved_entry_and_ignores_ordinary_output() {
+    let mut e = editor_for(Some("untitled.tee"), "", Mode::Standard);
+    paste(&mut e, "PRINT(\"ordinary line 9:9\")\nFAIL(\"oops\")");
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| !r.active());
+    key(&mut e, KeyCode::Esc);
+    modified(&mut e, KeyCode::Home, KeyModifiers::CONTROL);
+    let mut view = View::default();
+    let size = (240, 24);
+    rendered(&mut view, &mut e, size, true);
+    for row in [12, 13] {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            view.handle(&mut e, mouse(kind, 4, row), size);
+        }
+        assert_eq!(e.buffer.row(), (row - 12) as usize);
+    }
+    assert_eq!(e.tabs().len(), 1);
+    assert!(e.focused_execution().is_none());
+    assert!(e.dirty());
+    let screen = rendered(&mut view, &mut e, size, true);
+    if !crossterm::style::Colored::ansi_color_disabled() {
+        assert_eq!(screen.cell(1, 3).unwrap().bgcolor(), vt100::Color::Idx(1));
+    }
+}
+
+#[test]
+fn output_error_click_follows_each_diagnostic_instead_of_the_last_failure() {
+    let mut e = editor(
+        "onerror failure do\n  FAIL(\"handler\")\nend\nFAIL(\"main\")",
+        Mode::Standard,
+    );
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert_eq!(run.output.len(), 2, "{:?}", run.output);
+    let mut view = View::default();
+    let size = (120, 24);
+    rendered(&mut view, &mut e, size, false);
+    for (row, line, column) in [(13, 2, 2), (12, 4, 0)] {
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            view.handle(&mut e, mouse(kind, 1, row), size);
+        }
+        assert_eq!((e.buffer.row() + 1, e.buffer.column()), (line, column));
+        assert_eq!(e.source_location(0).unwrap().0.line as usize, line);
+    }
+}
+
+#[test]
+fn output_error_click_reuses_dirty_tabs_and_handles_missing_targets() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    let module = dir.path("my module.tee");
+    fs::write(&entry, "return 1").unwrap();
+    fs::write(&module, "first\n한글x").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![entry, module]).unwrap();
+    e.select_tab(1);
+    key(&mut e, KeyCode::End);
+    typed(&mut e, " unsaved");
+    e.select_tab(0);
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| !r.active());
+    let jump = |e: &mut Editor, diagnostic: &str| {
+        let entry = &e.current_execution().unwrap().entry;
+        let at = crate::runtime::diagnostic_location(diagnostic, entry).unwrap();
+        e.follow_output_error(at);
+    };
+    jump(&mut e, "Runtime Error at missing.tee line 1:1: bad");
+    assert!(e.message.contains("missing.tee"));
+    assert_eq!((e.active_tab(), e.tabs().len()), (0, 2));
+    jump(
+        &mut e,
+        "[stderr] propertee2: my module.tee: syntax error at 2:3 - test",
+    );
+    assert_eq!((e.active_tab(), e.tabs().len()), (1, 2));
+    assert_eq!(e.buffer.text(), "first unsaved\n한글x");
+    assert_eq!(e.buffer.cursor(), e.buffer.text().find('x').unwrap());
+    jump(
+        &mut e,
+        "Runtime error: Runtime Error at line 1:1: back to entry",
+    );
+    assert_eq!(e.active_tab(), 0);
+    assert!(e.tabs()[1].dirty());
 }
 
 #[test]

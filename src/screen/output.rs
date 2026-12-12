@@ -1,6 +1,8 @@
 use super::{highlighted_text, CellPosition, Update};
 use crate::buffer::{display_width, grapheme_at_column};
-use crate::execution::{DebugPane, Execution, OutputHistory, State};
+use crate::editor::Editor;
+use crate::execution::{DebugPane, Execution, Location, OutputHistory, State};
+use crate::runtime::diagnostic_location;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::sync::Arc;
@@ -61,6 +63,7 @@ pub(super) struct DebugSelection {
     anchor: Position,
     head: Option<Position>,
     open_on_click: bool,
+    diagnostic: Option<Location>,
 }
 
 impl DebugSelection {
@@ -90,6 +93,12 @@ impl DebugSelection {
         };
         let first = run.first_row(pane, body.len());
         let anchor = lines.hit(first + row - body.start, left + col - columns.start)?;
+        // A continuation row and its first row share the same logical diagnostic.
+        let diagnostic = if pane == DebugPane::Output && !ctrl {
+            diagnostic_location(lines.line(anchor.line), &run.entry)
+        } else {
+            None
+        };
         Some(Self {
             lines,
             body,
@@ -100,6 +109,7 @@ impl DebugSelection {
             anchor,
             head: None,
             open_on_click: ctrl && pane == DebugPane::Output,
+            diagnostic,
         })
     }
 
@@ -249,14 +259,19 @@ impl DebugSelection {
     pub fn hint(&self) -> &'static str {
         if self.open_on_click && self.head.is_none() {
             "Release on image to open   Drag to copy   Esc Cancel"
+        } else if self.diagnostic.is_some() && self.head.is_none() {
+            "Release to go to error   Drag to copy   Esc Cancel"
         } else {
             "Release to copy   Esc Cancel"
         }
     }
 
-    pub fn release(&mut self, at: CellPosition) -> Update {
+    pub fn release(&mut self, at: CellPosition, editor: &mut Editor) -> Update {
         if self.head.is_some() || at != self.down {
             self.extend(at);
+        } else if let Some(at) = self.diagnostic.take() {
+            editor.follow_output_error(at);
+            return Update::Redraw;
         } else if self.open_on_click
             && self.body.contains(&usize::from(at.0))
             && self.columns.contains(&usize::from(at.1))

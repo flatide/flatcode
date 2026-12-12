@@ -4,7 +4,7 @@ use crate::editor::{
     Repaint, ResizablePane,
 };
 use crate::execution::{DebugPane, Execution, Kind, State};
-use crate::language::{Completion, Signature};
+use crate::language::{matching_parenthesis, Completion, Signature};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
@@ -47,7 +47,8 @@ const HELP: &[&str] = &[
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Wheel Scroll   Drag text Copy   Drag title Resize   Alt+Shift+Up/Down Resize Output",
-    "Output images: Ctrl+click open   Drag path, then Enter open / m new window",
+    "Output   Click error to jump   Ctrl+click image to open   Drag to copy",
+    "Selected image path   Enter Open   m New window",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Drag vertical divider to resize panes   Alt+Shift+Left/Right Move divider",
     "F11/s Step into calls and imports   F10/n Step over   Shift+F11/o Step out",
@@ -726,6 +727,9 @@ fn draw_execution(
     if !run.focused {
         header.push_str("   Alt+O Focus   F12 Close");
     }
+    if matches!(run.state, State::Failed(_)) {
+        header.push_str("   Click error to jump");
+    }
     header.push_str("   Drag title to resize   Drag to copy   Ctrl+click image to open");
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
@@ -1360,7 +1364,7 @@ impl View {
                     }
                     MouseDrag::DebugText(selection) => {
                         if released {
-                            return selection.release(pointer);
+                            return selection.release(pointer, e);
                         }
                         selection.extend(pointer);
                     }
@@ -1569,6 +1573,17 @@ impl View {
         let source_cursor = active
             .cursor(b, col, &panes.source.rows)
             .filter(|_| b.in_visual() || b.cursor() >= b.selection_anchor());
+        let matching = if source_cursor.is_some()
+            && matches!(e.panel, Panel::Editing)
+            && !shell_focused
+            && !self.terminal_selection
+            && focused_run.is_none()
+            && b.selection().is_none()
+        {
+            matching_parenthesis(b, e.syntax.as_ref())
+        } else {
+            None
+        };
         let mut props_caret = None;
         queue!(out, Hide)?;
         if panes.source.rows.start > 0 {
@@ -1622,7 +1637,7 @@ impl View {
                     continue;
                 }
             }
-            panes.source.draw_row(out, e, y, colors)?;
+            panes.source.draw_row(out, e, y, colors, matching)?;
         }
         if let Some(run) = run {
             if !panes.variables.is_empty() {

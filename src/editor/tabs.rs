@@ -78,6 +78,7 @@ impl Editor {
     pub fn select_tab(&mut self, index: usize) {
         if index != self.active && index < self.tabs.len() {
             self.reset_pending_input();
+            self.output_jump = None;
             self.active = index;
         }
     }
@@ -227,7 +228,8 @@ impl Editor {
                     self.sync_module_breakpoints(&path, &Default::default());
                 }
                 let closed = self.active;
-                let owner = self.debug_owner;
+                let owner = self.execution_tab();
+                self.output_jump = None;
                 self.tabs.remove(closed);
                 let after_close = |index: usize| match index.cmp(&closed) {
                     std::cmp::Ordering::Equal => None,
@@ -237,9 +239,7 @@ impl Editor {
                 for doc in &mut self.tabs {
                     doc.debug_owner = doc.debug_owner.and_then(after_close);
                 }
-                self.active = owner
-                    .and_then(after_close)
-                    .unwrap_or_else(|| closed.min(self.tabs.len() - 1));
+                self.active = after_close(owner).unwrap_or_else(|| closed.min(self.tabs.len() - 1));
                 if self.tabs.len() == 1 {
                     self.file_panes = false;
                 }

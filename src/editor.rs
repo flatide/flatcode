@@ -189,10 +189,19 @@ pub enum Repaint {
     All,
 }
 
+// A clicked diagnostic belongs to the active tab. A newly opened module can
+// continue to display the entry tab's output without owning its worker.
+struct OutputJump {
+    owner: usize,
+    at: Location,
+    revision: u64,
+}
+
 pub struct Editor {
     pub runtime: Option<PathBuf>,
     tabs: Vec<Document>,
     active: usize,
+    output_jump: Option<OutputJump>,
     pub file_panes: bool,
     pub(crate) first_file_pane: usize,
     pub show_line_numbers: bool,
@@ -299,20 +308,6 @@ impl Document {
         })
     }
 
-    pub fn focus_output(&mut self, focused: bool) {
-        if self.debug_owner.is_some() {
-            return;
-        }
-        if let Some(run) = self
-            .execution
-            .as_mut()
-            .filter(|r| !r.active() && r.focused != focused)
-        {
-            run.focused = focused;
-            self.reset_pending_input();
-        }
-    }
-
     fn reset_pending_input(&mut self) {
         self.completion = None;
         self.signature = None;
@@ -324,26 +319,10 @@ impl Document {
         self.message.clear();
     }
 
-    fn accepts_paste(&self) -> bool {
-        match &self.panel {
-            Panel::Editing => {
-                self.debug_owner.is_none() && !self.execution.as_ref().is_some_and(|r| r.focused)
-            }
-            Panel::Arguments(prompt) => {
-                matches!(prompt.field, ArgumentField::Args | ArgumentField::Props)
-            }
-            Panel::Browser(_) | Panel::Prompt(..) => true,
-            Panel::Help | Panel::Confirm(_) => false,
-        }
-    }
-
     fn paste_text(&mut self, text: &str, explicit: bool) {
         self.buffer.end_typing();
         self.vi.reset(self.mode);
         self.completion = None;
-        if !self.accepts_paste() {
-            return;
-        }
         self.message.clear();
         if text.is_empty() {
             return;
@@ -557,7 +536,9 @@ impl Document {
 
 impl Editor {
     fn execution_tab(&self) -> usize {
-        self.debug_owner.unwrap_or(self.active)
+        self.debug_owner
+            .or_else(|| self.output_jump.as_ref().map(|jump| jump.owner))
+            .unwrap_or(self.active)
     }
 
     pub fn current_execution(&self) -> Option<&Execution> {
@@ -579,8 +560,37 @@ impl Editor {
             .filter(|r| r.focused && matches!(self.panel, Panel::Editing))
     }
 
+    pub fn focus_output(&mut self, focused: bool) {
+        if let Some(run) = self
+            .current_execution_mut()
+            .filter(|r| !r.active() && r.focused != focused)
+        {
+            run.focused = focused;
+            run.images.selected = None;
+            self.reset_pending_input();
+        }
+    }
+
+    fn accepts_paste(&self) -> bool {
+        match &self.panel {
+            Panel::Editing => self.debug_owner.is_none() && self.focused_execution().is_none(),
+            Panel::Arguments(prompt) => {
+                matches!(prompt.field, ArgumentField::Args | ArgumentField::Props)
+            }
+            Panel::Browser(_) | Panel::Prompt(..) => true,
+            Panel::Help | Panel::Confirm(_) => false,
+        }
+    }
+
     pub fn source_location(&self, tab: usize) -> Option<(&Location, bool)> {
         let doc = &self.tabs[tab];
+        if let Some(jump) = self
+            .output_jump
+            .as_ref()
+            .filter(|jump| tab == self.active && jump.revision == doc.buffer.revision)
+        {
+            return Some((&jump.at, true));
+        }
         if let Some(owner) = doc.debug_owner {
             let run = self.tabs[owner].execution.as_deref()?;
             return Some((run.location()?, false));
@@ -594,7 +604,12 @@ impl Editor {
     }
 
     fn launch(&mut self, kind: Kind, options: Options) {
-        self.select_tab(self.execution_tab());
+        // From a borrowed Output pane rerun its entry file. From the editor
+        // run the file being edited, as for any other tab.
+        if self.debug_owner.is_some() || self.focused_execution().is_some() {
+            self.select_tab(self.execution_tab());
+        }
+        self.output_jump = None;
         self.detach_debug_module(self.active);
         let mut breaks = SourceBreakpoints::new();
         if kind == Kind::Debug {
@@ -681,7 +696,9 @@ impl Editor {
                 }
                 (KeyModifiers::NONE, KeyCode::F(12)) => {
                     if key.kind == KeyEventKind::Press {
-                        self.execution = None;
+                        let owner = self.execution_tab();
+                        self.tabs[owner].execution = None;
+                        self.output_jump = None;
                         self.reset_pending_input();
                     }
                     return true;
@@ -743,6 +760,7 @@ impl Editor {
         Self {
             tabs: vec![Document::new(file, mode)],
             active: 0,
+            output_jump: None,
             runtime: None,
             file_panes: false,
             first_file_pane: 0,
@@ -912,7 +930,7 @@ impl Editor {
                 self.paste_system(read_clipboard());
             }
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k, page),
-            Event::Paste(text) => self.paste_text(&text, false),
+            Event::Paste(text) if self.accepts_paste() => self.paste_text(&text, false),
             _ => {}
         }
         if tab == (self.active, self.tabs.len()) {
@@ -974,6 +992,60 @@ impl Editor {
         if self.mode == Mode::ViNormal {
             self.buffer.clamp_vi();
         }
+    }
+
+    pub fn follow_output_error(&mut self, at: Location) {
+        let owner = self.execution_tab();
+        let Some(run) = self.current_execution() else {
+            return;
+        };
+        let finished = !run.active();
+        let tab_count = self.tabs.len();
+        let target = if at.source == run.entry || at.source == "<memory>" {
+            owner
+        } else {
+            let root = Path::new(&run.entry).parent().unwrap_or(Path::new("."));
+            match self.load_tabs(vec![root.join(&at.source)], true) {
+                Ok(index) => index,
+                Err(err) => {
+                    self.message = err.to_string();
+                    return;
+                }
+            }
+        };
+        let doc = &self.tabs[target];
+        if !matches!(doc.panel, Panel::Editing)
+            || doc.debug_owner.is_some()
+            || target != owner && doc.execution.as_deref().is_some_and(Execution::active)
+        {
+            self.message = format!("Source tab already in use: {}", at.source);
+            return;
+        }
+        if at.line as usize > doc.buffer.rows() {
+            self.tabs.truncate(tab_count);
+            self.message = format!("Line {} no longer exists in {}", at.line, at.source);
+            return;
+        }
+        // Keep independent results on existing tabs. Never transfer an active run.
+        let show_owner = finished && doc.execution.is_none();
+        if target != self.active {
+            self.focus_output(false);
+            self.select_tab(target);
+        }
+        self.focus_output(false);
+        self.finish_visual(false);
+        self.reset_pending_input();
+        self.found = None;
+        self.buffer.view.viewport.cursor_when_scrolled = None;
+        self.buffer.go_to_source(at.line, at.column);
+        if self.mode == Mode::ViNormal {
+            self.buffer.clamp_vi();
+        }
+        self.output_jump = Some(OutputJump {
+            owner: if show_owner { owner } else { target },
+            at,
+            revision: self.buffer.revision,
+        });
     }
 
     pub fn copy_output_text(&mut self, text: String, pane: &str, image: Option<PathBuf>) {
@@ -1222,6 +1294,7 @@ impl Editor {
         if !foreground {
             return;
         }
+        self.output_jump = None;
         let Some(run) = self.tabs[owner].execution.as_deref() else {
             return;
         };
