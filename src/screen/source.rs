@@ -1,7 +1,6 @@
 use super::{clear_row, draw_tab, glyph, CellPosition};
 use crate::buffer::{cell_width, Buffer, Side, WrappedLines};
 use crate::editor::{Document, Editor};
-use crate::execution::{Execution, State};
 use crossterm::cursor::MoveTo;
 use crossterm::queue;
 use crossterm::style::{
@@ -28,6 +27,7 @@ pub(super) struct SourcePane {
     pub x: usize,
     pub width: usize,
     gutter: usize,
+    marker: Option<(u32, bool)>,
     wrapped: Option<Rc<WrappedLines>>,
 }
 
@@ -76,6 +76,9 @@ impl SourceLayout {
                 };
                 let start = edge(i);
                 let width = edge(i + 1) - start;
+                let marker = editor
+                    .source_location(tab)
+                    .map(|(at, failed)| (at.line, failed));
                 let gutter = if editor.show_line_numbers {
                     let digits = buffer.rows().to_string().len();
                     if width >= digits + 8 {
@@ -83,13 +86,7 @@ impl SourceLayout {
                     } else {
                         0
                     }
-                } else if width > 2
-                    && (!buffer.breakpoints.is_empty()
-                        || document
-                            .execution_for_source()
-                            .and_then(Execution::entry_location)
-                            .is_some())
-                {
+                } else if width > 2 && (!buffer.breakpoints.is_empty() || marker.is_some()) {
                     2
                 } else {
                     0
@@ -100,6 +97,7 @@ impl SourceLayout {
                     x: start + i,
                     width,
                     gutter,
+                    marker,
                     wrapped: (editor.wrap_source && width > gutter)
                         .then(|| buffer.wrapped_lines(width - gutter)),
                 }
@@ -357,11 +355,10 @@ impl SourcePane {
         colors: bool,
     ) -> io::Result<Option<Color>> {
         let b = &e.buffer;
-        let run = e.execution_for_source();
-        let marked = run
-            .and_then(Execution::entry_location)
-            .is_some_and(|p| p.line as usize == row + 1);
-        let failed = marked && run.is_some_and(|r| matches!(r.state, State::Failed(_)));
+        let marked = self
+            .marker
+            .is_some_and(|(line, _)| line as usize == row + 1);
+        let failed = marked && matches!(self.marker, Some((_, true)));
         if continuation {
             write!(out, "{:width$}", "", width = self.gutter)?;
         } else if self.gutter > 0 {

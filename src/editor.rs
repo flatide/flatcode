@@ -1,8 +1,8 @@
 use crate::buffer::{Buffer, LineComment, Side, TAB_STOP};
 use crate::diff::Diff;
-use crate::execution::{DebugPane, Execution, Kind, SourceBreakpoints};
+use crate::execution::{DebugPane, Execution, Kind, Location, SourceBreakpoints, State};
 use crate::file::{path_key, ScriptFile};
-use crate::language::{self, Completion, Syntax};
+use crate::language::{self, Completion, Signature, Syntax};
 use crate::runtime::{CheckResult, SyntaxCheck};
 use crate::shell::{self, Shell, ShellPane};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -158,8 +158,11 @@ pub struct Document {
     pub panel: Panel,
     pub execution: Option<Box<Execution>>,
     execution_revision: u64,
+    // While stepping through an import, the entry tab still owns the worker and output.
+    debug_owner: Option<usize>,
     syntax_check: Option<SyntaxCheck>,
     pub completion: Option<Completion>,
+    pub signature: Option<Signature>,
     pub message: String,
     pub found: Option<Range<usize>>,
     search: String,
@@ -262,8 +265,10 @@ impl Document {
             panel: Panel::Editing,
             execution: None,
             execution_revision: 0,
+            debug_owner: None,
             syntax_check: None,
             completion: None,
+            signature: None,
             message: String::new(),
             found: None,
             search: String::new(),
@@ -276,25 +281,21 @@ impl Document {
         self.file.dirty(self.buffer.text())
     }
 
-    pub fn visible_execution(&self) -> Option<&Execution> {
-        self.execution.as_deref().filter(|run| {
-            matches!(self.panel, Panel::Editing)
-                || !run.active() && matches!(self.panel, Panel::Prompt(..) | Panel::Confirm(_))
-        })
+    fn shows_execution(&self, run: &Execution) -> bool {
+        matches!(self.panel, Panel::Editing)
+            || !run.active() && matches!(self.panel, Panel::Prompt(..) | Panel::Confirm(_))
     }
 
     pub fn execution_for_source(&self) -> Option<&Execution> {
-        self.visible_execution()
-            .filter(|_| self.execution_revision == self.buffer.revision)
-    }
-
-    pub fn focused_execution(&self) -> Option<&Execution> {
-        self.execution
-            .as_deref()
-            .filter(|r| r.focused && matches!(self.panel, Panel::Editing))
+        self.execution.as_deref().filter(|run| {
+            self.execution_revision == self.buffer.revision && self.shows_execution(run)
+        })
     }
 
     pub fn focus_output(&mut self, focused: bool) {
+        if self.debug_owner.is_some() {
+            return;
+        }
         if let Some(run) = self
             .execution
             .as_mut()
@@ -307,6 +308,7 @@ impl Document {
 
     fn reset_pending_input(&mut self) {
         self.completion = None;
+        self.signature = None;
         if let Some(run) = &mut self.execution {
             run.images.selected = None;
         }
@@ -317,7 +319,9 @@ impl Document {
 
     fn accepts_paste(&self) -> bool {
         match &self.panel {
-            Panel::Editing => self.focused_execution().is_none(),
+            Panel::Editing => {
+                self.debug_owner.is_none() && !self.execution.as_ref().is_some_and(|r| r.focused)
+            }
             Panel::Arguments(prompt) => {
                 matches!(prompt.field, ArgumentField::Args | ArgumentField::Props)
             }
@@ -494,6 +498,22 @@ impl Document {
         }
     }
 
+    fn update_signature(&mut self, edited: bool) {
+        let cursor = self.buffer.cursor();
+        let source = self.buffer.text();
+        let previous = self.signature.take();
+        if self.mode.vi_command() || self.buffer.selection().is_some() {
+            return;
+        }
+        // Trigger on the opening parenthesis and restore the outer call on ')'.
+        // Merely browsing a file should not open popups.
+        if previous.is_some() || edited && source[..cursor].ends_with(['(', ')']) {
+            self.signature = self.syntax.as_ref().and_then(|syntax| {
+                syntax.signature(source, cursor, self.file.path.as_deref(), previous)
+            });
+        }
+    }
+
     fn complete(&mut self, indent: bool) {
         if self.buffer.selection().is_some() {
             if indent {
@@ -501,14 +521,16 @@ impl Document {
             }
             return;
         }
-        if let Some(c) = self
-            .syntax
-            .as_ref()
-            .and_then(|syntax| syntax.complete(self.buffer.text(), self.buffer.cursor()))
-        {
+        if let Some(c) = self.syntax.as_ref().and_then(|syntax| {
+            syntax.complete(
+                self.buffer.text(),
+                self.buffer.cursor(),
+                self.file.path.as_deref(),
+            )
+        }) {
             match c.choices.len() {
                 0 => self.message = "No completions".into(),
-                1 => self.apply_completion(c),
+                1 if c.range.start != self.buffer.cursor() => self.apply_completion(c),
                 _ => self.completion = Some(c),
             }
         } else if indent {
@@ -527,11 +549,46 @@ impl Document {
 }
 
 impl Editor {
+    fn execution_tab(&self) -> usize {
+        self.debug_owner.unwrap_or(self.active)
+    }
+
+    pub fn current_execution(&self) -> Option<&Execution> {
+        self.tabs[self.execution_tab()].execution.as_deref()
+    }
+
+    pub fn current_execution_mut(&mut self) -> Option<&mut Execution> {
+        let index = self.execution_tab();
+        self.tabs[index].execution.as_deref_mut()
+    }
+
+    pub fn visible_execution(&self) -> Option<&Execution> {
+        self.current_execution()
+            .filter(|run| self.shows_execution(run))
+    }
+
+    pub fn focused_execution(&self) -> Option<&Execution> {
+        self.current_execution()
+            .filter(|r| r.focused && matches!(self.panel, Panel::Editing))
+    }
+
+    pub fn source_location(&self, tab: usize) -> Option<(&Location, bool)> {
+        let doc = &self.tabs[tab];
+        if let Some(owner) = doc.debug_owner {
+            let run = self.tabs[owner].execution.as_deref()?;
+            return Some((run.location()?, false));
+        }
+        let run = doc.execution_for_source()?;
+        Some((run.entry_location()?, matches!(run.state, State::Failed(_))))
+    }
+
     fn check_syntax(&mut self) {
         self.tabs[self.active].check_syntax_with(self.runtime.as_deref());
     }
 
     fn launch(&mut self, kind: Kind, options: Options) {
+        self.select_tab(self.execution_tab());
+        self.detach_debug_module(self.active);
         let mut breaks = SourceBreakpoints::new();
         if kind == Kind::Debug {
             for (index, doc) in self.tabs.iter().enumerate() {
@@ -600,8 +657,10 @@ impl Editor {
     }
 
     fn execution_key(&mut self, key: KeyEvent, page: usize) -> bool {
-        let doc = &mut self.tabs[self.active];
-        let Some(run) = doc.execution.as_deref_mut() else {
+        if self.focused_execution().is_some() {
+            self.message.clear();
+        }
+        let Some(run) = self.current_execution_mut() else {
             return false;
         };
         if !run.active() {
@@ -626,13 +685,12 @@ impl Editor {
         if !run.focused {
             return false;
         }
-        doc.message.clear();
         match key.code {
             KeyCode::Enter | KeyCode::Char('m')
                 if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
             {
                 if let Some(path) = run.images.selected.take() {
-                    doc.message = run.images.open(path, key.code == KeyCode::Char('m'));
+                    self.message = run.images.open(path, key.code == KeyCode::Char('m'));
                 }
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => run.stop(),
@@ -653,9 +711,7 @@ impl Editor {
             KeyCode::Char('o') => run.resume(DebugCommand::StepOut),
             KeyCode::F(11) | KeyCode::Char('s') => run.resume(DebugCommand::StepInto),
             KeyCode::F(9) | KeyCode::Char('b') => self.breakpoint(),
-            KeyCode::Tab | KeyCode::BackTab
-                if matches!(run.state, crate::execution::State::Paused(_)) =>
-            {
+            KeyCode::Tab | KeyCode::BackTab if matches!(run.state, State::Paused(_)) => {
                 run.pane = match run.pane {
                     DebugPane::Variables => DebugPane::Output,
                     DebugPane::Output => DebugPane::Variables,
@@ -837,6 +893,7 @@ impl Editor {
         }
         let tab = (self.active, self.tabs.len());
         let revision = self.buffer.revision;
+        let cursor = self.buffer.cursor();
         match event {
             Event::Key(k)
                 if k.kind != KeyEventKind::Release
@@ -850,12 +907,18 @@ impl Editor {
             Event::Paste(text) => self.paste_text(&text, false),
             _ => {}
         }
-        if tab == (self.active, self.tabs.len()) && self.buffer.revision != revision {
-            let doc = &mut self.tabs[self.active];
-            if let Some(syntax) = &mut doc.syntax {
-                syntax.refresh(doc.buffer.text());
+        if tab == (self.active, self.tabs.len()) {
+            let edited = self.buffer.revision != revision;
+            if edited {
+                let doc = &mut self.tabs[self.active];
+                if let Some(syntax) = &mut doc.syntax {
+                    syntax.refresh(doc.buffer.text());
+                }
+                self.found = None;
             }
-            self.found = None;
+            if edited || cursor != self.buffer.cursor() || self.mode.vi_command() {
+                self.update_signature(edited);
+            }
         }
         if self.mode == Mode::ViNormal {
             self.buffer.clamp_vi();
@@ -909,7 +972,7 @@ impl Editor {
         if image.is_some() {
             self.focus_shell(false);
         }
-        if let Some(run) = &mut self.execution {
+        if let Some(run) = self.current_execution_mut() {
             run.images.selected = image;
         }
         self.clipboard = Clipboard::Output(text);
@@ -1100,6 +1163,7 @@ impl Editor {
             if enabled != doc.syntax.is_some() {
                 doc.syntax = enabled.then(|| Syntax::new(doc.buffer.text()));
                 doc.completion = None;
+                doc.signature = None;
             }
             Ok(())
         });
@@ -1133,8 +1197,72 @@ impl Editor {
         }
     }
 
+    fn detach_debug_module(&mut self, owner: usize) {
+        for doc in &mut self.tabs {
+            if doc.debug_owner == Some(owner) {
+                doc.debug_owner = None;
+            }
+        }
+    }
+
+    fn follow_debug_stop(&mut self, owner: usize) {
+        let foreground = self.execution_tab() == owner
+            && matches!(self.panel, Panel::Editing)
+            && self.diff.is_none();
+        let in_module = self.debug_owner == Some(owner);
+        self.detach_debug_module(owner);
+        if !foreground {
+            return;
+        }
+        let Some(run) = self.tabs[owner].execution.as_deref() else {
+            return;
+        };
+        let at = match &run.state {
+            State::Paused(p) if p.at.source != run.entry && (run.stepping || in_module) => {
+                p.at.clone()
+            }
+            _ => {
+                self.select_tab(owner);
+                return;
+            }
+        };
+        let module = match self.load_tabs(vec![PathBuf::from(&at.source)], true) {
+            Ok(tab) => tab,
+            Err(err) => {
+                self.select_tab(owner);
+                self.message = err.to_string();
+                return;
+            }
+        };
+        let doc = &mut self.tabs[module];
+        if doc.dirty() {
+            self.select_tab(owner);
+            self.message = format!(
+                "Module has unsaved changes. Save and restart debugging: {}",
+                at.source
+            );
+            return;
+        }
+        if module == owner
+            || doc.debug_owner.is_some()
+            || doc.execution.as_deref().is_some_and(Execution::active)
+            || !matches!(doc.panel, Panel::Editing)
+        {
+            self.select_tab(owner);
+            self.message = format!("Module tab already in use: {}", at.source);
+            return;
+        }
+        doc.reset_pending_input();
+        doc.finish_visual(true);
+        doc.debug_owner = Some(owner);
+        doc.buffer.go_to_source(at.line, at.column);
+        self.select_tab(module);
+    }
+
     pub fn poll_execution(&mut self) -> bool {
         let mut redraw = false;
+        let mut stops = Vec::new();
+        let owner = self.execution_tab();
         for (index, doc) in self.tabs.iter_mut().enumerate() {
             redraw |= doc.poll_check() && index == self.active;
             let Some(run) = &mut doc.execution else {
@@ -1147,12 +1275,20 @@ impl Editor {
                         doc.buffer.go_to_source(at.line, at.column);
                     }
                 }
-                redraw |= (index == self.active || self.file_panes) && self.diff.is_none();
+                if run.kind == Kind::Debug
+                    && (!run.active() || !was_positioned && matches!(run.state, State::Paused(_)))
+                {
+                    stops.push(index);
+                }
+                redraw |= (index == owner || self.file_panes) && self.diff.is_none();
             }
             if let Some(message) = run.images.poll_error() {
                 doc.message = message;
-                redraw |= index == self.active && self.diff.is_none();
+                redraw |= index == owner && self.diff.is_none();
             }
+        }
+        for index in stops {
+            self.follow_debug_stop(index);
         }
         redraw
     }
@@ -1592,7 +1728,10 @@ impl Editor {
             KeyCode::Left | KeyCode::Right if doc.mode != Mode::ViNormal => {
                 b.horizontal(k.code == KeyCode::Right, shift)
             }
-            KeyCode::Esc => b.go(b.cursor(), false),
+            KeyCode::Esc => {
+                doc.signature = None;
+                b.go(b.cursor(), false);
+            }
             _ if doc.mode == Mode::ViNormal => {}
             KeyCode::Tab if shift => b.indent_lines(true),
             KeyCode::Tab => self.complete(true),

@@ -1,11 +1,10 @@
 use crate::buffer::display_width;
 use crate::image_viewer::OutputImages;
-use crate::language::script_source;
+use crate::language::{resolve_import, script_source};
 use propertee_cli::{args::Options, file_module_resolver::FileModuleResolver, java, stack, wiring};
 use propertee_core::ast::StmtKind;
 use propertee_core::coop::AbortHandle;
 use propertee_core::interp::{BreakReason, Breakpoints, DebugCommand, DebugFrame, Sink};
-use propertee_core::module::{ModuleRequest, ModuleResolver};
 use propertee_core::task::SimpleTaskRunner;
 use propertee_core::value::format;
 use propertee_core::{Engine, EngineError, HandlerOutcome, Outcome, TeeError, Value};
@@ -285,11 +284,7 @@ impl Request {
         let mut live = LiveBreakpoints::from([(None, session.debug_breakpoints())]);
         // Register the resolved imports even if their tabs are opened after the entry pause.
         for import in &program.imports {
-            let request = ModuleRequest {
-                module_id: import.module_id(),
-                version: import.version.as_ref().and_then(|v| v.digits.parse().ok()),
-            };
-            if let Ok(Some(module)) = resolver.resolve(&request) {
+            if let Some(module) = resolve_import(resolver, import) {
                 let lines = session.debug_breakpoints_for(&module.source_id);
                 live.insert(Some(module.source_id), lines);
             }
@@ -453,6 +448,8 @@ pub struct Execution {
     pub kind: Kind,
     pub entry: String,
     pub state: State,
+    // A step can stop with a breakpoint or debug-statement reason instead of "step".
+    pub stepping: bool,
     // A mouse selection can keep this history while the worker appends new lines.
     pub output: Arc<OutputHistory>,
     pub images: OutputImages,
@@ -507,6 +504,7 @@ impl Execution {
             kind,
             entry,
             state: State::Running,
+            stepping: false,
             output: Arc::new(OutputHistory::new(80)),
             images: OutputImages::default(),
             pane: DebugPane::Output,
@@ -545,6 +543,10 @@ impl Execution {
                 .as_ref()
                 .is_some_and(|w| w.commands.send(Control::Resume(cmd)).is_ok())
         {
+            self.stepping = matches!(
+                cmd,
+                DebugCommand::StepInto | DebugCommand::StepOver | DebugCommand::StepOut
+            );
             self.state = State::Running;
             self.pane = DebugPane::Output;
         }

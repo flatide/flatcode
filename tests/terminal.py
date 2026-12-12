@@ -2025,7 +2025,39 @@ def line_comment_session(binary, directory):
     assert path.read_bytes() == commented
 
 
+def import_session(binary, directory, *options):
+    project = directory / "module project"
+    project.mkdir()
+    (project / "module").mkdir()
+    (project / "module" / "test.tee").write_text(
+        'function hello(n) do\n    return n + 1\nend\nfunction help() do end')
+    (project / "main.tee").write_text("import module.test as test\na = test::")
+    with Terminal(binary, project, "--standard", *options, "main.tee", columns=160,
+                  env={"NO_COLOR": "1"}) as t:
+        t.expect("F1 Help")
+        t.send("\x1b[B\x1b[F\t")  # End of the call, then Tab
+        t.expect("1/2  hello")
+        t.send("\r(")
+        t.expect("test::hello(\x1b[7mn\x1b[27m)")
+        t.paste("41)\nPRINT(a)")
+        t.send("\x1b[19~")
+        t.expect("line 2:1 (entry)")
+        t.send("\x1b[23~")  # F11
+        frame = t.expect("line 2:5 (step)")
+        assert b"test.tee" in frame and b"return n + 1" in frame and b"n = 41" in frame, frame[-1500:]
+        t.send("o")
+        assert b"PRINT(a)" in t.expect("line 3:1 (step)")
+        t.send("c")
+        t.expect("Debug finished | Output")
+        t.expect("42")
+        t.send("\x11")
+        t.expect("Unsaved changes")
+        t.send("d")
+        t.exited()
+
+
 def external_runtime_session(binary, directory, runtime):
+    import_session(binary, directory, "--runtime", runtime)
     project = directory / "source files"
     project.mkdir()
     script = project / "main.tee"
@@ -2164,6 +2196,7 @@ if __name__ == "__main__":
         vi_count_session(binary, Path(temp))
         vi_visual_session(binary, Path(temp))
         debug_session(binary, Path(temp))
+        import_session(binary, Path(temp))
         argument_history_sessions(binary, Path(temp))
         runtime_option_sessions(binary, Path(temp))
         output_selection_session(binary, Path(temp))
@@ -2186,4 +2219,4 @@ if __name__ == "__main__":
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 40 terminal sessions passed.")
+    print("All 41 terminal sessions passed.")

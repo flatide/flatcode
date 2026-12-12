@@ -4,7 +4,7 @@ use crate::editor::{
     Repaint, ResizablePane,
 };
 use crate::execution::{DebugPane, Execution, Kind, State};
-use crate::language::Completion;
+use crate::language::{Completion, Signature};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
@@ -14,7 +14,10 @@ use crossterm::event::{
     Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::queue;
-use crossterm::style::{Attribute, Color, ContentStyle, Print, SetAttribute, SetStyle};
+use crossterm::style::{
+    Attribute, Color, ContentStyle, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
+    SetStyle,
+};
 use crossterm::terminal::{Clear, ClearType};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -47,9 +50,11 @@ const HELP: &[&str] = &[
     "Output images: Ctrl+click open   Drag path, then Enter open / m new window",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Drag vertical divider to resize panes   Alt+Shift+Left/Right Move divider",
-    "Debug: s step into, n over, o out, c continue, Tab scroll focus, drag Variables to copy",
+    "F11/s Step into calls and imports   F10/n Step over   Shift+F11/o Step out",
+    "Debug: c continue, Tab scroll focus, drag Variables to copy",
     "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
-    "Tab  Complete or indent     Up/Down or Tab  Choose     Enter  Accept",
+    "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
+    "Type ( after a function name to see parameters. Esc hides the hint.",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
     "Alt+M  Select with the terminal mouse, then right-click Copy   Esc  Resume editing",
@@ -484,6 +489,46 @@ fn completion_menu(
     Ok(())
 }
 
+fn signature_hint(
+    out: &mut impl Write,
+    hint: &Signature,
+    anchor: (usize, usize),
+    pane: &SourcePane,
+    rows: &Range<usize>,
+    (width, height): (usize, usize),
+    colors: bool,
+) -> io::Result<()> {
+    let (column, row) = anchor;
+    let needed = display_width(&hint.label) + 2;
+    // On a short screen or in a narrow split, use the shortcut row instead
+    // of covering the current line or overflowing into the next pane.
+    let available = if rows.len() > 1 && needed <= pane.width {
+        let y = if row + 1 < rows.end { row + 1 } else { row - 1 };
+        let x = column.clamp(pane.x, pane.x + pane.width - needed);
+        queue!(out, MoveTo(x as u16, y as u16))?;
+        needed
+    } else {
+        clear_row(out, height - 1)?;
+        width
+    };
+    if colors {
+        queue!(
+            out,
+            SetBackgroundColor(Color::DarkBlue),
+            SetForegroundColor(Color::White)
+        )?;
+    } else {
+        queue!(out, SetAttribute(Attribute::Bold))?;
+    }
+    let pad = usize::from(available >= 3);
+    let content = available - 2 * pad;
+    let left = display_width(&hint.label[..hint.active.end]).saturating_sub(content);
+    write!(out, "{:pad$}", "")?;
+    highlighted_text(out, &hint.label, left, content, hint.active.clone())?;
+    write!(out, "{:pad$}", "")?;
+    queue!(out, SetAttribute(Attribute::Reset))
+}
+
 fn shell_row(screen: &Grid<Cell>, y: usize) -> &Row<Cell> {
     &screen[Line(y as i32 - screen.display_offset() as i32)]
 }
@@ -783,7 +828,7 @@ impl View {
                 );
                 match step {
                     EdgeStep::Rows(delta) => self.scroll_selection(e, &panes, at, delta),
-                    EdgeStep::Columns(delta) => match (&mut self.drag, &mut e.execution) {
+                    EdgeStep::Columns(delta) => match (&mut self.drag, e.current_execution_mut()) {
                         (Some(MouseDrag::DebugText(s)), Some(run)) => s.pan(run, at, delta),
                         _ => false,
                     },
@@ -817,8 +862,7 @@ impl View {
             }
             Some(MouseDrag::DebugText(selection)) => {
                 return e
-                    .execution
-                    .as_mut()
+                    .current_execution_mut()
                     .is_some_and(|run| selection.scroll(run, at, delta));
             }
             Some(MouseDrag::Terminal(selection)) => {
@@ -1139,7 +1183,7 @@ impl View {
                     }
                     if panes.variables.contains(&usize::from(mouse.column)) {
                         e.focus_shell(false);
-                        if let Some(run) = &mut e.execution {
+                        if let Some(run) = e.current_execution_mut() {
                             if matches!(run.state, State::Paused(_)) {
                                 run.pane = DebugPane::Variables;
                                 let (body, columns) = panes.debug_text_area(run.pane, width);
@@ -1189,7 +1233,7 @@ impl View {
                 if panes.execution.contains(&row) {
                     e.focus_shell(false);
                     e.focus_output(true);
-                    let Some(run) = &mut e.execution else {
+                    let Some(run) = e.current_execution_mut() else {
                         return Update::None;
                     };
                     run.pane = DebugPane::Output;
@@ -1286,7 +1330,7 @@ impl View {
                                     ResizablePane::Output => {
                                         e.focus_shell(false);
                                         e.focus_output(true);
-                                        if let Some(run) = &mut e.execution {
+                                        if let Some(run) = e.current_execution_mut() {
                                             run.pane = DebugPane::Output;
                                         }
                                     }
@@ -1357,7 +1401,7 @@ impl View {
                 if self.drag.is_some() || y == source.start {
                     return false;
                 }
-                if let Some(run) = &mut e.execution {
+                if let Some(run) = e.current_execution_mut() {
                     run.scroll_rows(DebugPane::Variables, delta, source.len().saturating_sub(1));
                 }
                 return true;
@@ -1386,7 +1430,7 @@ impl View {
                 (y - panes.terminal.start - 1) as u16,
                 mouse.modifiers,
             );
-        } else if let Some(run) = &mut e.execution {
+        } else if let Some(run) = e.current_execution_mut() {
             run.scroll_rows(
                 DebugPane::Output,
                 delta,
@@ -1470,7 +1514,7 @@ impl View {
         if let Some(comparison) = &e.diff {
             return diff::draw(out, e, comparison, width, height, colors);
         }
-        if let Some(run) = &mut e.execution {
+        if let Some(run) = e.current_execution_mut() {
             run.resize_output(width);
         }
         let total_body = height.saturating_sub(2);
@@ -1621,7 +1665,7 @@ impl View {
                 BrowserPurpose::Open | BrowserPurpose::Split => "Up/Down Select   Tab Mark   Enter/Click Open   Left Parent   Type path   Esc Cancel",
                 BrowserPurpose::Compare => "Up/Down Select   Enter/Click Compare   Left Parent   Type path   Esc Cancel",
             })),
-            Panel::Arguments(_) => Some(if e.execution.as_deref().is_some_and(Execution::active) {
+            Panel::Arguments(_) => Some(if e.current_execution().is_some_and(Execution::active) {
                 "Enter Restart current session   Tab Fields   Space Toggle   Up/Down History   Esc Cancel"
             } else {
                 "Enter Start   Tab Fields   Space Toggle   Up/Down History   Esc Cancel"
@@ -1794,6 +1838,24 @@ impl View {
                         "Alt+? or F1 Help ^T Shell ^S Save ^O Open ^F Find ^Q Quit"
                     };
                     text(out, hint, 0, width)?;
+                    if let (Some(signature), Some((x, y))) = (
+                        e.signature
+                            .as_ref()
+                            .filter(|_| e.message.is_empty() && b.selection().is_none()),
+                        source_cursor,
+                    ) {
+                        let column = b.column_at(signature.start.max(b.start(row)));
+                        let anchor = (x.saturating_sub(col.saturating_sub(column) + 1), y);
+                        signature_hint(
+                            out,
+                            signature,
+                            anchor,
+                            active,
+                            &panes.source.rows,
+                            (width, height),
+                            colors,
+                        )?;
+                    }
                 }
                 caret = source_cursor;
             }

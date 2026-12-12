@@ -1,14 +1,35 @@
 mod format;
 mod lexer;
+mod signature;
+
+pub use signature::Signature;
 
 use crate::buffer::Buffer;
 use crossterm::style::Color;
 use lexer::{pieces, Piece, PieceKind, KEYWORDS};
+use propertee_cli::file_module_resolver::FileModuleResolver;
+use propertee_core::ast::{FunctionDef, Import, StmtKind};
 use propertee_core::builtin::Builtins;
 use propertee_core::interp::INTERPRETER_DISPATCHED_NAMES;
+use propertee_core::module::{ModuleRequest, ModuleResolver, ModuleSource};
 use propertee_core::parser;
 use std::borrow::Cow;
 use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
+
+pub fn resolve_import(resolver: &FileModuleResolver, import: &Import) -> Option<ModuleSource> {
+    let request = ModuleRequest {
+        module_id: import.module_id(),
+        version: import
+            .version
+            .as_ref()
+            .map(|v| v.digits.parse())
+            .transpose()
+            .ok()?,
+    };
+    resolver.resolve(&request).ok().flatten()
+}
 
 fn lone_returns(text: &str) -> impl Iterator<Item = usize> + '_ {
     text.match_indices('\r')
@@ -142,14 +163,106 @@ impl Syntax {
             .collect();
     }
 
-    pub fn complete(&self, source: &str, cursor: usize) -> Option<Completion> {
-        let index = self.tokens.partition_point(|t| t.piece.end < cursor);
-        let word = &self.tokens.get(index)?.piece;
-        if cursor <= word.start || !matches!(word.kind, PieceKind::Identifier | PieceKind::Keyword)
-        {
+    fn code_tokens(&self, end: usize) -> impl DoubleEndedIterator<Item = Piece> + '_ {
+        use PieceKind::*;
+        self.tokens[..end]
+            .iter()
+            .map(|t| t.piece)
+            .filter(|p| !matches!(p.kind, Whitespace | LineComment | BlockComment))
+    }
+
+    // A bare ::name on the next line is a property, not a call on the preceding identifier.
+    fn qualifier<'a>(&self, source: &'a str, before: usize) -> Option<&'a str> {
+        let mut tokens = self.code_tokens(before).rev();
+        let separator = tokens.next()?;
+        if separator.text(source) != "::" {
             return None;
         }
-        let prefix = &source[word.start..cursor];
+        let alias = tokens.next()?;
+        (alias.kind == PieceKind::Identifier
+            && !source[alias.end..separator.start].contains(['\r', '\n']))
+        .then(|| alias.text(source))
+    }
+
+    // The call itself may be unfinished. Parse only the matching import declaration.
+    fn find_import(&self, source: &str, alias: &str) -> Option<Import> {
+        let mut tokens = self
+            .code_tokens(self.tokens.len())
+            .filter(|p| p.kind != PieceKind::Semicolon);
+        while let Some(start) = tokens.next() {
+            if start.text(source) != "import" {
+                break;
+            }
+            tokens.find(|p| p.text(source) == "as")?;
+            let name = tokens.next()?;
+            if name.text(source) == alias {
+                let header = parser::parse(&source[start.start..name.end], "<memory>").ok()?;
+                return header.imports.into_iter().find(|i| i.alias.name == alias);
+            }
+        }
+        None
+    }
+
+    fn module_functions(
+        &self,
+        source: &str,
+        path: &Path,
+        alias: &str,
+    ) -> Option<impl Iterator<Item = Arc<FunctionDef>>> {
+        let import = self.find_import(source, alias)?;
+        let resolver = FileModuleResolver::new(path.parent()?).ok()?;
+        let module = resolve_import(&resolver, &import)?;
+        let program = parser::parse(&module.source, &module.source_id).ok()?;
+        Some(
+            program
+                .stmts
+                .into_iter()
+                .filter_map(|stmt| match stmt.kind {
+                    StmtKind::FunctionDef(f) => Some(f),
+                    _ => None,
+                }),
+        )
+    }
+
+    pub fn complete(&self, source: &str, cursor: usize, path: Option<&Path>) -> Option<Completion> {
+        let index = self.tokens.partition_point(|t| t.piece.end < cursor);
+        let word = &self.tokens.get(index)?.piece;
+        let is_name = |p: &Piece| matches!(p.kind, PieceKind::Identifier | PieceKind::Keyword);
+        if cursor <= word.start {
+            return None;
+        }
+        let (before, range) = if is_name(word) {
+            (index, word.start..word.end)
+        } else if word.text(source) == "::" && cursor == word.end {
+            let end = self
+                .tokens
+                .get(index + 1)
+                .filter(|t| is_name(&t.piece))
+                .map_or(cursor, |t| t.piece.end);
+            (index + 1, cursor..end)
+        } else {
+            return None;
+        };
+        let prefix = &source[range.start..cursor];
+        if let Some(alias) = self.qualifier(source, before) {
+            let mut choices: Vec<_> = path
+                .and_then(|path| self.module_functions(source, path, alias))
+                .into_iter()
+                .flatten()
+                .filter(|f| f.name.name.starts_with(prefix))
+                .map(|f| f.name.name.clone())
+                .collect();
+            choices.sort_unstable();
+            choices.dedup();
+            return Some(Completion {
+                range,
+                choices,
+                selected: 0,
+            });
+        }
+        if prefix.is_empty() {
+            return None;
+        }
         let names = self
             .tokens
             .iter()
@@ -165,7 +278,7 @@ impl Syntax {
         choices.sort_unstable();
         choices.dedup();
         Some(Completion {
-            range: word.start..word.end,
+            range,
             choices: choices.into_iter().map(str::to_owned).collect(),
             selected: 0,
         })

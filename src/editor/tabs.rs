@@ -220,8 +220,20 @@ impl Editor {
                 if let Some(path) = self.file.path.clone() {
                     self.sync_module_breakpoints(&path, &Default::default());
                 }
-                self.tabs.remove(self.active);
-                self.active = self.active.min(self.tabs.len() - 1);
+                let closed = self.active;
+                let owner = self.debug_owner;
+                self.tabs.remove(closed);
+                let after_close = |index: usize| match index.cmp(&closed) {
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(index - 1),
+                    std::cmp::Ordering::Less => Some(index),
+                };
+                for doc in &mut self.tabs {
+                    doc.debug_owner = doc.debug_owner.and_then(after_close);
+                }
+                self.active = owner
+                    .and_then(after_close)
+                    .unwrap_or_else(|| closed.min(self.tabs.len() - 1));
                 if self.tabs.len() == 1 {
                     self.file_panes = false;
                 }

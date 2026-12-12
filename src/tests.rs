@@ -148,25 +148,25 @@ fn lexer_colors_and_completion_follow_multiline_context() {
     assert_eq!(ink("\"x\nPRI\""), Color::Green);
     assert_eq!(ink("10"), Color::Yellow);
     for (at, _) in s.match_indices("PRI").take(4) {
-        assert!(syntax.complete(s, at + 3).is_none());
+        assert!(syntax.complete(s, at + 3, None).is_none());
     }
     assert_eq!(
         syntax
-            .complete(s, s.rfind("lo").unwrap() + 2)
+            .complete(s, s.rfind("lo").unwrap() + 2, None)
             .unwrap()
             .choices,
         ["local_count", "loop"]
     );
     assert_eq!(
-        syntax.complete(s, s.len()).unwrap().choices,
+        syntax.complete(s, s.len(), None).unwrap().choices,
         ["PRINT", "PRINTF"]
     );
     let open = "x=1\n/* unfinished\nPRI";
-    assert!(Syntax::new(open).complete(open, open.len()).is_none());
+    assert!(Syntax::new(open).complete(open, open.len(), None).is_none());
     let keyword = "oth";
     assert_eq!(
         Syntax::new(keyword)
-            .complete(keyword, keyword.len())
+            .complete(keyword, keyword.len(), None)
             .unwrap()
             .choices,
         ["otherwise"]
@@ -190,9 +190,168 @@ fn handler_keywords_and_thread_builtins_are_highlighted_and_completed() {
         ("STOP_", &["STOP_THREAD"][..]),
         ("KILL_", &["KILL_THREAD"][..]),
     ] {
-        let choices = Syntax::new(prefix).complete(prefix, prefix.len()).unwrap();
+        let choices = Syntax::new(prefix)
+            .complete(prefix, prefix.len(), None)
+            .unwrap();
         assert_eq!(choices.choices, expected);
     }
+}
+
+#[test]
+fn tab_lists_functions_from_the_imported_version_even_in_an_incomplete_call() {
+    let dir = Scratch::new();
+    fs::create_dir(dir.path("module")).unwrap();
+    fs::write(dir.path("module/test.1.tee"), "function old() do end").unwrap();
+    fs::write(
+        dir.path("module/test.2.tee"),
+        "// function fake() do end\nvalue = 2\nfunction welcome() do end\nfunction hello() do end",
+    )
+    .unwrap();
+    let path = dir.path("main.tee");
+    let mut e = Editor::new(ScriptFile::open(path).unwrap(), Mode::Standard);
+    paste(&mut e, "// import missing as test\nimport module.test.1 as prev\nimport module.test /* latest */ as test\nPRINT(test::");
+    key(&mut e, KeyCode::Tab);
+    assert_eq!(e.completion.as_ref().unwrap().choices, ["hello", "welcome"]);
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::Enter);
+    assert!(e.buffer.text().ends_with("PRINT(test::welcome"));
+    paste(&mut e, "(), prev::");
+    key(&mut e, KeyCode::Tab);
+    assert_eq!(e.completion.as_ref().unwrap().choices, ["old"]);
+    key(&mut e, KeyCode::Enter);
+    assert!(e.buffer.text().ends_with("prev::old"));
+    paste(&mut e, "(), test::heBAD())");
+    let caret = e.buffer.text().find("BAD").unwrap();
+    e.buffer.go(caret, false);
+    key(&mut e, KeyCode::Tab);
+    assert!(e.buffer.text().ends_with("test::hello())"));
+    ctrl(&mut e, 'z');
+    assert!(e.buffer.text().ends_with("test::heBAD())"));
+}
+
+#[test]
+fn module_completion_ignores_builtins_comments_and_strings() {
+    let dir = Scratch::new();
+    let path = dir.path("main.tee");
+    for end in ["missing::PRI", "a::PRI", "// a::", "\"a::"] {
+        let text = format!("import absent as a\n{end}");
+        let completion = Syntax::new(&text).complete(&text, text.len(), Some(&path));
+        assert!(completion.is_none_or(|c| c.choices.is_empty()));
+    }
+    let text = "import absent as a\n::PRI";
+    let c = Syntax::new(text)
+        .complete(text, text.len(), Some(&path))
+        .unwrap();
+    assert_eq!(c.choices, ["PRINT", "PRINTF"]);
+}
+
+#[test]
+fn parameter_hints_track_nested_calls_quoted_commas_and_containers() {
+    let mut e = editor_for(Some("script.tee"), "", Mode::Standard);
+    let check = |e: &Editor, label: &str, current: &str| {
+        let hint = e.signature.as_ref().unwrap();
+        assert_eq!(hint.label, label);
+        assert_eq!(&hint.label[hint.active.clone()], current);
+    };
+    typed(&mut e, "PRINTF(");
+    check(&e, "PRINTF(format, values...)", "format");
+    typed(&mut e, r#""a,b)", SUBSTRING("#);
+    let substring = "SUBSTRING(s, start, [length])";
+    check(&e, substring, "s");
+    paste(&mut e, "\"한,글\", /* , ) */\n(1 + 2)");
+    check(&e, substring, "start");
+    typed(&mut e, ",");
+    check(&e, substring, "[length]");
+    key(&mut e, KeyCode::Left);
+    check(&e, substring, "start");
+    key(&mut e, KeyCode::Right);
+    typed(&mut e, "3), 42,");
+    check(&e, "PRINTF(format, values...)", "values...");
+    typed(&mut e, "GET(");
+    paste(&mut e, r#"{"a": [1, 2], "b": 3"#);
+    check(&e, "GET(obj, key, ...)", "obj");
+    typed(&mut e, "},");
+    check(&e, "GET(obj, key, ...)", "key");
+    typed(&mut e, r#""a"))"#);
+    assert!(e.signature.is_none());
+}
+
+#[test]
+fn parameter_hints_use_unsaved_declarations_and_resolved_module_parameters() {
+    let dir = Scratch::new();
+    fs::write(
+        dir.path("math.2.tee"),
+        "function add(left, right) do return left + right end",
+    )
+    .unwrap();
+    let mut e = Editor::new(
+        ScriptFile::open(dir.path("main.tee")).unwrap(),
+        Mode::ViInsert,
+    );
+    paste(&mut e, "import math.2 as m\n\n// function add(fake) do end\nfunction add(a, /*,*/\n b) do return a+b end");
+    let at = e.buffer.start(1);
+    e.buffer.go(at, false);
+    typed(&mut e, "add(");
+    assert_eq!(e.signature.as_ref().unwrap().label, "add(a, b)");
+    typed(&mut e, "m::");
+    key(&mut e, KeyCode::Tab);
+    key(&mut e, KeyCode::Enter);
+    typed(&mut e, "(");
+    assert_eq!(e.signature.as_ref().unwrap().label, "m::add(left, right)");
+    fs::remove_file(dir.path("math.2.tee")).unwrap();
+    typed(&mut e, "1,");
+    let hint = e.signature.as_ref().unwrap();
+    assert_eq!(&hint.label[hint.active.clone()], "right");
+    typed(&mut e, "2),");
+    let hint = e.signature.as_ref().unwrap();
+    assert_eq!(&hint.label[hint.active.clone()], "b");
+    key(&mut e, KeyCode::Esc);
+    assert!(e.signature.is_none());
+    assert!(matches!(e.mode, Mode::ViNormal));
+}
+
+#[test]
+fn parameter_hints_ignore_non_calls_and_can_be_dismissed_without_editing() {
+    for text in [
+        "// PRINT(",
+        "/* PRINT(",
+        "\"PRINT(",
+        "function PRINT(",
+        "unknown(",
+        "missing::PRINT(",
+    ] {
+        let mut e = editor_for(Some("script.tee"), "", Mode::Standard);
+        typed(&mut e, text);
+        assert!(e.signature.is_none(), "{text}");
+    }
+    let mut plain = editor_for(Some("notes.txt"), "", Mode::Standard);
+    typed(&mut plain, "PRINT(");
+    assert!(plain.signature.is_none());
+    let mut e = editor_for(Some("script.tee"), "", Mode::Standard);
+    typed(&mut e, "DATE(");
+    assert_eq!(e.signature.as_ref().unwrap().label, "DATE()");
+    key(&mut e, KeyCode::Esc);
+    assert!(e.signature.is_none());
+    assert_eq!(e.buffer.text(), "DATE(");
+}
+
+#[test]
+fn parameter_popup_highlights_the_argument_and_fits_a_narrow_split() {
+    let mut e = editor_for(Some("script.tee"), "", Mode::Standard);
+    typed(&mut e, "SUBSTRING(\"x\",");
+    let mut view = View::default();
+    let screen = rendered(&mut view, &mut e, (70, 10), true);
+    let row = screen.contents_between(1, 0, 1, 70);
+    assert!(row.contains("SUBSTRING(s, start, [length])"), "{row}");
+    let x = row.find("start").unwrap() as u16;
+    assert!(screen.cell(1, x).unwrap().inverse());
+    assert!(!screen.cell(1, x - 1).unwrap().inverse());
+    assert_eq!(screen.cursor_position(), (0, 17));
+    ctrl(&mut e, '\\');
+    typed(&mut e, "LEN(");
+    let screen = rendered(&mut view, &mut e, (22, 8), false);
+    assert!(screen.contents_between(7, 0, 7, 22).contains("LEN(value)"));
+    assert_eq!(screen.contents_between(1, 10, 1, 11), "│");
 }
 
 #[test]
@@ -1855,7 +2014,7 @@ fn wait_execution(e: &mut Editor, ready: impl Fn(&Execution) -> bool) -> &Execut
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         e.poll_execution();
-        let Some(run) = &e.execution else {
+        let Some(run) = e.current_execution() else {
             panic!("expected execution panel")
         };
         if ready(run) {
@@ -1869,10 +2028,7 @@ fn wait_execution(e: &mut Editor, ready: impl Fn(&Execution) -> bool) -> &Execut
         );
         std::thread::sleep(Duration::from_millis(2));
     }
-    let Some(run) = &e.execution else {
-        unreachable!()
-    };
-    run
+    e.current_execution().unwrap()
 }
 
 #[test]
@@ -2718,6 +2874,127 @@ fn debugger_steps_into_over_and_out_with_live_breakpoints_and_scopes() {
     let run = wait_execution(&mut e, |r| !r.active());
     assert!(matches!(run.state, State::Finished));
     assert!(run.output.iter().any(|s| s == "8"));
+}
+
+#[test]
+fn step_into_opens_the_module_and_keeps_the_entry_session_until_step_out() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    let module = dir.path("module/test.tee");
+    fs::create_dir(dir.path("module")).unwrap();
+    let function = "function hello(n) do\n    next = n + 1\n    return next\nend";
+    fs::write(&module, function).unwrap();
+    let mut e = Editor::new(ScriptFile::open(entry.clone()).unwrap(), Mode::Standard);
+    let source = "import module.test as test\na = test::hello(4)\nb = test::hello(a)\nPRINT(b)";
+    paste(&mut e, source);
+    let pause = |e: &mut Editor| {
+        let run = wait_execution(e, |r| !r.active() || matches!(r.state, State::Paused(_)));
+        assert!(matches!(run.state, State::Paused(_)), "{:?}", run.output);
+    };
+    key(&mut e, KeyCode::F(8));
+    pause(&mut e);
+    key(&mut e, KeyCode::F(11));
+    pause(&mut e);
+    assert_eq!(e.active_tab(), 1);
+    assert_eq!(
+        e.file.path.as_ref().unwrap(),
+        &module.canonicalize().unwrap()
+    );
+    assert_eq!((e.buffer.row(), e.buffer.column()), (1, 4));
+    let screen = rendered(&mut View::default(), &mut e, (140, 24), true).contents();
+    for text in [
+        "2 >    next = n + 1",
+        "Variables",
+        "n = 4",
+        "Debug paused | Output",
+    ] {
+        assert!(screen.contains(text), "{screen}");
+    }
+    assert!(e.source_location(0).is_none());
+    paste(&mut e, "must not edit while paused");
+    assert_eq!(e.buffer.text(), function);
+    key(&mut e, KeyCode::F(9));
+    key(&mut e, KeyCode::Tab);
+    assert!(e.focused_execution().unwrap().pane == DebugPane::Output);
+    key(&mut e, KeyCode::F(10));
+    pause(&mut e);
+    assert_eq!((e.active_tab(), e.buffer.row()), (1, 2));
+    modified(&mut e, KeyCode::F(11), KeyModifiers::SHIFT);
+    pause(&mut e);
+    assert_eq!((e.active_tab(), e.buffer.row()), (0, 2));
+    assert!(e.buffer.breakpoints.is_empty());
+    assert_eq!(e.buffer.text(), source);
+    typed(&mut e, "s");
+    pause(&mut e);
+    assert_eq!((e.tabs().len(), e.active_tab(), e.buffer.row()), (2, 1, 1));
+    assert!(e.buffer.breakpoints.contains(&2));
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(run.output.iter().any(|s| s == "6"));
+    assert_eq!(e.active_tab(), 0);
+    assert!(!entry.exists());
+    e.select_tab(1);
+    assert!(e.visible_execution().is_none());
+}
+
+#[test]
+fn stepping_does_not_replace_unsaved_module_edits_or_switch_background_tabs() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    let module = dir.path("math.tee");
+    fs::write(&entry, "import math as m\nx = m::inc(1)\nPRINT(x)").unwrap();
+    fs::write(&module, "function inc(n) do\n    return n + 1\nend").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![entry, module]).unwrap();
+    e.select_tab(1);
+    paste(&mut e, "// local edit\n");
+    e.select_tab(0);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    key(&mut e, KeyCode::F(11));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert_eq!(e.active_tab(), 0);
+    assert!(e.message.contains("unsaved changes"));
+    assert!(e.source_location(0).is_none());
+    typed(&mut e, "o");
+    e.select_tab(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !matches!(
+        e.tabs()[0].execution.as_ref().unwrap().state,
+        State::Paused(_)
+    ) {
+        assert!(std::time::Instant::now() < deadline);
+        e.poll_execution();
+        std::thread::yield_now();
+    }
+    assert_eq!(e.active_tab(), 1);
+    assert!(e.buffer.text().starts_with("// local edit\n"));
+    assert!(e.current_execution().is_none());
+}
+
+#[test]
+fn closing_tabs_during_a_module_step_preserves_the_debugger_on_the_entry() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    let module = dir.path("math.tee");
+    fs::write(&entry, "import math as m\nPRINT(m::inc(1))").unwrap();
+    fs::write(&module, "function inc(n) do\n    return n + 1\nend").unwrap();
+    let paths = vec![dir.path("before.tee"), entry, dir.path("after.tee"), module];
+    let mut e = Editor::from_paths(Mode::ViNormal, paths).unwrap();
+    e.select_tab(1);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "s");
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    assert_eq!(e.active_tab(), 3);
+    e.select_tab(0);
+    ctrl(&mut e, 'w');
+    e.select_tab(2);
+    assert!(e.focused_execution().is_some());
+    ctrl(&mut e, 'w');
+    assert_eq!(e.active_tab(), 0);
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(run.output.iter().any(|s| s == "2"));
 }
 
 #[test]
