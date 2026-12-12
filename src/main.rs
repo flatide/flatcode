@@ -6,6 +6,7 @@ mod execution;
 mod file;
 mod image_viewer;
 mod language;
+mod output_path;
 mod runtime;
 mod screen;
 mod shell;
@@ -61,7 +62,8 @@ Drag the Output or Terminal title to resize    Drag output text to copy
 Alt+Up/Down resize Terminal (or Output alone)    Alt+Shift+Up/Down resize Output
 Drag a vertical divider to resize split files, views or Variables (Alt+Shift+Left/Right)
 Mouse wheel scrolls the pane under the pointer
-In Output, Ctrl+click an image path or drag it and press Enter (m for a new window)
+In Output, Ctrl+click a path to open text in Flatcode or an image in flateyes
+For images, you can also drag the path and press Enter (m for a new window)
 In the editor, click to move the caret and drag or Shift+click to select
 Ctrl+click a function call to jump to its definition in this file or an imported module
 Ctrl+V paste from the system clipboard    Vi p/P paste from the editor register

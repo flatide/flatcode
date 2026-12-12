@@ -448,8 +448,6 @@ pub struct Execution {
     pub kind: Kind,
     pub entry: String,
     pub state: State,
-    // A step can stop with a breakpoint or debug-statement reason instead of "step".
-    pub stepping: bool,
     // A mouse selection can keep this history while the worker appends new lines.
     pub output: Arc<OutputHistory>,
     pub images: OutputImages,
@@ -504,7 +502,6 @@ impl Execution {
             kind,
             entry,
             state: State::Running,
-            stepping: false,
             output: Arc::new(OutputHistory::new(80)),
             images: OutputImages::default(),
             pane: DebugPane::Output,
@@ -543,10 +540,6 @@ impl Execution {
                 .as_ref()
                 .is_some_and(|w| w.commands.send(Control::Resume(cmd)).is_ok())
         {
-            self.stepping = matches!(
-                cmd,
-                DebugCommand::StepInto | DebugCommand::StepOver | DebugCommand::StepOut
-            );
             self.state = State::Running;
             self.pane = DebugPane::Output;
         }

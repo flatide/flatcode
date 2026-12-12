@@ -189,11 +189,11 @@ pub enum Repaint {
     All,
 }
 
-// A clicked diagnostic belongs to the active tab. A newly opened module can
-// continue to display the entry tab's output without owning its worker.
+// A file opened from Output can show the entry tab's results without owning
+// its worker. Only a diagnostic jump adds a source marker.
 struct OutputJump {
     owner: usize,
-    at: Location,
+    at: Option<Location>,
     revision: u64,
 }
 
@@ -589,12 +589,13 @@ impl Editor {
 
     pub fn source_location(&self, tab: usize) -> Option<(&Location, bool)> {
         let doc = &self.tabs[tab];
-        if let Some(jump) = self
+        if let Some(at) = self
             .output_jump
             .as_ref()
             .filter(|jump| tab == self.active && jump.revision == doc.buffer.revision)
+            .and_then(|jump| jump.at.as_ref())
         {
-            return Some((&jump.at, true));
+            return Some((at, true));
         }
         if let Some(owner) = doc.debug_owner {
             let run = self.tabs[owner].execution.as_deref()?;
@@ -1000,17 +1001,28 @@ impl Editor {
     }
 
     pub fn follow_output_error(&mut self, at: Location) {
+        self.follow_output_path(PathBuf::from(&at.source), Some(at));
+    }
+
+    pub fn open_output_file(&mut self, path: PathBuf) {
+        self.follow_output_path(path, None);
+    }
+
+    fn follow_output_path(&mut self, path: PathBuf, diagnostic: Option<Location>) {
         let owner = self.execution_tab();
         let Some(run) = self.current_execution() else {
             return;
         };
         let finished = !run.active();
         let tab_count = self.tabs.len();
-        let target = if at.source == run.entry || at.source == "<memory>" {
+        let target = if diagnostic
+            .as_ref()
+            .is_some_and(|at| at.source == run.entry || at.source == "<memory>")
+        {
             owner
         } else {
             let root = Path::new(&run.entry).parent().unwrap_or(Path::new("."));
-            match self.load_tabs(vec![root.join(&at.source)], true) {
+            match self.load_tabs(vec![root.join(&path)], true) {
                 Ok(index) => index,
                 Err(err) => {
                     self.message = err.to_string();
@@ -1023,10 +1035,18 @@ impl Editor {
             || doc.debug_owner.is_some()
             || target != owner && doc.execution.as_deref().is_some_and(Execution::active)
         {
-            self.message = format!("Source tab already in use: {}", at.source);
+            self.message = format!("Source tab already in use: {}", path.display());
             return;
         }
-        if at.line as usize > doc.buffer.rows() {
+        if diagnostic.is_none() && doc.buffer.text().contains('\0') {
+            self.tabs.truncate(tab_count);
+            self.message = format!("Not a text file: {}", path.display());
+            return;
+        }
+        if let Some(at) = diagnostic
+            .as_ref()
+            .filter(|at| at.line as usize > doc.buffer.rows())
+        {
             self.tabs.truncate(tab_count);
             self.message = format!("Line {} no longer exists in {}", at.line, at.source);
             return;
@@ -1038,17 +1058,20 @@ impl Editor {
             self.select_tab(target);
         }
         self.focus_output(false);
-        self.finish_visual(false);
-        self.reset_pending_input();
-        self.found = None;
-        self.buffer.view.viewport.cursor_when_scrolled = None;
-        self.buffer.go_to_source(at.line, at.column);
-        if self.mode == Mode::ViNormal {
-            self.buffer.clamp_vi();
+        if let Some(at) = &diagnostic {
+            self.finish_visual(false);
+            self.reset_pending_input();
+            self.found = None;
+            self.buffer.go_to_source(at.line, at.column);
+            if self.mode == Mode::ViNormal {
+                self.buffer.clamp_vi();
+            }
+        } else {
+            self.message = format!("Opened {}", path.display());
         }
         self.output_jump = Some(OutputJump {
             owner: if show_owner { owner } else { target },
-            at,
+            at: diagnostic,
             revision: self.buffer.revision,
         });
     }
@@ -1294,7 +1317,6 @@ impl Editor {
         let foreground = self.execution_tab() == owner
             && matches!(self.panel, Panel::Editing)
             && self.diff.is_none();
-        let in_module = self.debug_owner == Some(owner);
         self.detach_debug_module(owner);
         if !foreground {
             return;
@@ -1304,9 +1326,7 @@ impl Editor {
             return;
         };
         let at = match &run.state {
-            State::Paused(p) if p.at.source != run.entry && (run.stepping || in_module) => {
-                p.at.clone()
-            }
+            State::Paused(p) if p.at.source != run.entry => p.at.clone(),
             _ => {
                 self.select_tab(owner);
                 return;

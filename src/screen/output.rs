@@ -2,9 +2,11 @@ use super::{highlighted_text, CellPosition, Update};
 use crate::buffer::{display_width, grapheme_at_column};
 use crate::editor::Editor;
 use crate::execution::{DebugPane, Execution, Location, OutputHistory, State};
+use crate::output_path;
 use crate::runtime::diagnostic_location;
 use std::io::{self, Write};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 // A hit covers a whole grapheme, including either cell of a wide character.
@@ -53,6 +55,12 @@ impl SelectionLines {
     }
 }
 
+enum OutputLink {
+    Error(Location),
+    Image(PathBuf),
+    Text(PathBuf),
+}
+
 pub(super) struct DebugSelection {
     lines: SelectionLines,
     body: Range<usize>,
@@ -62,8 +70,7 @@ pub(super) struct DebugSelection {
     down: CellPosition,
     anchor: Position,
     head: Option<Position>,
-    open_on_click: bool,
-    diagnostic: Option<Location>,
+    link: Option<OutputLink>,
 }
 
 impl DebugSelection {
@@ -93,11 +100,22 @@ impl DebugSelection {
         };
         let first = run.first_row(pane, body.len());
         let anchor = lines.hit(first + row - body.start, left + col - columns.start)?;
-        // A continuation row and its first row share the same logical diagnostic.
-        let diagnostic = if pane == DebugPane::Output && !ctrl {
-            diagnostic_location(lines.line(anchor.line), &run.entry)
-        } else {
-            None
+        // Resolve against the original logical line, even on wrapped rows.
+        let line = lines.line(anchor.line);
+        let link = match pane {
+            DebugPane::Output if !ctrl => {
+                diagnostic_location(line, &run.entry).map(OutputLink::Error)
+            }
+            DebugPane::Output if anchor.start < anchor.end => {
+                output_path::path_at(line, anchor.start).map(|path| {
+                    if output_path::is_image(path) {
+                        OutputLink::Image(path.to_owned())
+                    } else {
+                        OutputLink::Text(path.to_owned())
+                    }
+                })
+            }
+            _ => None,
         };
         Some(Self {
             lines,
@@ -108,8 +126,7 @@ impl DebugSelection {
             down: at,
             anchor,
             head: None,
-            open_on_click: ctrl && pane == DebugPane::Output,
-            diagnostic,
+            link,
         })
     }
 
@@ -233,7 +250,7 @@ impl DebugSelection {
             let bytes = self.selected_bytes(row);
             let selected = &line[bytes.start..bytes.end.min(line.len())];
             if self.pane() == DebugPane::Output && self.anchor.line == head.line {
-                image = crate::image_viewer::selected_path(selected).map(ToOwned::to_owned);
+                image = output_path::selected_image(selected).map(ToOwned::to_owned);
             }
             text.extend(selected.chars().map(|ch| {
                 if ch.is_control() && ch != '\t' {
@@ -257,34 +274,32 @@ impl DebugSelection {
     }
 
     pub fn hint(&self) -> &'static str {
-        if self.open_on_click && self.head.is_none() {
-            "Release on image to open   Drag to copy   Esc Cancel"
-        } else if self.diagnostic.is_some() && self.head.is_none() {
-            "Release to go to error   Drag to copy   Esc Cancel"
-        } else {
-            "Release to copy   Esc Cancel"
+        match (&self.link, self.head) {
+            (Some(OutputLink::Image(_)), None) => {
+                "Release on image to open   Drag to copy   Esc Cancel"
+            }
+            (Some(OutputLink::Text(_)), None) => {
+                "Release to open in Flatcode   Drag to copy   Esc Cancel"
+            }
+            (Some(OutputLink::Error(_)), None) => {
+                "Release to go to error   Drag to copy   Esc Cancel"
+            }
+            _ => "Release to copy   Esc Cancel",
         }
     }
 
     pub fn release(&mut self, at: CellPosition, editor: &mut Editor) -> Update {
         if self.head.is_some() || at != self.down {
             self.extend(at);
-        } else if let Some(at) = self.diagnostic.take() {
-            editor.follow_output_error(at);
-            return Update::Redraw;
-        } else if self.open_on_click
-            && self.body.contains(&usize::from(at.0))
-            && self.columns.contains(&usize::from(at.1))
-        {
-            let line = self.lines.line(self.anchor.line);
-            if self.anchor.start == self.anchor.end {
-                return Update::Redraw;
-            }
-            let byte = self.anchor.start;
-            if let Some(path) = crate::image_viewer::path_at(line, byte) {
-                return Update::OpenImage(path.to_owned());
+            return self.copy().unwrap_or(Update::Redraw);
+        }
+        if let Some(link) = self.link.take() {
+            match link {
+                OutputLink::Image(path) => return Update::OpenImage(path),
+                OutputLink::Text(path) => editor.open_output_file(path),
+                OutputLink::Error(at) => editor.follow_output_error(at),
             }
         }
-        self.copy().unwrap_or(Update::Redraw)
+        Update::Redraw
     }
 }

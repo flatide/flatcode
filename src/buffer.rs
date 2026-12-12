@@ -221,6 +221,8 @@ impl Buffer {
 
     // ProperTee reports one-based lines and zero-based Unicode character columns.
     pub fn go_to_source(&mut self, line: u32, column: u32) {
+        // Reveal the reported location even if the user scrolled away from this exact caret.
+        self.view.viewport.cursor_when_scrolled = None;
         let row = (line.saturating_sub(1) as usize).min(self.rows() - 1);
         let mut chars = 0;
         for (offset, grapheme) in self.line(row).grapheme_indices(true) {

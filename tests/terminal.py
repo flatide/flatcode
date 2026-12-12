@@ -2200,7 +2200,7 @@ def external_runtime_session(binary, directory, runtime):
     f8, f9 = "\x1b[19~", "\x1b[20~"
     for before_launch in (True, False):
         with Terminal(binary, project, "--standard", "--runtime", runtime, script.name,
-                      "math.tee", columns=240) as t:
+                      "math.tee", columns=240, env={"NO_COLOR": "1"}) as t:
             t.expect("F1 Help")
             if not before_launch:
                 t.send(f8)
@@ -2211,11 +2211,12 @@ def external_runtime_session(binary, directory, runtime):
             if before_launch:
                 t.expect("line 2:1 (entry)")
                 t.send(f8)
-            t.expect("line 2:5 (breakpoint)")
+            frame = t.expect("line 2:5 (breakpoint)")
+            assert b"2*>" in frame and b"return n + 1" in frame, frame[-1500:]
             t.expect("math.tee")
-            t.send(next_tab + f9)
+            t.send(f9)  # Continue has already focused the paused module.
             t.expect("Breakpoint removed at line 2")
-            t.send(next_tab + f8)
+            t.send(f8)
             t.expect("Debug finished | Output")
             t.send("\x11")
             t.exited()

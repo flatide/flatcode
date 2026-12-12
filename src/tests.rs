@@ -2707,6 +2707,94 @@ fn output_diagnostics_require_positions_and_preserve_the_source_path() {
 }
 
 #[test]
+fn output_ctrl_click_opens_wrapped_text_and_reuses_the_dirty_tab() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    let report = dir.path("한글 결과.JsOn");
+    fs::write(&report, r#"{"answer":42}"#).unwrap();
+    fs::write(
+        &entry,
+        format!(
+            "PRINT(\"결과='{}'\")\nPRINT(\"notes.txt\")\nreturn 0",
+            report.display()
+        ),
+    )
+    .unwrap();
+    fs::write(dir.path("notes.txt"), "note").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![entry]).unwrap();
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| !r.active());
+    let mut view = View::default();
+    // Wrap immediately before the Korean filename and click its second cell.
+    let size = (
+        crate::buffer::display_width(&format!("결과='{}/", dir.0.display())) as u16,
+        24,
+    );
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.cell(13, 0).unwrap().contents(), "한");
+    ctrl_click(&mut view, &mut e, size, 1, 13);
+    assert_eq!(e.file.path.as_ref(), Some(&report));
+    assert!(e.syntax.is_some());
+    assert!(e.visible_execution().is_some() && e.focused_execution().is_none());
+    assert!(e.source_location(e.active_tab()).is_none());
+    key(&mut e, KeyCode::End);
+    typed(&mut e, " ");
+    let cursor = e.buffer.cursor();
+    // A new tab bar reduces the height of the Output pane by one row.
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(15, 0, 15, 9), "notes.txt");
+    ctrl_click(&mut view, &mut e, size, 2, 15);
+    assert_eq!(e.buffer.text(), "note");
+    assert!(e.syntax.is_none());
+    rendered(&mut view, &mut e, size, false);
+    ctrl_click(&mut view, &mut e, size, 2, 14);
+    assert_eq!(e.tabs().len(), 3);
+    assert_eq!(e.buffer.text(), "{\"answer\":42} ");
+    assert_eq!(e.buffer.cursor(), cursor);
+    assert!(e.dirty() && e.take_system_copy().is_none());
+    ctrl(&mut e, 'w');
+    assert!(matches!(e.panel, Panel::Confirm(_)));
+}
+
+#[test]
+fn output_ctrl_click_rejects_missing_and_binary_files_and_ctrl_drag_still_copies() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    fs::write(
+        &entry,
+        "PRINT(\"missing.txt\")\nPRINT(\"binary.txt\")\nPRINT(\"real.log\")",
+    )
+    .unwrap();
+    fs::write(dir.path("binary.txt"), b"a\0b").unwrap();
+    fs::write(dir.path("real.log"), "ready").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![entry]).unwrap();
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| !r.active());
+    let mut view = View::default();
+    let size = (80, 24);
+    rendered(&mut view, &mut e, size, false);
+    for (row, name) in [(12, "missing.txt"), (13, "binary.txt")] {
+        ctrl_click(&mut view, &mut e, size, 2, row);
+        assert!(e.message.contains(name), "{}", e.message);
+        assert_eq!(e.tabs().len(), 1);
+    }
+    let down = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 14,
+        modifiers: KeyModifiers::CONTROL,
+    };
+    view.handle(&mut e, Event::Mouse(down), size);
+    let copied = view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), 7, 14),
+        size,
+    );
+    assert!(matches!(copied, Update::Copy {text, image: None, ..} if text == "real.log"));
+    assert_eq!(e.tabs().len(), 1);
+}
+
+#[test]
 fn output_error_click_uses_the_wrapped_logical_line_and_keeps_drag_copy() {
     let dir = Scratch::new();
     let entry = dir.path("main.tee");
@@ -3765,7 +3853,7 @@ fn imported_module_breakpoints_follow_the_resolved_file_and_update_while_paused(
     let other = dir.path("math.1.tee");
     let function = "function inc(n) do\n    result = n + 1\n    return result\nend";
     for path in [&module, &other] {
-        fs::write(path, function).unwrap();
+        fs::write(path, format!("{function}{}", "\n".repeat(20))).unwrap();
     }
     fs::write(
         &entry,
@@ -3780,30 +3868,41 @@ fn imported_module_breakpoints_follow_the_resolved_file_and_update_while_paused(
     key(&mut e, KeyCode::Down);
     key(&mut e, KeyCode::Down);
     key(&mut e, KeyCode::F(9));
+    e.buffer.go_to_source(1, 0);
 
     e.select_tab(0);
     key(&mut e, KeyCode::F(8));
     wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
-    let check_stop = |e: &mut Editor, line| {
-        key(e, KeyCode::F(8));
+    let check_stop = |e: &mut Editor, command, line| {
+        key(e, command);
         let run = wait_execution(e, |r| !r.active() || matches!(r.state, State::Paused(_)));
         assert!(
             matches!(&run.state, State::Paused(p) if p.reason == "breakpoint"
             && p.at.line == line && Path::new(&p.at.source) == module.canonicalize().unwrap())
         );
+        assert_eq!((e.active_tab(), e.tabs().len()), (2, 3));
+        assert_eq!((e.buffer.row() + 1, e.buffer.column()), (line as usize, 4));
+        assert!(e.source_location(0).is_none());
+        let screen = rendered(&mut View::default(), e, (140, 24), true).contents();
+        assert!(screen.contains(&format!("{line}*>")), "{screen}");
+        assert!(screen.contains("Variables") && screen.contains("Debug paused | Output"));
     };
-    check_stop(&mut e, 3);
-    e.select_tab(2);
+    check_stop(&mut e, KeyCode::F(8), 3);
     key(&mut e, KeyCode::F(9)); // Clear the only breakpoint on this module.
     key(&mut e, KeyCode::Up);
     key(&mut e, KeyCode::F(9));
+    // The next stop is at the same caret position, now scrolled out of view.
+    let mut view = View::default();
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 5, 1), (140, 24));
+    assert!(e.buffer.view.viewport.top > e.buffer.row());
     e.select_tab(0);
-    check_stop(&mut e, 2);
+    check_stop(&mut e, KeyCode::Char('c'), 2);
     key(&mut e, KeyCode::F(8));
     let run = wait_execution(&mut e, |r| {
         !r.active() || matches!(r.state, State::Paused(_))
     });
     assert!(matches!(run.state, State::Finished));
+    assert_eq!(e.active_tab(), 0);
 }
 
 #[test]
@@ -3836,6 +3935,12 @@ fn source_relative_imports_report_module_pauses_without_marking_the_entry() {
     );
     assert_eq!((p.at.line, p.reason), (2, "debug"));
     assert!(run.entry_location().is_none());
+    assert_eq!(
+        (e.active_tab(), e.buffer.row(), e.buffer.column()),
+        (1, 1, 4)
+    );
+    assert!(e.source_location(0).is_none());
+    assert!(e.source_location(1).is_some());
     assert!(!path.exists());
 }
 

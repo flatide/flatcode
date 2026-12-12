@@ -47,7 +47,7 @@ const HELP: &[&str] = &[
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Wheel Scroll   Drag text Copy   Drag title Resize   Alt+Shift+Up/Down Resize Output",
-    "Output   Click error to jump   Ctrl+click image to open   Drag to copy",
+    "Output   Click error to jump   Ctrl+click text file or image   Drag to copy",
     "Selected image path   Enter Open   m New window",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Drag vertical divider to resize panes   Alt+Shift+Left/Right Move divider",
@@ -731,7 +731,7 @@ fn draw_execution(
     if matches!(run.state, State::Failed(_)) {
         header.push_str("   Click error to jump");
     }
-    header.push_str("   Drag title to resize   Drag to copy   Ctrl+click image to open");
+    header.push_str("   Drag title to resize   Drag to copy   Ctrl+click path to open");
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
     let rows = pane.start + 1..pane.end;
