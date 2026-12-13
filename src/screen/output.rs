@@ -1,9 +1,10 @@
-use super::{highlighted_text, CellPosition, Update};
+use super::{highlighted_text, link_modifier, CellPosition, ClickTarget, LinkClicks, Update};
 use crate::buffer::{display_width, grapheme_at_column};
 use crate::editor::Editor;
 use crate::execution::{DebugPane, Execution, Location, OutputHistory, State};
 use crate::output_path;
 use crate::runtime::diagnostic_location;
+use crossterm::event::MouseEvent;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -61,6 +62,34 @@ enum OutputLink {
     Text(PathBuf),
 }
 
+impl OutputLink {
+    fn at(
+        line: &str,
+        anchor: Position,
+        entry: &str,
+        mouse: MouseEvent,
+        clicks: &mut LinkClicks,
+    ) -> Option<Self> {
+        if !link_modifier(mouse.modifiers) {
+            if let Some(location) = diagnostic_location(line, entry) {
+                return Some(Self::Error(location));
+            }
+        }
+        if anchor.start == anchor.end {
+            return None;
+        }
+        let path = output_path::path_at(line, anchor.start)?;
+        if !clicks.activates(mouse, ClickTarget::Output(path.to_owned())) {
+            return None;
+        }
+        Some(if output_path::is_image(path) {
+            Self::Image(path.to_owned())
+        } else {
+            Self::Text(path.to_owned())
+        })
+    }
+}
+
 pub(super) struct DebugSelection {
     lines: SelectionLines,
     body: Range<usize>,
@@ -79,9 +108,10 @@ impl DebugSelection {
         pane: DebugPane,
         body: Range<usize>,
         columns: Range<usize>,
-        at: CellPosition,
-        ctrl: bool,
+        mouse: MouseEvent,
+        clicks: &mut LinkClicks,
     ) -> Option<Self> {
+        let at = (mouse.row, mouse.column);
         let (row, col) = (usize::from(at.0), usize::from(at.1));
         if !body.contains(&row) || !columns.contains(&col) {
             return None;
@@ -101,21 +131,10 @@ impl DebugSelection {
         let first = run.first_row(pane, body.len());
         let anchor = lines.hit(first + row - body.start, left + col - columns.start)?;
         // Resolve against the original logical line, even on wrapped rows.
-        let line = lines.line(anchor.line);
-        let link = match pane {
-            DebugPane::Output if !ctrl => {
-                diagnostic_location(line, &run.entry).map(OutputLink::Error)
-            }
-            DebugPane::Output if anchor.start < anchor.end => {
-                output_path::path_at(line, anchor.start).map(|path| {
-                    if output_path::is_image(path) {
-                        OutputLink::Image(path.to_owned())
-                    } else {
-                        OutputLink::Text(path.to_owned())
-                    }
-                })
-            }
-            _ => None,
+        let link = if pane == DebugPane::Output {
+            OutputLink::at(lines.line(anchor.line), anchor, &run.entry, mouse, clicks)
+        } else {
+            None
         };
         Some(Self {
             lines,

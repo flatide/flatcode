@@ -400,6 +400,13 @@ def file_tabs_session(binary, directory):
         t.left("down", 6, 5, modifiers=16)  # Ctrl+click the third file
         t.left("up", 6, 5, modifiers=16)
         t.expect("세 번째.tee [x]")
+        t.expect("Open: ")
+        t.left("down", 6, 5, modifiers=8)  # Option/Alt-click also toggles the mark.
+        t.left("up", 6, 5)
+        assert "세 번째.tee [x]".encode() not in t.expect("Open: ")
+        t.left("down", 6, 5, modifiers=8)
+        t.left("up", 6, 5)
+        t.expect("세 번째.tee [x]")
         t.send("\r")
         t.expect("3 세 번째.tee")
         t.expect("Run finished | Output")

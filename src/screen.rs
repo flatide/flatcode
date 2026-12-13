@@ -47,7 +47,7 @@ const HELP: &[&str] = &[
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Wheel Scroll   Drag text Copy   Drag title Resize   Alt+Shift+Up/Down Resize Output",
-    "Output   Click error to jump   Ctrl+click text file or image   Drag to copy",
+    "Output   Click error to jump   Double-click path to open   Drag to copy",
     "Selected image path   Enter Open   m New window",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Drag vertical divider to resize panes   Alt+Shift+Left/Right Move divider",
@@ -55,7 +55,8 @@ const HELP: &[&str] = &[
     "Debug: c continue, Tab scroll focus, drag Variables to copy",
     "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
-    "Ctrl+click function  Go to definition   (  Show parameters   Esc  Hide hint",
+    "Double-click a function for its definition   (  Show parameters   Esc  Hide hint",
+    "Functions and paths also accept Ctrl+click or Alt+click (Option on Mac)",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
     "Alt+M  Select with the terminal mouse, then right-click Copy   Esc  Resume editing",
@@ -71,6 +72,7 @@ const HELP: &[&str] = &[
 #[derive(Default)]
 pub struct View {
     drag: Option<MouseDrag>,
+    clicks: LinkClicks,
     edge_scroll: Option<EdgeScroll>,
     pub terminal_selection: bool,
     shell_offset: usize,
@@ -92,6 +94,57 @@ pub enum Update {
 
 // (row, column) sorts in reading order, including for a backwards drag.
 type CellPosition = (u16, u16);
+
+#[derive(PartialEq)]
+enum ClickTarget {
+    Source { tab: usize, offset: usize },
+    Output(PathBuf),
+}
+
+#[derive(Default)]
+struct LinkClicks {
+    pressed: Option<(CellPosition, ClickTarget)>,
+    released: Option<(Instant, CellPosition, ClickTarget)>,
+}
+
+fn link_modifier(modifiers: KeyModifiers) -> bool {
+    modifiers == KeyModifiers::CONTROL || modifiers == KeyModifiers::ALT
+}
+
+impl LinkClicks {
+    // Only a complete click can start a pair. Dragging or scrolling cancels it.
+    fn observe(&mut self, event: &Event) {
+        match event {
+            Event::Mouse(m) if m.kind == MouseEventKind::Moved => {}
+            Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+                self.pressed = None;
+            }
+            Event::Mouse(m) if m.kind == MouseEventKind::Up(MouseButton::Left) => {
+                self.released = self
+                    .pressed
+                    .take()
+                    .filter(|(cell, _)| *cell == (m.row, m.column))
+                    .map(|(cell, target)| (Instant::now(), cell, target));
+            }
+            _ => *self = Self::default(),
+        }
+    }
+
+    fn activates(&mut self, mouse: MouseEvent, target: ClickTarget) -> bool {
+        if !mouse.modifiers.is_empty() {
+            return link_modifier(mouse.modifiers);
+        }
+        // Check the interval on demand so single clicks and idle redraws never wait.
+        let cell = (mouse.row, mouse.column);
+        if let Some((when, at, previous)) = self.released.take() {
+            if cell == at && previous == target && when.elapsed() <= Duration::from_millis(450) {
+                return true;
+            }
+        }
+        self.pressed = Some((cell, target));
+        false
+    }
+}
 
 struct EdgeScroll {
     pointer: CellPosition,
@@ -731,7 +784,7 @@ fn draw_execution(
     if matches!(run.state, State::Failed(_)) {
         header.push_str("   Click error to jump");
     }
-    header.push_str("   Drag title to resize   Drag to copy   Ctrl+click path to open");
+    header.push_str("   Drag title to resize   Drag to copy   Double-click path to open");
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
     let rows = pane.start + 1..pane.end;
@@ -890,6 +943,7 @@ impl View {
     }
 
     pub fn handle(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> Update {
+        self.clicks.observe(&event);
         if !matches!(event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Drag(MouseButton::Left))
         {
             self.edge_scroll = None;
@@ -990,7 +1044,7 @@ impl View {
                             return Update::None;
                         }
                         browser.select(index);
-                        if mouse.modifiers.contains(KeyModifiers::CONTROL)
+                        if link_modifier(mouse.modifiers)
                             && browser.purpose != BrowserPurpose::Compare
                         {
                             browser.toggle_mark();
@@ -1193,7 +1247,12 @@ impl View {
                                 run.pane = DebugPane::Variables;
                                 let (body, columns) = panes.debug_text_area(run.pane, width);
                                 self.drag = DebugSelection::begin(
-                                    run, run.pane, body, columns, pointer, false,
+                                    run,
+                                    run.pane,
+                                    body,
+                                    columns,
+                                    mouse,
+                                    &mut self.clicks,
                                 )
                                 .map(MouseDrag::DebugText);
                             }
@@ -1214,7 +1273,11 @@ impl View {
                     e.buffer.view.viewport.cursor_when_scrolled = None;
                     e.select_source(anchor, at);
                     // A gutter or blank cell can map to a nearby text offset.
-                    let follow_definition = mouse.modifiers == KeyModifiers::CONTROL
+                    let target = ClickTarget::Source {
+                        tab: pane.tab,
+                        offset: at,
+                    };
+                    let follow_definition = self.clicks.activates(mouse, target)
                         && pane.cursor(&e.buffer, e.buffer.column(), &panes.source.rows)
                             == Some((usize::from(mouse.column), row));
                     self.drag = Some(MouseDrag::Source {
@@ -1253,8 +1316,8 @@ impl View {
                         run.pane,
                         body,
                         columns,
-                        pointer,
-                        mouse.modifiers.contains(KeyModifiers::CONTROL),
+                        mouse,
+                        &mut self.clicks,
                     ) else {
                         return Update::Redraw;
                     };

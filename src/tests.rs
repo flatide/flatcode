@@ -256,19 +256,112 @@ fn ctrl_click_follows_a_wrapped_call_in_the_clicked_split_in_both_modes() {
 }
 
 fn ctrl_click(view: &mut View, e: &mut Editor, size: (u16, u16), column: u16, row: u16) {
+    click_with(view, e, size, column, row, KeyModifiers::CONTROL);
+}
+
+fn click_with(
+    view: &mut View,
+    e: &mut Editor,
+    size: (u16, u16),
+    column: u16,
+    row: u16,
+    modifiers: KeyModifiers,
+) -> Update {
     let down = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column,
         row,
-        modifiers: KeyModifiers::CONTROL,
+        modifiers,
     };
     view.handle(e, Event::Mouse(down), size);
-    // The user may release Ctrl before the mouse button.
+    // The user may release the modifier before the mouse button.
     view.handle(
         e,
         mouse(MouseEventKind::Up(MouseButton::Left), column, row),
         size,
+    )
+}
+
+#[test]
+fn double_click_and_alt_click_follow_calls_without_control() {
+    for mode in [Mode::Standard, Mode::ViNormal] {
+        let mut e = editor_for(Some("main.tee"), "inc()\nfunction inc() do end", mode);
+        let mut view = View::default();
+        let size = (60, 12);
+        click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::NONE);
+        assert_eq!((e.buffer.row(), e.buffer.column()), (0, 1));
+        click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::NONE);
+        assert_eq!((e.buffer.row(), e.buffer.column()), (1, 9));
+        click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::ALT);
+        assert_eq!((e.buffer.row(), e.buffer.column()), (1, 9));
+        assert!(e.take_system_copy().is_none());
+    }
+}
+
+#[test]
+fn a_drag_or_wheel_between_clicks_does_not_follow_a_function() {
+    let mut e = editor_for(
+        Some("file.tee"),
+        "inc()\nfunction inc() do end",
+        Mode::Standard,
     );
+    let mut view = View::default();
+    let size = (60, 12);
+    let click = |view: &mut View, e: &mut Editor| {
+        click_with(view, e, size, 3, 0, KeyModifiers::NONE);
+        assert_eq!(e.buffer.row(), 0);
+        assert!(e.found.is_none());
+    };
+    click(&mut view, &mut e);
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 3, 0), size);
+    click(&mut view, &mut e);
+    for (kind, col) in [
+        (MouseEventKind::Down(MouseButton::Left), 3),
+        (MouseEventKind::Drag(MouseButton::Left), 6),
+        (MouseEventKind::Up(MouseButton::Left), 6),
+    ] {
+        view.handle(&mut e, mouse(kind, col, 0), size);
+    }
+    assert_eq!(e.take_system_copy().as_deref(), Some("inc"));
+    click(&mut view, &mut e);
+}
+
+#[test]
+fn double_click_and_alt_click_open_output_paths_without_control() {
+    let dir = Scratch::new();
+    let entry = dir.path("run.tee");
+    let report = dir.path("report.json");
+    fs::write(&report, "{}").unwrap();
+    fs::write(
+        &entry,
+        "PRINT(\"/tmp/picture.png\")\nPRINT(\"report.json\")",
+    )
+    .unwrap();
+    for modifier in [KeyModifiers::NONE, KeyModifiers::ALT] {
+        let mut e = Editor::from_paths(Mode::Standard, vec![entry.clone()]).unwrap();
+        key(&mut e, KeyCode::F(7));
+        wait_execution(&mut e, |run| !run.active());
+        let mut view = View::default();
+        let size = (80, 24);
+        rendered(&mut view, &mut e, size, false);
+        for row in [12, 13] {
+            if modifier.is_empty() {
+                assert!(matches!(
+                    click_with(&mut view, &mut e, size, 3, row, modifier),
+                    Update::Redraw
+                ));
+                assert_eq!(e.tabs().len(), 1);
+            }
+            let update = click_with(&mut view, &mut e, size, 3, row, modifier);
+            if row == 12 {
+                assert!(
+                    matches!(update, Update::OpenImage(path) if path == Path::new("/tmp/picture.png"))
+                );
+            } else {
+                assert_eq!(e.file.path.as_ref(), Some(&report));
+            }
+        }
+    }
 }
 
 #[test]
