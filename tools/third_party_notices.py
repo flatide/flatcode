@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the notices for the two release binaries from local build inputs."""
+"""Regenerate the notices for the release binaries from local build inputs."""
 
 import argparse
 import html
@@ -10,7 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "tools" / "licenses"
-TARGETS = ("aarch64-apple-darwin", "x86_64-unknown-linux-musl")
+MUSL_TARGET = "x86_64-unknown-linux-musl"
+TARGETS = ("aarch64-apple-darwin", MUSL_TARGET, "aarch64-unknown-linux-gnu")
 LICENSE_NAME = re.compile(r"^(COPYING|COPYRIGHT|LICEN[CS]E|NOTICE|UNLICENSE)([._-]|$)", re.I)
 # Versions absent from archive paths, from rust-lang/rust's library/Cargo.lock and
 # library/compiler-builtins/{compiler-builtins,libm}/Cargo.toml in the release tag.
@@ -204,7 +205,7 @@ def rust_toolchain(notices):
 
 
 def linux_runtime(notices, version, licenses):
-    native = Path(output("rustc", "--print", "target-libdir", "--target", TARGETS[1])) / "self-contained"
+    native = Path(output("rustc", "--print", "target-libdir", "--target", MUSL_TARGET)) / "self-contained"
     musl = musl_version(native / "libc.a")
     notices.add(f"musl libc {musl} | Linux static executable\n  https://musl.libc.org/releases/musl-{musl}.tar.gz",
                 [("COPYRIGHT", (SOURCES / f"musl-{musl}-COPYRIGHT").read_text(encoding="utf-8"))])
@@ -219,6 +220,15 @@ def linux_runtime(notices, version, licenses):
                 f"  https://gcc.gnu.org/git/?p=gcc.git;a=blob;f=libgcc/crtstuff.c;hb=releases/gcc-{gcc}",
                 [(name, (licenses / (name + ".txt")).read_text(encoding="utf-8"))
                  for name in ("GPL-3.0-or-later", "GCC-exception-3.1")])
+    notices.add("Zig 0.17.0 compiler runtime and LLVM libunwind | AArch64 GNU/Linux\n"
+                "  https://ziglang.org/",
+                [(name, (SOURCES / name).read_text(encoding="utf-8"))
+                 for name in ("zig-LICENSE.txt", "libunwind-LICENSE.txt")])
+    notices.add("GNU C Library startup and support objects | AArch64 GNU/Linux | LGPL-2.1-or-later\n"
+                "  Copyright (C) 1995-2026 Free Software Foundation, Inc.\n"
+                "  Sources: Zig 0.17.0, lib/libc/glibc. Shared libraries are supplied by the host.\n"
+                "  https://www.gnu.org/software/libc/",
+                [("LGPL-2.1", (SOURCES / "LGPL-2.1.txt").read_text(encoding="utf-8"))])
 
 
 def main():

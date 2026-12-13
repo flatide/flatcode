@@ -4,7 +4,15 @@ Linux 터미널에서 ProperTee 스크립트를 편집하는 풀스크린 에디
 
 ## 빌드와 실행
 
-x86-64 Linux에서는 `./dist/flatcode example.tee`로 정적 실행 파일을 실행하세요. Apple Silicon Mac에서는 `./dist/flatcode-macos-arm64 example.tee`를 사용하세요.
+`uname -m`으로 CPU 종류를 확인하고 운영체제에 맞는 실행 파일을 선택하세요.
+
+| 실행 환경 | 실행 예시 |
+| --- | --- |
+| Linux x86-64 (`x86_64`, musl 정적 링크) | `./dist/flatcode example.tee` |
+| GNU/Linux ARM64 (`aarch64`, glibc 2.17 이상) | `./dist/flatcode-linux-aarch64-gnu example.tee` |
+| macOS Apple Silicon (`arm64`) | `./dist/flatcode-macos-arm64 example.tee` |
+
+GNU/Linux ARM64에서는 `getconf GNU_LIBC_VERSION`으로 glibc 버전을 확인하세요. 다운로드한 파일에 실행 권한이 없으면 `chmod +x dist/flatcode-linux-aarch64-gnu`를 실행하세요.
 
 실행과 디버깅에 사용할 ProperTee 실행 파일을 지정할 수 있습니다. **명령줄 `--runtime`, 환경 변수 `FLATCODE_RUNTIME`, `PATH`에서 찾은 `propertee2`** 순서로 선택합니다. 같은 경로의 실행 파일을 교체하면 다음 실행부터 새 런타임이 적용됩니다. 별도 런타임이 없으면 기존 내장 엔진으로 실행합니다. 외부 런타임이 설치된 환경에서도 `flatcode --bundled`로 내장 엔진을 선택할 수 있습니다. 직접 지정한 경로를 열 수 없으면 오류를 표시합니다.
 
@@ -40,15 +48,23 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --l
 install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
 ```
 
+GNU/Linux ARM64용 배포 파일은 Zig와 `cargo-zigbuild`로 크로스 컴파일합니다. 배포 빌드에는 Zig 0.17.0과 `cargo-zigbuild` 0.23.4를 사용합니다. 타깃 끝의 `.2.17`은 glibc 최소 버전을 지정합니다.
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.17
+install -m 755 target/aarch64-unknown-linux-gnu/release/flatcode dist/flatcode-linux-aarch64-gnu
+```
+
 Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파일은 `install -m 755 target/release/flatcode dist/flatcode-macos-arm64`로 갱신하세요.
 
 ## 라이선스와 오픈소스 고지
 
 Flatcode는 ProperTee Rust와 같은 BSD-3-Clause 라이선스로 배포합니다. 저작권자는 FLATIDE Inc.입니다. 소스나 실행 파일을 재배포할 때는 저작권 표시, 세 가지 조건, 보증 면책 조항과 함께 해당 제3자 고지도 제공하세요. [제품 라이선스](LICENSE) · [제3자 고지 전문](dist/THIRD-PARTY-NOTICES)
 
-실행 파일 하나만 있어도 터미널에서 고지를 읽을 수 있습니다. Linux에서는 `./dist/flatcode --licenses | less`, Apple Silicon Mac에서는 `./dist/flatcode-macos-arm64 --licenses | less`를 실행하세요. OUTPUT에서 이미지를 열 때 호출하는 flateyes는 별도로 설치하는 프로그램입니다.
+각 실행 파일에 `--licenses`를 붙이면 터미널에서 고지를 읽을 수 있습니다. 예를 들어 GNU/Linux ARM64에서는 `./dist/flatcode-linux-aarch64-gnu --licenses | less`를 실행하세요. OUTPUT에서 이미지를 열 때 호출하는 flateyes는 별도로 설치하는 프로그램입니다.
 
-배포 빌드와 같은 Rust 도구 체인(현재 1.97.1)에서 `rustup target add aarch64-apple-darwin x86_64-unknown-linux-musl`로 두 대상을 준비하세요. 의존성을 갱신하면 빌드 전에 `python3 tools/third_party_notices.py`로 고지를 다시 생성하고, `--check`로 일치 여부를 확인하세요. Rust 버전을 바꿀 때는 생성기에 기록된 런타임 버전과 `tools/licenses/`의 원문도 해당 릴리스와 대조하세요.
+배포 빌드와 같은 Rust 도구 체인(현재 1.97.1)에서 `rustup target add aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-gnu`로 세 대상을 준비하세요. 의존성을 갱신하면 빌드 전에 `python3 tools/third_party_notices.py`로 고지를 다시 생성하고, `--check`로 일치 여부를 확인하세요. Rust나 Zig 버전을 바꿀 때는 생성기에 기록된 런타임 버전과 `tools/licenses/`의 원문도 해당 릴리스와 대조하세요.
 
 ## 편집 키
 
