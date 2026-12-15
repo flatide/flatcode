@@ -32,6 +32,10 @@ pub fn display_width(s: &str) -> usize {
     s.graphemes(true).fold(0, |col, g| col + cell_width(g, col))
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 pub fn grapheme_at_column(line: &str, goal: usize) -> Range<usize> {
     let mut col = 0;
     for (byte, g) in line.grapheme_indices(true) {
@@ -289,14 +293,14 @@ impl Buffer {
         self.word_start(forward, count, false)
     }
 
-    pub fn whitespace_word_at(&self, at: usize) -> Option<Range<usize>> {
-        if self.text[at..].starts_with(char::is_whitespace) {
+    pub fn word_at(&self, at: usize) -> Option<Range<usize>> {
+        if !self.text[at..].starts_with(is_word_char) {
             return None;
         }
-        self.word_span(at, true)
+        self.word_span(at, false)
     }
 
-    // Double-click and vi's inner WORD share the same grapheme boundaries.
+    // Vi also selects runs of punctuation or whitespace as text objects.
     fn word_span(&self, at: usize, big: bool) -> Option<Range<usize>> {
         let first = self.text[at..].graphemes(true).next()?;
         let class = vi::word_class(first, big);

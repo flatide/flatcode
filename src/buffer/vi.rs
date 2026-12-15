@@ -1,4 +1,4 @@
-use super::{Anchor, Buffer};
+use super::{is_word_char, Anchor, Buffer};
 use reedline::{
     Direction, FindStop, MotionTarget, TextObject, TextObjectBracket, TextObjectQuote,
     TextObjectScope, TextObjectType, WordEdge, WordKind,
@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) fn word_class(g: &str, big: bool) -> u8 {
     match g.chars().next() {
         Some(c) if c.is_whitespace() => 0,
-        Some(c) if big || c.is_alphanumeric() || c == '_' => 1,
+        Some(c) if big || is_word_char(c) => 1,
         _ => 2,
     }
 }

@@ -283,7 +283,7 @@ fn click_with(
 }
 
 #[test]
-fn double_click_selects_the_entire_call_and_alt_click_follows_it() {
+fn double_click_selects_only_the_function_name_and_alt_click_follows_it() {
     for mode in [Mode::Standard, Mode::ViNormal] {
         let mut e = editor_for(Some("main.tee"), "inc()\nfunction inc() do end", mode);
         let mut view = View::default();
@@ -291,10 +291,10 @@ fn double_click_selects_the_entire_call_and_alt_click_follows_it() {
         click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::NONE);
         assert_eq!((e.buffer.row(), e.buffer.column()), (0, 1));
         click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::NONE);
-        assert_eq!(e.buffer.selection(), Some(0..5));
+        assert_eq!(e.buffer.selection(), Some(0..3));
         assert!(e.take_system_copy().is_none());
         ctrl(&mut e, 'c');
-        assert_eq!(e.take_system_copy().as_deref(), Some("inc()"));
+        assert_eq!(e.take_system_copy().as_deref(), Some("inc"));
         click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::ALT);
         assert_eq!((e.buffer.row(), e.buffer.column()), (1, 9));
         assert!(e.take_system_copy().is_none());
@@ -302,14 +302,47 @@ fn double_click_selects_the_entire_call_and_alt_click_follows_it() {
 }
 
 #[test]
-fn double_click_uses_whitespace_boundaries_across_wraps_and_wide_cells() {
-    let word = "한e\u{301}::abc.txt(42),";
+fn double_click_excludes_symbols_and_keeps_identifier_characters() {
+    let text = r#"mod::get_value2(x.y+42,"a-b")"#;
+    let mut e = editor_for(Some("main.tee"), text, Mode::Standard);
+    e.show_line_numbers = false;
+    let mut view = View::default();
+    for (column, ch) in text.char_indices() {
+        let expected = match column {
+            0..=2 => Some("mod"),
+            5..=14 => Some("get_value2"),
+            16 => Some("x"),
+            18 => Some("y"),
+            20..=21 => Some("42"),
+            24 => Some("a"),
+            26 => Some("b"),
+            _ => None,
+        };
+        for _ in 0..2 {
+            click_with(
+                &mut view,
+                &mut e,
+                (60, 12),
+                column as u16,
+                0,
+                KeyModifiers::NONE,
+            );
+        }
+        let selected = e.buffer.selection().map(|r| &e.buffer.text()[r]);
+        assert_eq!(selected, expected, "double-clicked {ch} at column {column}");
+        assert!(e.take_system_copy().is_none());
+    }
+}
+
+#[test]
+fn double_click_selects_a_word_across_wraps_and_wide_cells() {
+    let word = "한e\u{301}_abc123_끝";
     let text = format!("a\t{word}\u{3000}end\r\nlast");
     let mut e = editor(&text, Mode::Standard);
     let mut view = View::default();
     let size = (16, 10);
     e.wrap_source = true;
-    // The right half of 한 and punctuation on the continuation select the same text.
+    // The right half of 한 and the continuation select the same word.
     for (column, row, expected) in [(8, 0, word), (4, 1, word), (6, 2, "last")] {
         for _ in 0..2 {
             click_with(&mut view, &mut e, size, column, row, KeyModifiers::NONE);

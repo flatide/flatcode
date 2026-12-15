@@ -59,7 +59,7 @@ const HELP: &[&str] = &[
     "(  Show parameters   Esc  Hide hint   Alt+Shift+Up/Down  Resize Output",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Editor   Click to move   Drag to select   Shift+click / Shift+movement to extend",
-    "Double-click selects text between whitespace   Ctrl+C copies the selection",
+    "Double-click selects a word (letters, digits, _)   Ctrl+C copies the selection",
     "Alt+M  Select with the terminal mouse, then right-click Copy   Esc  Resume editing",
     "Ctrl+A  All (input mode)   Ctrl+C/X  Copy/cut   Ctrl+V  System paste   Ctrl+Z/Y  Undo/redo",
     "Vi: v  Visual selection   Move to extend   y d c  Copy/delete/change   Esc  Cancel",
@@ -1364,7 +1364,7 @@ impl View {
                             match click {
                                 Some(SourceClick::FollowDefinition) => e.follow_definition(*anchor),
                                 Some(SourceClick::SelectWord) => {
-                                    if let Some(word) = e.buffer.whitespace_word_at(*anchor) {
+                                    if let Some(word) = e.buffer.word_at(*anchor) {
                                         e.select_source(word.start, word.end);
                                     }
                                 }

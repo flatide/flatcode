@@ -65,7 +65,7 @@ Mouse wheel scrolls the pane under the pointer
 In Output, double-click a path to open text in Flatcode or an image in flateyes
 For images, you can also drag the path and press Enter (m for a new window)
 In the editor, click to move the caret, drag or Shift+click to select, and press Ctrl+C to copy
-Double-click to select text between whitespace, including punctuation
+Double-click to select a word made of letters, digits and underscores
 Ctrl+click or Alt+click (Option on Mac) to follow a function call or open an Output path
 Ctrl+V paste from the system clipboard    Vi p/P paste from the editor register
 Alt+M let the terminal select text for right-click Copy    Esc resume editing
