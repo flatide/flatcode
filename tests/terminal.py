@@ -1744,6 +1744,7 @@ def local_clipboard_session(binary, directory):
         assert b"\x1b[38;" in t.expect("F1 Help")  # syntax colors are enabled
         t.left("down", 52, 1)  # first source cell in the right split
         t.left("up", 90, 3)
+        t.send("\x03")
         t.expect("Copied")
         assert (directory / "clipboard.txt").read_bytes() == expected
         t.send("p\x13")  # replace the still-selected source with the editor's copy
@@ -1810,6 +1811,7 @@ def terminal_copy_menu_session(binary, directory):
         assert b"Esc Resume editing" not in frame and b"\x1b]52;" not in frame
         t.left("down", 4, 1)
         t.left("up", 8, 1)
+        t.send("\x03")
         t.expect_clipboard("pick")
         t.send("\x13\x11")
         t.exited()
@@ -1837,6 +1839,7 @@ def forwarded_x11_clipboard_session(binary, directory):
         t.left("down", 4, 1)
         t.left("drag", 52, 2)
         t.left("up", 52, 2)
+        t.send("\x03")
         for tool, args in (("xclip", ["-selection", "clipboard", "-in"]),
                            ("xsel", ["--clipboard", "--input"])):
             before = t.expect("Copied (X11 clipboard)")
@@ -1888,11 +1891,14 @@ def x11_clipboard_roundtrip(binary, directory):
         t.left("down", 4, 2)
         t.left("drag", 1, 1)
         t.left("up", 1, 1)
+        t.send("\x03")
         t.expect("Copied (X11 clipboard)")
         assert subprocess.check_output(readers[0], timeout=5) == "ETX 복사\r\n".encode()
-        t.left("down", 4, 1)
-        t.left("drag", 40, 2)
-        t.left("up", 40, 2)
+        for action, col, row in [("down", 4, 1), ("drag", 40, 2), ("up", 40, 2)]:
+            t.left(action, col, row)
+            t.expect("F1 Help")  # Wait for the redraw before querying the previous owner.
+        assert subprocess.check_output(readers[0], timeout=5) == "ETX 복사\r\n".encode()
+        t.send("\x03")
         frame = t.expect("Copied (X11 clipboard)")
         assert b"\x1b]52;" not in frame
         for read in readers:
@@ -2014,14 +2020,20 @@ def editor_mouse_session(binary, directory):
     path.write_bytes("A\t한e\u0301Z\r\nbeta\r\ntail".encode())
     with Terminal(binary, directory, "--standard", path.name) as t:
         t.expect("F1 Help")
+        for _ in range(2):
+            t.left("down", 9, 1)
+            t.left("up", 9, 1)
+        assert b"\x1b]52;" not in t.expect("Ln 1  Col 9")
+        t.send("\x03")
+        t.expect_clipboard("한e\u0301Z")
+        t.expect("Copied")
         # Drag backwards across a CRLF, ending in the second screen cell of 한.
         t.left("down", 6, 2)
         t.left("drag", 9, 1)
         assert "\x1b[7m한".encode() in t.expect("Ln 1  Col 5")
         t.left("up", 9, 1)
         selected = "한e\u0301Z\r\nbe"
-        t.expect_clipboard(selected)
-        t.expect("Copied")
+        assert b"\x1b]52;" not in t.expect("Ln 1  Col 5")
         t.send("\x03")
         t.expect_clipboard(selected)
         t.expect("Copied")
@@ -2066,6 +2078,7 @@ def drag_scroll_session(binary, directory):
         t.left("drag", 32, 22)  # hold still at the bottom of the editor
         t.expect("Ln 25  Col 7")  # the timer runs even with no shell or debugger
         t.left("up", 32, 22)
+        t.send("\x03")
         t.expect_clipboard("\r\n".join(lines[1:]))
         t.send("\x11")
         t.exited()

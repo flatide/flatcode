@@ -305,7 +305,9 @@ impl SourcePane {
             .then_some((self.x + self.gutter + x, rows.start + y))
     }
 
-    pub fn offset(&self, buffer: &Buffer, cell: CellPosition, rows: &Range<usize>) -> usize {
+    // A click in the gutter or past the text still places the caret, but it
+    // must not select a word or follow a call at the nearest text offset.
+    pub fn hit(&self, buffer: &Buffer, cell: CellPosition, rows: &Range<usize>) -> (usize, bool) {
         let row = self.top(buffer)
             + usize::from(cell.0)
                 .saturating_sub(rows.start)
@@ -315,20 +317,22 @@ impl SourcePane {
             .min(self.width.saturating_sub(1));
         if let Some(lines) = &self.wrapped {
             if row >= lines.len() {
-                return buffer.text().len();
+                return (buffer.text().len(), false);
             }
-            return lines.offset(buffer, row, col.saturating_sub(self.gutter));
+            let at = lines.offset(buffer, row, col.saturating_sub(self.gutter));
+            return (at, col >= self.gutter && at < lines.bytes(buffer, row).end);
         }
         if row >= buffer.rows() {
-            return buffer.text().len();
+            return (buffer.text().len(), false);
         }
         if col < self.gutter {
-            buffer.start(row)
+            (buffer.start(row), false)
         } else {
-            buffer.offset_at_column(
+            let at = buffer.offset_at_column(
                 row,
                 buffer.view_on(self.side).viewport.left + col - self.gutter,
-            )
+            );
+            (at, at < buffer.end(row))
         }
     }
 
@@ -339,7 +343,7 @@ impl SourcePane {
         rows: &Range<usize>,
         anchor: usize,
     ) -> usize {
-        let head = self.offset(buffer, cell, rows);
+        let (head, _) = self.hit(buffer, cell, rows);
         // The gutter belongs to the whole numbered line, even beside a soft wrap.
         if head < anchor && self.gutter > 0 && usize::from(cell.1) < self.x + self.gutter {
             buffer.start(buffer.row_at(head))

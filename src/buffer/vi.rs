@@ -168,23 +168,8 @@ impl Buffer {
             Word | BigWord => {
                 let big = matches!(object.object_type, BigWord);
                 let at = self.view.cursor;
-                let first = self.text[at..].graphemes(true).next()?;
-                let class = word_class(first, big);
-                let span = |g: &&str| word_class(g, big) == class;
-                let start = at
-                    - self.text[..at]
-                        .graphemes(true)
-                        .rev()
-                        .take_while(span)
-                        .map(str::len)
-                        .sum::<usize>();
-                let end = at
-                    + self.text[at..]
-                        .graphemes(true)
-                        .take_while(span)
-                        .map(str::len)
-                        .sum::<usize>();
-                if around && class != 0 {
+                let Range { start, end } = self.word_span(at, big)?;
+                if around && !self.text[at..].starts_with(char::is_whitespace) {
                     let trailing = self.text[end..].len()
                         - self.text[end..].trim_start_matches([' ', '\t']).len();
                     if trailing > 0 {

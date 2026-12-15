@@ -1,4 +1,4 @@
-use super::{highlighted_text, link_modifier, CellPosition, ClickTarget, LinkClicks, Update};
+use super::{highlighted_text, link_modifier, CellPosition, ClickTarget, ClickTracker, Update};
 use crate::buffer::{display_width, grapheme_at_column};
 use crate::editor::Editor;
 use crate::execution::{DebugPane, Execution, Location, OutputHistory, State};
@@ -68,7 +68,7 @@ impl OutputLink {
         anchor: Position,
         entry: &str,
         mouse: MouseEvent,
-        clicks: &mut LinkClicks,
+        clicks: &mut ClickTracker,
     ) -> Option<Self> {
         if !link_modifier(mouse.modifiers) {
             if let Some(location) = diagnostic_location(line, entry) {
@@ -79,7 +79,9 @@ impl OutputLink {
             return None;
         }
         let path = output_path::path_at(line, anchor.start)?;
-        if !clicks.activates(mouse, ClickTarget::Output(path.to_owned())) {
+        if !link_modifier(mouse.modifiers)
+            && !clicks.is_double_click(mouse, ClickTarget::Output(path.to_owned()))
+        {
             return None;
         }
         Some(if output_path::is_image(path) {
@@ -109,7 +111,7 @@ impl DebugSelection {
         body: Range<usize>,
         columns: Range<usize>,
         mouse: MouseEvent,
-        clicks: &mut LinkClicks,
+        clicks: &mut ClickTracker,
     ) -> Option<Self> {
         let at = (mouse.row, mouse.column);
         let (row, col) = (usize::from(at.0), usize::from(at.1));

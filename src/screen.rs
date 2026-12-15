@@ -46,7 +46,7 @@ const HELP: &[&str] = &[
     "Ctrl+P Split files   Ctrl+\\ Split current   Ctrl+L Next pane   Ctrl+D Diff",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
-    "Wheel Scroll   Drag text Copy   Drag title Resize   Alt+Shift+Up/Down Resize Output",
+    "Wheel Scroll   Drag terminal text to copy   Drag a pane title to resize",
     "Output   Click error to jump   Double-click path to open   Drag to copy",
     "Selected image path   Enter Open   m New window",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
@@ -55,10 +55,11 @@ const HELP: &[&str] = &[
     "Debug: c continue, Tab scroll focus, drag Variables to copy",
     "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
-    "Double-click a function for its definition   (  Show parameters   Esc  Hide hint",
-    "Functions and paths also accept Ctrl+click or Alt+click (Option on Mac)",
+    "Ctrl+click / Alt+click (Option on Mac)   Go to definition or open Output path",
+    "(  Show parameters   Esc  Hide hint   Alt+Shift+Up/Down  Resize Output",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
-    "Drag  Copy on release    Click  Move caret    Shift+click / Shift+movement  Extend",
+    "Editor   Click to move   Drag to select   Shift+click / Shift+movement to extend",
+    "Double-click selects text between whitespace   Ctrl+C copies the selection",
     "Alt+M  Select with the terminal mouse, then right-click Copy   Esc  Resume editing",
     "Ctrl+A  All (input mode)   Ctrl+C/X  Copy/cut   Ctrl+V  System paste   Ctrl+Z/Y  Undo/redo",
     "Vi: v  Visual selection   Move to extend   y d c  Copy/delete/change   Esc  Cancel",
@@ -72,7 +73,7 @@ const HELP: &[&str] = &[
 #[derive(Default)]
 pub struct View {
     drag: Option<MouseDrag>,
-    clicks: LinkClicks,
+    clicks: ClickTracker,
     edge_scroll: Option<EdgeScroll>,
     pub terminal_selection: bool,
     shell_offset: usize,
@@ -102,7 +103,7 @@ enum ClickTarget {
 }
 
 #[derive(Default)]
-struct LinkClicks {
+struct ClickTracker {
     pressed: Option<(CellPosition, ClickTarget)>,
     released: Option<(Instant, CellPosition, ClickTarget)>,
 }
@@ -111,7 +112,7 @@ fn link_modifier(modifiers: KeyModifiers) -> bool {
     modifiers == KeyModifiers::CONTROL || modifiers == KeyModifiers::ALT
 }
 
-impl LinkClicks {
+impl ClickTracker {
     // Only a complete click can start a pair. Dragging or scrolling cancels it.
     fn observe(&mut self, event: &Event) {
         match event {
@@ -130,9 +131,9 @@ impl LinkClicks {
         }
     }
 
-    fn activates(&mut self, mouse: MouseEvent, target: ClickTarget) -> bool {
+    fn is_double_click(&mut self, mouse: MouseEvent, target: ClickTarget) -> bool {
         if !mouse.modifiers.is_empty() {
-            return link_modifier(mouse.modifiers);
+            return false;
         }
         // Check the interval on demand so single clicks and idle redraws never wait.
         let cell = (mouse.row, mouse.column);
@@ -171,11 +172,16 @@ fn edge_direction(cell: u16, range: Range<usize>) -> Option<isize> {
     }
 }
 
+enum SourceClick {
+    FollowDefinition,
+    SelectWord,
+}
+
 enum MouseDrag {
     Source {
         anchor: usize,
         last_cell: CellPosition,
-        follow_definition: bool,
+        click: Option<SourceClick>,
     },
     Terminal(Box<TerminalSelection>),
     DebugText(DebugSelection),
@@ -905,13 +911,13 @@ impl View {
             Some(MouseDrag::Source {
                 anchor,
                 last_cell,
-                follow_definition,
+                click,
             }) => {
                 let pane = panes.source.active();
                 if !pane.scroll(&mut e.buffer, delta, panes.source.rows.len()) {
                     return false;
                 }
-                *follow_definition = false;
+                *click = None;
                 let head = pane.drag_offset(&e.buffer, at, &panes.source.rows, *anchor);
                 e.select_source(*anchor, head);
                 *last_cell = at;
@@ -1262,7 +1268,8 @@ impl View {
                     let Some(pane) = panes.source.hit(mouse.column) else {
                         return Update::None;
                     };
-                    let at = pane.offset(&e.tabs()[pane.tab].buffer, pointer, &panes.source.rows);
+                    let (at, on_text) =
+                        pane.hit(&e.tabs()[pane.tab].buffer, pointer, &panes.source.rows);
                     e.select_tab(pane.tab);
                     e.focus_pane(pane.side);
                     let anchor = if mouse.modifiers.contains(KeyModifiers::SHIFT) {
@@ -1272,18 +1279,23 @@ impl View {
                     };
                     e.buffer.view.viewport.cursor_when_scrolled = None;
                     e.select_source(anchor, at);
-                    // A gutter or blank cell can map to a nearby text offset.
                     let target = ClickTarget::Source {
                         tab: pane.tab,
                         offset: at,
                     };
-                    let follow_definition = self.clicks.activates(mouse, target)
-                        && pane.cursor(&e.buffer, e.buffer.column(), &panes.source.rows)
-                            == Some((usize::from(mouse.column), row));
+                    let click = if !on_text {
+                        None
+                    } else if link_modifier(mouse.modifiers) {
+                        Some(SourceClick::FollowDefinition)
+                    } else if self.clicks.is_double_click(mouse, target) {
+                        Some(SourceClick::SelectWord)
+                    } else {
+                        None
+                    };
                     self.drag = Some(MouseDrag::Source {
                         anchor,
                         last_cell: pointer,
-                        follow_definition,
+                        click,
                     });
                     return Update::Redraw;
                 }
@@ -1346,13 +1358,21 @@ impl View {
                     MouseDrag::Source {
                         anchor,
                         last_cell,
-                        follow_definition,
+                        click,
                     } => {
-                        if released && *follow_definition && pointer == *last_cell {
-                            e.follow_definition(*anchor);
+                        if released && pointer == *last_cell {
+                            match click {
+                                Some(SourceClick::FollowDefinition) => e.follow_definition(*anchor),
+                                Some(SourceClick::SelectWord) => {
+                                    if let Some(word) = e.buffer.whitespace_word_at(*anchor) {
+                                        e.select_source(word.start, word.end);
+                                    }
+                                }
+                                None => {}
+                            }
                             return Update::Redraw;
                         }
-                        *follow_definition = false;
+                        *click = None;
                         if pointer != *last_cell && !panes.source.rows.is_empty() {
                             let at = panes.source.active().drag_offset(
                                 &e.buffer,
@@ -1362,9 +1382,6 @@ impl View {
                             );
                             e.select_source(*anchor, at);
                             *last_cell = pointer;
-                        }
-                        if released {
-                            e.copy_source_selection();
                         }
                     }
                     MouseDrag::SourceDivider {

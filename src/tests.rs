@@ -283,7 +283,7 @@ fn click_with(
 }
 
 #[test]
-fn double_click_and_alt_click_follow_calls_without_control() {
+fn double_click_selects_the_entire_call_and_alt_click_follows_it() {
     for mode in [Mode::Standard, Mode::ViNormal] {
         let mut e = editor_for(Some("main.tee"), "inc()\nfunction inc() do end", mode);
         let mut view = View::default();
@@ -291,7 +291,10 @@ fn double_click_and_alt_click_follow_calls_without_control() {
         click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::NONE);
         assert_eq!((e.buffer.row(), e.buffer.column()), (0, 1));
         click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::NONE);
-        assert_eq!((e.buffer.row(), e.buffer.column()), (1, 9));
+        assert_eq!(e.buffer.selection(), Some(0..5));
+        assert!(e.take_system_copy().is_none());
+        ctrl(&mut e, 'c');
+        assert_eq!(e.take_system_copy().as_deref(), Some("inc()"));
         click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::ALT);
         assert_eq!((e.buffer.row(), e.buffer.column()), (1, 9));
         assert!(e.take_system_copy().is_none());
@@ -299,7 +302,63 @@ fn double_click_and_alt_click_follow_calls_without_control() {
 }
 
 #[test]
-fn a_drag_or_wheel_between_clicks_does_not_follow_a_function() {
+fn double_click_uses_whitespace_boundaries_across_wraps_and_wide_cells() {
+    let word = "한e\u{301}::abc.txt(42),";
+    let text = format!("a\t{word}\u{3000}end\r\nlast");
+    let mut e = editor(&text, Mode::Standard);
+    let mut view = View::default();
+    let size = (16, 10);
+    e.wrap_source = true;
+    // The right half of 한 and punctuation on the continuation select the same text.
+    for (column, row, expected) in [(8, 0, word), (4, 1, word), (6, 2, "last")] {
+        for _ in 0..2 {
+            click_with(&mut view, &mut e, size, column, row, KeyModifiers::NONE);
+        }
+        assert_eq!(&e.buffer.text()[e.buffer.selection().unwrap()], expected);
+        assert!(e.take_system_copy().is_none());
+    }
+}
+
+#[test]
+fn double_click_on_whitespace_gutter_or_padding_does_not_select_nearby_text() {
+    let mut e = editor("one two\tthree\nshort", Mode::ViNormal);
+    let mut view = View::default();
+    let size = (40, 10);
+    for (column, row) in [(6, 0), (10, 0), (1, 0), (25, 1), (3, 2)] {
+        for _ in 0..2 {
+            click_with(&mut view, &mut e, size, column, row, KeyModifiers::NONE);
+        }
+        assert!(e.buffer.selection().is_none());
+        assert!(e.take_system_copy().is_none());
+    }
+}
+
+#[test]
+fn selecting_with_the_mouse_preserves_the_previous_copy_for_paste() {
+    let mut e = editor("old new", Mode::Standard);
+    let mut view = View::default();
+    let size = (40, 10);
+    e.select_source(0, 3);
+    ctrl(&mut e, 'c');
+    assert_eq!(e.take_system_copy().as_deref(), Some("old"));
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), 7, 0),
+        size,
+    );
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), 10, 0),
+        size,
+    );
+    assert_eq!(e.buffer.selection(), Some(4..7));
+    assert!(e.take_system_copy().is_none());
+    ctrl(&mut e, 'v'); // With no desktop clipboard, paste the internal register.
+    assert_eq!(e.buffer.text(), "old old");
+}
+
+#[test]
+fn a_drag_or_wheel_between_clicks_cancels_double_click_selection() {
     let mut e = editor_for(
         Some("file.tee"),
         "inc()\nfunction inc() do end",
@@ -310,6 +369,7 @@ fn a_drag_or_wheel_between_clicks_does_not_follow_a_function() {
     let click = |view: &mut View, e: &mut Editor| {
         click_with(view, e, size, 3, 0, KeyModifiers::NONE);
         assert_eq!(e.buffer.row(), 0);
+        assert!(e.buffer.selection().is_none());
         assert!(e.found.is_none());
     };
     click(&mut view, &mut e);
@@ -322,7 +382,8 @@ fn a_drag_or_wheel_between_clicks_does_not_follow_a_function() {
     ] {
         view.handle(&mut e, mouse(kind, col, 0), size);
     }
-    assert_eq!(e.take_system_copy().as_deref(), Some("inc"));
+    assert_eq!(e.buffer.selection(), Some(0..3));
+    assert!(e.take_system_copy().is_none());
     click(&mut view, &mut e);
 }
 
@@ -428,6 +489,8 @@ fn ctrl_click_skips_non_calls_and_does_not_open_unresolved_targets() {
         mouse(MouseEventKind::Up(MouseButton::Left), 6, 7),
         size,
     );
+    assert!(e.take_system_copy().is_none());
+    ctrl(&mut e, 'c');
     assert_eq!(e.take_system_copy().as_deref(), Some("inc"));
     assert_eq!(e.buffer.row(), 7);
 }
@@ -2020,6 +2083,8 @@ fn file_panes_scroll_and_copy_text_from_the_pane_under_the_pointer() {
     view.handle(&mut e, mouse(down, 45, 1), size);
     view.handle(&mut e, mouse(up, 49, 1), size);
     assert_eq!(e.active_tab(), 2);
+    assert!(e.take_system_copy().is_none());
+    ctrl(&mut e, 'c');
     assert_eq!(e.take_system_copy().as_deref(), Some("한글"));
     typed(&mut e, "new");
     view.handle(&mut e, mouse(down, 27, 1), size);
@@ -3376,6 +3441,8 @@ fn upward_drag_into_line_numbers_keeps_the_first_character_visible_and_copied() 
                 assert!(screen.cell(1, 3).unwrap().inverse());
                 assert!(screen.hide_cursor());
             }
+            assert!(e.take_system_copy().is_none());
+            ctrl(&mut e, 'c');
             assert_eq!(
                 e.take_system_copy().as_deref(),
                 Some("한e\u{301}0123456789ABC\r\ntail")

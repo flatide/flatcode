@@ -64,9 +64,9 @@ Drag a vertical divider to resize split files, views or Variables (Alt+Shift+Lef
 Mouse wheel scrolls the pane under the pointer
 In Output, double-click a path to open text in Flatcode or an image in flateyes
 For images, you can also drag the path and press Enter (m for a new window)
-In the editor, click to move the caret and drag or Shift+click to select
-Double-click a function call to jump to its definition in this file or an imported module
-Functions and paths also accept Ctrl+click or Alt+click (Option on Mac)
+In the editor, click to move the caret, drag or Shift+click to select, and press Ctrl+C to copy
+Double-click to select text between whitespace, including punctuation
+Ctrl+click or Alt+click (Option on Mac) to follow a function call or open an Output path
 Ctrl+V paste from the system clipboard    Vi p/P paste from the editor register
 Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line

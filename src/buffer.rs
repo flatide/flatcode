@@ -289,6 +289,34 @@ impl Buffer {
         self.word_start(forward, count, false)
     }
 
+    pub fn whitespace_word_at(&self, at: usize) -> Option<Range<usize>> {
+        if self.text[at..].starts_with(char::is_whitespace) {
+            return None;
+        }
+        self.word_span(at, true)
+    }
+
+    // Double-click and vi's inner WORD share the same grapheme boundaries.
+    fn word_span(&self, at: usize, big: bool) -> Option<Range<usize>> {
+        let first = self.text[at..].graphemes(true).next()?;
+        let class = vi::word_class(first, big);
+        let span = |g: &&str| vi::word_class(g, big) == class;
+        let start = at
+            - self.text[..at]
+                .graphemes(true)
+                .rev()
+                .take_while(span)
+                .map(str::len)
+                .sum::<usize>();
+        let end = at
+            + self.text[at..]
+                .graphemes(true)
+                .take_while(span)
+                .map(str::len)
+                .sum::<usize>();
+        Some(start..end)
+    }
+
     fn word_start(&self, forward: bool, count: usize, big: bool) -> usize {
         let class = |g: &str| vi::word_class(g, big);
         if forward {
