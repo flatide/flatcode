@@ -334,23 +334,49 @@ impl Syntax {
     }
 }
 
-pub fn matching_parenthesis(buffer: &Buffer, syntax: Option<&Syntax>) -> Option<usize> {
+// The partner and the direction to search from this bracket.
+fn bracket_partner(ch: u8) -> Option<(u8, bool)> {
+    Some(match ch {
+        b'(' => (b')', true),
+        b'[' => (b']', true),
+        b'{' => (b'}', true),
+        b')' => (b'(', false),
+        b']' => (b'[', false),
+        b'}' => (b'{', false),
+        _ => return None,
+    })
+}
+
+fn scan_brackets(
+    bytes: &[u8],
+    positions: impl Iterator<Item = usize>,
+    mut expected: u8,
+    forward: bool,
+) -> Option<usize> {
+    let mut outer = Vec::new();
+    for at in positions {
+        let Some((partner, opening)) = bracket_partner(bytes[at]) else {
+            continue;
+        };
+        // When walking backwards, closing brackets start nested pairs.
+        if opening == forward {
+            outer.push(expected);
+            expected = partner;
+        } else if bytes[at] != expected {
+            return None;
+        } else if let Some(previous) = outer.pop() {
+            expected = previous;
+        } else {
+            return Some(at);
+        }
+    }
+    None
+}
+
+pub fn matching_bracket(buffer: &Buffer, syntax: Option<&Syntax>) -> Option<usize> {
     let bytes = buffer.text().as_bytes();
     let cursor = buffer.cursor();
-    let current = *bytes.get(cursor)?;
-    if !matches!(current, b'(' | b')') {
-        return None;
-    }
-    let mut depth = 0;
-    let visit = |at: usize| {
-        match bytes[at] {
-            ch if ch == current => depth += 1,
-            b'(' | b')' if depth == 0 => return Some(at),
-            b'(' | b')' => depth -= 1,
-            _ => {}
-        }
-        None
-    };
+    let (expected, forward) = bracket_partner(*bytes.get(cursor)?)?;
     if let Some(syntax) = syntax {
         // Walk standalone symbols, skipping entire strings and comments in one step.
         let tokens = &syntax.tokens;
@@ -359,15 +385,25 @@ pub fn matching_parenthesis(buffer: &Buffer, syntax: Option<&Syntax>) -> Option<
             return None;
         }
         let symbol = |t: &Token| (t.piece.kind == PieceKind::Symbol).then_some(t.piece.start);
-        if current == b'(' {
-            tokens[i + 1..].iter().filter_map(symbol).find_map(visit)
+        if forward {
+            scan_brackets(
+                bytes,
+                tokens[i + 1..].iter().filter_map(symbol),
+                expected,
+                forward,
+            )
         } else {
-            tokens[..i].iter().rev().filter_map(symbol).find_map(visit)
+            scan_brackets(
+                bytes,
+                tokens[..i].iter().rev().filter_map(symbol),
+                expected,
+                forward,
+            )
         }
-    } else if current == b'(' {
-        (cursor + 1..bytes.len()).find_map(visit)
+    } else if forward {
+        scan_brackets(bytes, cursor + 1..bytes.len(), expected, forward)
     } else {
-        (0..cursor).rev().find_map(visit)
+        scan_brackets(bytes, (0..cursor).rev(), expected, forward)
     }
 }
 

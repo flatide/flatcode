@@ -1,4 +1,4 @@
-use super::{is_word_char, Anchor, Buffer};
+use super::{is_word_char, Buffer};
 use reedline::{
     Direction, FindStop, MotionTarget, TextObject, TextObjectBracket, TextObjectQuote,
     TextObjectScope, TextObjectType, WordEdge, WordKind,
@@ -15,45 +15,6 @@ pub(super) fn word_class(g: &str, big: bool) -> u8 {
 }
 
 impl Buffer {
-    pub fn in_visual(&self) -> bool {
-        self.view.anchor.is_some_and(|a| a.inclusive)
-    }
-
-    pub fn begin_visual(&mut self) {
-        let mut origin = self.view.cursor;
-        if let Some(r) = self.selection() {
-            let last = self.previous(r.end);
-            if self.view.cursor == r.start {
-                origin = last;
-            } else {
-                origin = r.start;
-                self.view.cursor = last;
-            }
-        }
-        self.view.anchor = Some(Anchor {
-            at: origin,
-            inclusive: true,
-        });
-    }
-
-    pub fn leave_visual(&mut self, keep_selection: bool) {
-        let Some(anchor) = self.view.anchor.filter(|a| a.inclusive) else {
-            return;
-        };
-        let range = self.selection();
-        let head = self.view.cursor;
-        self.go(head, false);
-        if let Some(range) = range.filter(|_| keep_selection) {
-            let (a, b) = if head < anchor.at {
-                (range.end, range.start)
-            } else {
-                (range.start, range.end)
-            };
-            self.go(a, false);
-            self.go(b, true);
-        }
-    }
-
     pub fn swap_visual_ends(&mut self) {
         if let Some(a) = &mut self.view.anchor {
             std::mem::swap(&mut a.at, &mut self.view.cursor);

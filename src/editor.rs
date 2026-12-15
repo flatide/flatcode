@@ -270,7 +270,7 @@ impl Document {
     fn new(file: ScriptFile, mode: Mode) -> Self {
         let mut buffer = Buffer::new(file.original.clone().unwrap_or_default());
         if mode == Mode::ViVisual {
-            buffer.begin_visual();
+            buffer.begin_inclusive_selection();
         }
         Self {
             mirror_divider: None,
@@ -1762,6 +1762,22 @@ impl Editor {
         }
         if self.mode != Mode::Standard && self.vi_key(k, page) {
             return;
+        }
+        // Shift extends a selected word from the boundary after its final grapheme.
+        if shift
+            && matches!(
+                k.code,
+                KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+            )
+        {
+            self.buffer.end_inclusive_selection(true);
         }
         if ctrl {
             let doc = &mut self.tabs[self.active];

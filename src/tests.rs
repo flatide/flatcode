@@ -2,7 +2,7 @@ use crate::buffer::{Buffer, Side};
 use crate::editor::{Editor, Mode, Panel};
 use crate::execution::{DebugPane, Execution, State};
 use crate::file::ScriptFile;
-use crate::language::{format_buffer, matching_parenthesis, Syntax};
+use crate::language::{format_buffer, matching_bracket, Syntax};
 use crate::screen::{Update, View};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -298,6 +298,68 @@ fn double_click_selects_only_the_function_name_and_alt_click_follows_it() {
         click_with(&mut view, &mut e, size, 4, 0, KeyModifiers::ALT);
         assert_eq!((e.buffer.row(), e.buffer.column()), (1, 9));
         assert!(e.take_system_copy().is_none());
+    }
+}
+
+#[test]
+fn double_click_places_the_caret_on_the_last_letter_before_moving_right() {
+    let size = (40, 8);
+    for mode in [Mode::Standard, Mode::ViNormal, Mode::ViInsert] {
+        for text in ["alpha next", "alpha(value)"] {
+            let mut e = editor_for(Some("main.tee"), text, mode);
+            e.show_line_numbers = false;
+            let mut view = View::default();
+            for _ in 0..2 {
+                click_with(&mut view, &mut e, size, 2, 0, KeyModifiers::NONE);
+            }
+            assert_eq!(e.buffer.selection(), Some(0..5));
+            assert_eq!(e.buffer.cursor(), 4);
+            let screen = rendered(&mut view, &mut e, size, true);
+            for col in 0..=5 {
+                assert_eq!(screen.cell(0, col).unwrap().inverse(), col < 5);
+            }
+            assert_eq!(screen.cursor_position(), (0, 4));
+            assert!(!screen.hide_cursor());
+            ctrl(&mut e, 'c');
+            assert_eq!(e.take_system_copy().as_deref(), Some("alpha"));
+            assert_eq!(e.buffer.cursor(), 4);
+            key(&mut e, KeyCode::Right);
+            assert!(e.buffer.selection().is_none());
+            assert_eq!(e.buffer.cursor(), 5);
+            assert_eq!(
+                rendered(&mut view, &mut e, size, true).cursor_position(),
+                (0, 5)
+            );
+        }
+    }
+}
+
+#[test]
+fn double_click_includes_the_last_grapheme_when_replacing_a_word() {
+    let size = (40, 8);
+    for (word, last) in [("x", 0), ("a한", 1), ("한e\u{301}", 2)] {
+        let mut e = editor(&format!("{word}()"), Mode::Standard);
+        let mut view = View::default();
+        for _ in 0..2 {
+            click_with(&mut view, &mut e, size, 3, 0, KeyModifiers::NONE);
+        }
+        assert_eq!(e.buffer.column(), last);
+        assert_eq!(e.buffer.selection(), Some(0..word.len()));
+        typed(&mut e, "z");
+        assert_eq!(e.buffer.text(), "z()");
+    }
+}
+
+#[test]
+fn shift_arrows_extend_and_shrink_a_double_clicked_word_from_its_end() {
+    let mut e = editor("한글()", Mode::Standard);
+    let mut view = View::default();
+    for (key, expected) in [(KeyCode::Right, "한글("), (KeyCode::Left, "한")] {
+        for _ in 0..2 {
+            click_with(&mut view, &mut e, (40, 8), 3, 0, KeyModifiers::NONE);
+        }
+        modified(&mut e, key, KeyModifiers::SHIFT);
+        assert_eq!(&e.buffer.text()[e.buffer.selection().unwrap()], expected);
     }
 }
 
@@ -634,14 +696,19 @@ fn parameter_hints_use_unsaved_declarations_and_resolved_module_parameters() {
 }
 
 #[test]
-fn matching_parentheses_skip_strings_and_comments_in_both_directions() {
-    let text = r#"f("한글 \")", // )
-    g(1), /* ( */ "("
-)"#;
+fn matching_brackets_skip_strings_and_comments_in_both_directions() {
+    let text = r#"f({"items": ["한글 \")]}", // )]}
+    g(1), /* ({[ */ "([{"
+]})"#;
     let mut e = editor_for(Some("nested.tee"), text, Mode::Standard);
     let inner = text.find("(1)").unwrap();
-    let pairs = [(1, text.len() - 1), (inner, inner + 2)];
-    for (at, _) in text.match_indices(['(', ')']) {
+    let pairs = [
+        (1, text.len() - 1),
+        (text.find('{').unwrap(), text.len() - 2),
+        (text.find('[').unwrap(), text.len() - 3),
+        (inner, inner + 2),
+    ];
+    for (at, _) in text.match_indices(['(', ')', '[', ']', '{', '}']) {
         e.buffer.go(at, false);
         let expected = pairs.iter().find_map(|&(a, b)| {
             if a == at {
@@ -653,18 +720,59 @@ fn matching_parentheses_skip_strings_and_comments_in_both_directions() {
             }
         });
         assert_eq!(
-            matching_parenthesis(&e.buffer, e.syntax.as_ref()),
+            matching_bracket(&e.buffer, e.syntax.as_ref()),
             expected,
             "at {at}"
         );
     }
-    for text in ["(1", ")", "(()", "( /* )", "( \"unfinished )"] {
+    for text in [
+        "(1",
+        ")",
+        "(()",
+        "( /* )",
+        "( \"unfinished )",
+        "[[1]",
+        "{ /* }",
+        "[}",
+    ] {
         let e = editor_for(Some("partial.tee"), text, Mode::Standard);
         assert_eq!(
-            matching_parenthesis(&e.buffer, e.syntax.as_ref()),
+            matching_bracket(&e.buffer, e.syntax.as_ref()),
             None,
             "{text}"
         );
+    }
+}
+
+#[test]
+fn nested_arrays_and_objects_highlight_only_the_matching_bracket() {
+    let text = r#"[{"a":[]}]"#;
+    for (file, mode) in [(Some("data.json"), Mode::Standard), (None, Mode::ViNormal)] {
+        let mut e = editor_for(file, text, mode);
+        e.show_line_numbers = false;
+        let mut view = View::default();
+        for (left, right) in [(0, 9), (1, 8), (6, 7)] {
+            for (at, mate) in [(left, right), (right, left)] {
+                e.buffer.go(at, false);
+                let screen = rendered(&mut view, &mut e, (30, 6), true);
+                for col in 0..text.len() {
+                    let cell = screen.cell(0, col as u16).unwrap();
+                    assert_eq!(cell.underline(), col == mate, "cursor {at}, column {col}");
+                    assert_eq!(cell.bold(), col == mate);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn crossed_brackets_have_no_match_in_either_direction() {
+    for file in [Some("bad.tee"), None] {
+        let mut e = editor_for(file, "([)]", Mode::Standard);
+        for at in 0..4 {
+            e.buffer.go(at, false);
+            assert_eq!(matching_bracket(&e.buffer, e.syntax.as_ref()), None);
+        }
     }
 }
 

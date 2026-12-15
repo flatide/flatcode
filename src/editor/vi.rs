@@ -119,7 +119,7 @@ impl ViInput {
 impl Document {
     pub(super) fn finish_visual(&mut self, keep_selection: bool) {
         if self.mode == Mode::ViVisual {
-            self.buffer.leave_visual(keep_selection);
+            self.buffer.end_inclusive_selection(keep_selection);
             self.mode = Mode::ViNormal;
             self.vi.reset(self.mode);
         }
@@ -250,7 +250,7 @@ impl Editor {
                     key.modifiers.insert(KeyModifiers::SHIFT);
                 }
             } else if key.code != KeyCode::Esc {
-                // App shortcuts, prompts, and mouse selections use half-open ranges.
+                // Preserve the selected text when leaving vi visual mode for a shortcut.
                 self.finish_visual(true);
                 self.reset_vi();
                 return false;
@@ -277,10 +277,10 @@ impl Editor {
         self.vi.prefix = Prefix::default();
         self.mode = next;
         if next == Mode::ViVisual && old != next {
-            self.buffer.begin_visual();
+            self.buffer.begin_inclusive_selection();
         } else if old == Mode::ViVisual && next != old {
-            self.buffer.leave_visual(false);
-        } else if next == Mode::ViVisual && !self.buffer.in_visual() {
+            self.buffer.end_inclusive_selection(false);
+        } else if next == Mode::ViVisual && !self.buffer.has_inclusive_selection() {
             self.finish_visual(false);
         }
         if old.vi_command() && next == Mode::ViInsert {

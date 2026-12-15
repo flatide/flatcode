@@ -69,7 +69,7 @@ struct Change {
 #[derive(Clone, Copy)]
 struct Anchor {
     at: usize,
-    // Visual mode selects the grapheme under each endpoint.
+    // Double-click and vi visual selections include the grapheme under each endpoint.
     inclusive: bool,
 }
 
@@ -165,6 +165,45 @@ impl Buffer {
 
     pub fn selection(&self) -> Option<Range<usize>> {
         self.view.selection(self)
+    }
+
+    pub fn has_inclusive_selection(&self) -> bool {
+        self.view.anchor.is_some_and(|a| a.inclusive)
+    }
+
+    pub fn begin_inclusive_selection(&mut self) {
+        let mut origin = self.view.cursor;
+        if let Some(r) = self.selection() {
+            let last = self.previous(r.end);
+            if self.view.cursor == r.start {
+                origin = last;
+            } else {
+                origin = r.start;
+                self.view.cursor = last;
+            }
+        }
+        self.view.anchor = Some(Anchor {
+            at: origin,
+            inclusive: true,
+        });
+    }
+
+    pub fn end_inclusive_selection(&mut self, keep_selection: bool) {
+        let Some(anchor) = self.view.anchor.filter(|a| a.inclusive) else {
+            return;
+        };
+        let range = self.selection();
+        let head = self.view.cursor;
+        self.go(head, false);
+        if let Some(range) = range.filter(|_| keep_selection) {
+            let (a, b) = if head < anchor.at {
+                (range.end, range.start)
+            } else {
+                (range.start, range.end)
+            };
+            self.go(a, false);
+            self.go(b, true);
+        }
     }
 
     pub fn edit_range(&self) -> Range<usize> {
@@ -265,7 +304,7 @@ impl Buffer {
         let row = self.row();
         if self.view.cursor == self.end(row)
             && self.view.cursor > self.start(row)
-            && (self.view.anchor.is_some_and(|a| a.inclusive) || self.selection().is_none())
+            && (self.has_inclusive_selection() || self.selection().is_none())
         {
             self.view.cursor = self.previous(self.view.cursor);
         }
@@ -487,6 +526,8 @@ impl Buffer {
     }
 
     pub fn comment_lines(&mut self, action: LineComment) {
+        // Comment edits rebase the two half-open selection boundaries.
+        self.end_inclusive_selection(true);
         let rows = self.selected_rows();
         let body = |row| self.line(row).trim_start_matches([' ', '\t']);
         let remove = match action {

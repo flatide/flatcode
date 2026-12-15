@@ -2023,10 +2023,12 @@ def editor_mouse_session(binary, directory):
         for _ in range(2):
             t.left("down", 9, 1)
             t.left("up", 9, 1)
-        assert b"\x1b]52;" not in t.expect("Ln 1  Col 9")
+        assert b"\x1b]52;" not in t.expect("Ln 1  Col 8")
         t.send("\x03")
         t.expect_clipboard("한e\u0301Z")
         t.expect("Copied")
+        t.send("\x1b[C")
+        t.expect("Ln 1  Col 9")
         # Drag backwards across a CRLF, ending in the second screen cell of 한.
         t.left("down", 6, 2)
         t.left("drag", 9, 1)

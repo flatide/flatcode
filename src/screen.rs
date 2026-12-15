@@ -1,10 +1,10 @@
 use crate::buffer::{cell_width, display_width, Side};
 use crate::editor::{
-    ArgumentField, ArgumentPrompt, ArgumentRow, BrowserPurpose, Editor, FileBrowser, Input, Panel,
-    Repaint, ResizablePane,
+    ArgumentField, ArgumentPrompt, ArgumentRow, BrowserPurpose, Editor, FileBrowser, Input, Mode,
+    Panel, Repaint, ResizablePane,
 };
 use crate::execution::{DebugPane, Execution, Kind, State};
-use crate::language::{matching_parenthesis, Completion, Signature};
+use crate::language::{matching_bracket, Completion, Signature};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
@@ -1366,6 +1366,7 @@ impl View {
                                 Some(SourceClick::SelectWord) => {
                                     if let Some(word) = e.buffer.word_at(*anchor) {
                                         e.select_source(word.start, word.end);
+                                        e.buffer.begin_inclusive_selection();
                                     }
                                 }
                                 None => {}
@@ -1669,10 +1670,7 @@ impl View {
         let b = &e.buffer;
         let row = b.row();
         let col = b.column();
-        // A terminal block cursor can invert the first highlighted cell a second time.
-        let source_cursor = active
-            .cursor(b, col, &panes.source.rows)
-            .filter(|_| b.in_visual() || b.cursor() >= b.selection_anchor());
+        let source_cursor = active.cursor(b, col, &panes.source.rows);
         let editing = matches!(e.panel, Panel::Editing) && !shell_focused;
         let matching = if source_cursor.is_some()
             && editing
@@ -1680,7 +1678,7 @@ impl View {
             && focused_run.is_none()
             && b.selection().is_none()
         {
-            matching_parenthesis(b, e.syntax.as_ref())
+            matching_bracket(b, e.syntax.as_ref())
         } else {
             None
         };
@@ -1972,19 +1970,21 @@ impl View {
         }
         queue!(out, SetAttribute(Attribute::Reset))?;
         if let Some((x, y)) = caret {
-            let shape = if shell_focused || e.mode.vi_command() && matches!(e.panel, Panel::Editing)
-            {
+            // A bar keeps the last highlighted letter legible in vi normal mode.
+            let word_selected = e.mode != Mode::ViVisual && b.has_inclusive_selection();
+            let shape = if shell_focused || (editing && e.mode.vi_command() && !word_selected) {
                 SetCursorStyle::SteadyBlock
             } else {
                 SetCursorStyle::SteadyBar
             };
             queue!(out, MoveTo(x as u16, y as u16), shape)?;
-            // Keep the caret at the match start without reversing the first cell twice.
-            let on_match = editing
-                && e.found
-                    .as_ref()
-                    .is_some_and(|hit| hit.contains(&b.cursor()));
-            if !on_match {
+            // A block cursor can mask a match or look like an extra selected cell.
+            let hide_caret = editing
+                && ((!b.has_inclusive_selection() && b.selection().is_some())
+                    || e.found
+                        .as_ref()
+                        .is_some_and(|hit| hit.contains(&b.cursor())));
+            if !hide_caret {
                 queue!(out, Show)?;
             }
         }
