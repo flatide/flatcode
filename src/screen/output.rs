@@ -1,7 +1,7 @@
 use super::{highlighted_text, link_modifier, CellPosition, ClickTarget, ClickTracker, Update};
 use crate::buffer::{display_width, grapheme_at_column};
 use crate::editor::Editor;
-use crate::execution::{DebugPane, Execution, Location, OutputHistory, State};
+use crate::execution::{DebugPane, Execution, Location, OutputHistory};
 use crate::output_path;
 use crate::runtime::diagnostic_location;
 use crossterm::event::MouseEvent;
@@ -120,15 +120,10 @@ impl DebugSelection {
         }
         let (lines, left) = match pane {
             DebugPane::Output => (SelectionLines::Output(Arc::clone(&run.output)), 0),
-            DebugPane::Variables => {
-                let State::Paused(pause) = &run.state else {
-                    return None;
-                };
-                (
-                    SelectionLines::Variables(Arc::clone(&pause.inspector)),
-                    run.variables_left,
-                )
-            }
+            DebugPane::Variables => (
+                SelectionLines::Variables(Arc::clone(run.inspector()?)),
+                run.variables_left,
+            ),
         };
         let first = run.first_row(pane, body.len());
         let anchor = lines.hit(first + row - body.start, left + col - columns.start)?;

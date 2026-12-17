@@ -54,6 +54,7 @@ The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 Alt+? or F1 help (:help in vi mode)    F2 switch mode    F4 format
 Tab complete    Ctrl+K check syntax
 F7 run     F8 debug / continue    F9 toggle breakpoint
+While paused or after a successful run, e opens Evaluate    Enter submit    Esc back
 After a run, Esc edits with Output visible    Alt+O switches focus    F12 closes Output
 Ctrl+F7 run / Ctrl+F8 debug with options and arguments   Up/Down recall history
 Tab selects --show-shell, --result-only and -p JSON   Space toggles a checkbox

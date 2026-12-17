@@ -4,24 +4,26 @@ use crate::language::{resolve_import, script_source};
 use propertee_cli::{args::Options, file_module_resolver::FileModuleResolver, java, stack, wiring};
 use propertee_core::ast::StmtKind;
 use propertee_core::coop::AbortHandle;
-use propertee_core::interp::{BreakReason, Breakpoints, DebugCommand, DebugFrame, Sink};
+use propertee_core::interp::{BreakReason, Breakpoints, DebugCommand, DebugFrame, EvalError, Sink};
 use propertee_core::task::SimpleTaskRunner;
 use propertee_core::value::format;
-use propertee_core::{Engine, EngineError, HandlerOutcome, Outcome, TeeError, Value};
+use propertee_core::{Engine, EngineError, HandlerOutcome, Outcome, Session, TeeError, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 mod dap;
 mod external;
+mod final_frame;
 mod output;
 pub use output::OutputHistory;
 
 const OUTPUT_LINES: usize = 1000;
 const LINE_BYTES: usize = 8192;
+const EVAL_HISTORY: usize = 50;
 const DEBUG_RESULT_TAIL: &str = "<flatcode-result>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,7 +176,88 @@ enum Notice {
     Line(String),
     Attached(LiveBreakpoints),
     Pause(Pause),
+    Ready,
+    Inspected(Arc<[String]>),
+    Evaluated(Result<String, String>, Arc<[String]>),
+    Unwinding,
     End(State, Option<String>),
+}
+
+fn echo(value: Option<Value>) -> Result<String, String> {
+    match value {
+        Some(value) => format::display(&value).map_err(|e| e.positioned()),
+        None => Ok(String::new()),
+    }
+}
+
+fn paused_commands(
+    frame: &mut dyn DebugFrame,
+    commands: &Receiver<Control>,
+    events: &SyncSender<Notice>,
+) -> DebugCommand {
+    while let Ok(control) = commands.recv() {
+        match control {
+            Control::Evaluate(source) => {
+                let result = match frame.eval(&source) {
+                    Ok(value) => echo(value),
+                    Err(EvalError::Syntax(e)) => Err(e.message),
+                    Err(EvalError::Runtime(e)) => Err(e.positioned()),
+                };
+                // A snippet can stop just this thread. The script may break again.
+                if frame.unwinding() {
+                    let _ = events.send(Notice::Unwinding);
+                    return DebugCommand::Continue;
+                }
+                let inspector = Pause::capture(frame, false).inspector;
+                if events.send(Notice::Evaluated(result, inspector)).is_err() {
+                    break;
+                }
+            }
+            Control::Resume(cmd) => return cmd,
+            Control::Inspect | Control::Breakpoints(..) => {}
+        }
+    }
+    DebugCommand::Quit
+}
+
+// The original interpreter owns the globals, functions and imported modules.
+// Wait for input without polling or running any of the script a second time.
+fn finished_commands(
+    session: &mut Session,
+    commands: &Receiver<Control>,
+    events: &SyncSender<Notice>,
+    cancel: &AbortHandle,
+) -> Result<(), EngineError> {
+    fn globals(session: &Session) -> Arc<[String]> {
+        let vars = session.globals();
+        let mut lines = vec![format!("Globals ({})", vars.len())];
+        lines.extend(
+            vars.iter()
+                .map(|(name, value)| format!("  {name} = {}", inspect(value))),
+        );
+        lines.into()
+    }
+    events
+        .send(Notice::Ready)
+        .map_err(|_| EngineError::Aborted)?;
+    while let Ok(control) = commands.recv() {
+        let reply = match control {
+            Control::Inspect => Notice::Inspected(globals(session)),
+            Control::Evaluate(source) => {
+                let result = session
+                    .eval(&source)
+                    .map_err(|e| e.to_string())
+                    .and_then(echo);
+                Notice::Evaluated(result, globals(session))
+            }
+            Control::Resume(_) => break,
+            Control::Breakpoints(..) => continue,
+        };
+        if cancel.is_aborted() || events.send(reply).is_err() {
+            return Err(EngineError::Aborted);
+        }
+    }
+    Ok(())
 }
 
 fn sink(events: &SyncSender<Notice>, cancel: &AbortHandle, prefix: &'static str) -> Sink {
@@ -256,7 +339,7 @@ impl Request {
         events: &SyncSender<Notice>,
         cancel: &AbortHandle,
         commands: Receiver<Control>,
-    ) -> Result<Option<String>, EngineError> {
+    ) -> Result<(), EngineError> {
         let out: Sink = if self.options.result_only {
             Box::new(|_| {})
         } else {
@@ -266,62 +349,49 @@ impl Request {
         if cancel.is_aborted() {
             return Err(EngineError::Aborted);
         }
-        if self.kind == Kind::Run {
-            let exec = engine.start(&self.text, &self.options.props, out, err)?;
-            let abort = exec.abort_handle();
-            let _link = cancel.on_abort(move || abort.abort());
-            let result = exec.block_on()?.result()?;
-            if self.options.result_only {
-                emit_json_result(&result, events)?;
-                return Ok(None);
-            }
-            return Ok(Some(format!("Result: {}", inspect(&result))));
-        }
         let mut session = engine.session(&self.options.props, out, err);
         let abort = session.abort_handle();
         let _link = cancel.on_abort(move || abort.abort());
         let mut program = session.parse(&self.text)?;
-        let mut live = LiveBreakpoints::from([(None, session.debug_breakpoints())]);
-        // Register the resolved imports even if their tabs are opened after the entry pause.
-        for import in &program.imports {
-            if let Some(module) = resolve_import(resolver, import) {
-                let lines = session.debug_breakpoints_for(&module.source_id);
-                live.insert(Some(module.source_id), lines);
+        let debug = self.kind == Kind::Debug;
+        let commands = Arc::new(Mutex::new(commands));
+        if debug {
+            let commands = commands.clone();
+            let mut live = LiveBreakpoints::from([(None, session.debug_breakpoints())]);
+            // Register the resolved imports even if their tabs are opened after the entry pause.
+            for import in &program.imports {
+                if let Some(module) = resolve_import(resolver, import) {
+                    let lines = session.debug_breakpoints_for(&module.source_id);
+                    live.insert(Some(module.source_id), lines);
+                }
             }
-        }
-        for (source, lines) in &self.breaks {
-            if let Some(target) = live.get(source) {
-                target
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone_from(lines);
+            for (source, lines) in &self.breaks {
+                if let Some(target) = live.get(source) {
+                    target
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone_from(lines);
+                }
             }
-        }
-        if events.send(Notice::Attached(live)).is_err() {
-            return Err(EngineError::Aborted);
-        }
-        let (pauses, cancel) = (events.clone(), cancel.clone());
-        let mut first = true;
-        session.set_debug_handler(Some(Box::new(move |frame: &mut dyn DebugFrame| {
-            if cancel.is_aborted() {
-                return DebugCommand::Quit;
+            if events.send(Notice::Attached(live)).is_err() {
+                return Err(EngineError::Aborted);
             }
-            if frame.source_id() == DEBUG_RESULT_TAIL {
-                return DebugCommand::Continue;
-            }
-            let pause = Pause::capture(frame, first);
-            first = false;
-            if pauses.send(Notice::Pause(pause)).is_err() {
-                return DebugCommand::Quit;
-            }
-            match commands.recv() {
-                Ok(Control::Resume(cmd)) => cmd,
-                _ => DebugCommand::Quit,
-            }
-        })));
-        if !self.options.result_only {
-            session.eval_parsed(program, true)?;
-            return Ok(Some("Debug session finished".into()));
+            let (pauses, cancel) = (events.clone(), cancel.clone());
+            let mut first = true;
+            session.set_debug_handler(Some(Box::new(move |frame: &mut dyn DebugFrame| {
+                if cancel.is_aborted() {
+                    return DebugCommand::Quit;
+                }
+                if frame.source_id() == DEBUG_RESULT_TAIL {
+                    return DebugCommand::Continue;
+                }
+                let pause = Pause::capture(frame, first);
+                first = false;
+                if pauses.send(Notice::Pause(pause)).is_err() {
+                    return DebugCommand::Quit;
+                }
+                paused_commands(frame, &commands.lock().unwrap(), &pauses)
+            })));
         }
         if matches!(
             program.stmts.last().map(|s| &s.kind),
@@ -332,14 +402,26 @@ impl Request {
             let tail = propertee_core::parser::parse("if false then\nend", DEBUG_RESULT_TAIL)?;
             program.stmts.extend(tail.stmts);
         }
-        let returned = session.eval_parsed(program, true)?;
-        let outcome = Outcome {
-            has_explicit_return: returned.is_some(),
-            return_value: returned.unwrap_or_else(Value::empty_object),
-            globals: session.globals(),
-        };
-        emit_json_result(&outcome.result()?, events)?;
-        Ok(None)
+        let returned = session.eval_parsed(program, debug)?;
+        session.set_debug_handler(None);
+        if debug && !self.options.result_only {
+            let _ = events.send(Notice::Line("Debug session finished".into()));
+        } else {
+            let outcome = Outcome {
+                has_explicit_return: returned.is_some(),
+                return_value: returned.unwrap_or_else(Value::empty_object),
+                globals: session.globals(),
+            };
+            let result = outcome.result()?;
+            if self.options.result_only {
+                emit_json_result(&result, events)?;
+            } else {
+                let _ = events.send(Notice::Line(format!("Result: {}", inspect(&result))));
+            }
+        }
+
+        let commands = commands.lock().unwrap();
+        finished_commands(&mut session, &commands, events, cancel)
     }
 
     fn run(mut self, events: SyncSender<Notice>, cancel: AbortHandle, commands: Receiver<Control>) {
@@ -372,7 +454,7 @@ impl Request {
             ""
         };
         let end = match result {
-            Ok(summary) => Notice::End(State::Finished, summary),
+            Ok(()) => Notice::End(State::Finished, None),
             Err(
                 EngineError::Aborted
                 | EngineError::DebugQuit
@@ -406,7 +488,9 @@ impl Request {
 }
 
 enum Control {
+    Inspect,
     Resume(DebugCommand),
+    Evaluate(String),
     Breakpoints(Option<String>, BTreeSet<u32>),
 }
 
@@ -456,6 +540,10 @@ pub struct Execution {
     pub output_scroll: usize, // rows above the live tail
     pub variables_scroll: usize,
     pub variables_left: usize,
+    final_variables: Option<Arc<[String]>>,
+    inspecting: bool,
+    pub evaluating: bool,
+    pub eval_history: Vec<String>,
     worker: Option<Worker>,
 }
 
@@ -509,6 +597,10 @@ impl Execution {
             output_scroll: 0,
             variables_scroll: 0,
             variables_left: 0,
+            final_variables: None,
+            inspecting: false,
+            evaluating: false,
+            eval_history: Vec::new(),
             worker: Some(Worker {
                 external,
                 cancel,
@@ -522,19 +614,49 @@ impl Execution {
     }
 
     pub fn active(&self) -> bool {
-        self.worker.is_some()
+        self.worker.is_some() && !matches!(self.state, State::Finished)
+    }
+
+    pub fn can_evaluate(&self) -> bool {
+        matches!(self.state, State::Paused(_))
+            || (matches!(self.state, State::Finished) && self.worker.is_some())
+    }
+
+    pub fn needs_poll(&self) -> bool {
+        self.active() || self.evaluating || self.inspecting
+    }
+
+    pub fn show_variables(&mut self) {
+        self.pane = DebugPane::Variables;
+        // Asking the adapter for every value can materialize lazy FILE_LINES.
+        // A normal run shouldn't do that until the user requests Variables.
+        if matches!(self.state, State::Finished)
+            && !self.inspecting
+            && self.final_variables.is_none()
+        {
+            self.inspecting = self
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.commands.send(Control::Inspect).is_ok());
+        }
     }
 
     pub fn stop(&mut self) {
-        if let Some(w) = &self.worker {
+        if let Some(w) = self
+            .worker
+            .as_ref()
+            .filter(|_| self.active() || self.evaluating)
+        {
             w.stop();
+            self.final_variables = None;
             self.state = State::Stopping;
             self.pane = DebugPane::Output;
         }
     }
 
     pub fn resume(&mut self, cmd: DebugCommand) {
-        if matches!(self.state, State::Paused(_))
+        if !self.evaluating
+            && matches!(self.state, State::Paused(_))
             && self
                 .worker
                 .as_ref()
@@ -545,11 +667,38 @@ impl Execution {
         }
     }
 
+    pub fn evaluate(&mut self, source: &str) -> bool {
+        let source = source.trim();
+        if source.is_empty() || self.evaluating || !self.can_evaluate() {
+            return false;
+        }
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        if worker
+            .commands
+            .send(Control::Evaluate(source.into()))
+            .is_err()
+        {
+            return false;
+        }
+        self.evaluating = true;
+        self.output_scroll = 0;
+        self.line(format!("> {}", clipped(source)));
+        if self.eval_history.last().is_none_or(|last| last != source) {
+            if self.eval_history.len() == EVAL_HISTORY {
+                self.eval_history.remove(0);
+            }
+            self.eval_history.push(source.into());
+        }
+        true
+    }
+
     pub fn sync_breakpoints(&mut self, source: Option<String>, lines: &BTreeSet<u32>) {
         let Some(worker) = &mut self.worker else {
             return;
         };
-        if self.kind != Kind::Debug {
+        if self.kind != Kind::Debug || matches!(self.state, State::Finished) {
             return;
         }
         if worker.external {
@@ -595,11 +744,15 @@ impl Execution {
         }
     }
 
-    pub fn variables(&self) -> &[String] {
+    pub fn inspector(&self) -> Option<&Arc<[String]>> {
         match &self.state {
-            State::Paused(pause) => &pause.inspector,
-            _ => &[],
+            State::Paused(pause) => Some(&pause.inspector),
+            _ => self.final_variables.as_ref(),
         }
+    }
+
+    pub fn variables(&self) -> &[String] {
+        self.inspector().map_or(&[], |lines| lines.as_ref())
     }
 
     pub fn first_row(&self, pane: DebugPane, visible: usize) -> usize {
@@ -648,6 +801,9 @@ impl Execution {
     }
 
     fn finish(&mut self, state: State, summary: Option<&str>) {
+        self.evaluating = false;
+        self.inspecting = false;
+        self.final_variables = None;
         self.state = state;
         self.pane = DebugPane::Output;
         if let Some(summary) = summary {
@@ -685,6 +841,45 @@ impl Execution {
                     self.variables_left = 0;
                 }
                 Ok(Notice::Pause(_)) => {}
+                Ok(Notice::Ready) => {
+                    if !matches!(self.state, State::Stopping) {
+                        self.state = State::Finished;
+                        self.pane = DebugPane::Output;
+                        self.variables_scroll = 0;
+                        self.variables_left = 0;
+                    }
+                }
+                Ok(Notice::Inspected(inspector)) => {
+                    self.inspecting = false;
+                    if matches!(self.state, State::Finished) {
+                        self.final_variables = Some(inspector);
+                    }
+                }
+                Ok(Notice::Unwinding) => {
+                    self.evaluating = false;
+                    if matches!(self.state, State::Paused(_)) {
+                        self.state = State::Running;
+                        self.pane = DebugPane::Output;
+                    }
+                    // Let the editor leave this frame before following a new stop.
+                    return true;
+                }
+                Ok(Notice::Evaluated(result, inspector)) => {
+                    self.evaluating = false;
+                    if let State::Paused(pause) = &mut self.state {
+                        pause.inspector = inspector;
+                    } else if matches!(self.state, State::Finished) {
+                        self.final_variables = Some(inspector);
+                    }
+                    let reply = match result {
+                        Ok(value) if value.is_empty() => "=> OK".into(),
+                        Ok(value) => format!("=> {}", clipped(&value)),
+                        Err(message) => format!("Eval error: {}", clipped(&message)),
+                    };
+                    for line in reply.lines() {
+                        self.line(line.into());
+                    }
+                }
                 Ok(Notice::End(state, summary)) => self.finish(state, summary.as_deref()),
                 Err(TryRecvError::Disconnected) => {
                     self.finish(

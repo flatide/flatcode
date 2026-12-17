@@ -279,6 +279,17 @@ def file_syntax_session(binary, directory):
         t.expect("Saved plain.log")
         t.send("\x0b")
         t.expect("Syntax checking is off for plain text")
+        t.send("\x01")
+        t.paste('setenv NAME "한글 $USER" # note')
+        t.send("\x1b[17~")
+        save_as("env.TcSh")
+        t.expect("\x1b[38;5;14msetenv")
+        t.expect('\x1b[38;5;10m"한글 ')
+        t.expect("\x1b[38;5;12m$USER")
+        t.expect("\x1b[38;5;8m# note")
+        t.expect("Saved env.TcSh")
+        t.send("\x0b")
+        t.expect("Syntax checking is off for tcsh")
         t.send("\x11")
         t.exited()
     assert (directory / "plain.log").read_text() == source
@@ -2153,18 +2164,113 @@ def import_session(binary, directory, *options):
         t.send("\x1b[23~")  # F11
         frame = t.expect("line 2:5 (step)")
         assert b"test.tee" in frame and b"return n + 1" in frame and b"n = 41" in frame, frame[-1500:]
+        t.expect("e Evaluate")
+        t.send("e")
+        t.expect("Evaluate: ")
+        t.send("n + )\r")
+        t.expect("Eval error:")
+        t.send("n + 1\r")
+        assert b"line 2:5 (step)" in t.expect("=> 42")
+        t.paste("n = 49")
+        t.send("\r")
+        assert b"n = 49" in t.expect("=> OK")
+        t.send("\x1b")
+        t.expect("e Evaluate")
         t.send("o")
         assert b"PRINT(a)" in t.expect("line 3:1 (step)")
         t.send("c")
         t.expect("Debug finished | Output")
-        t.expect("42")
+        t.expect("50")
         t.send("\x11")
         t.expect("Unsaved changes")
         t.send("d")
         t.exited()
 
 
+def final_evaluate_session(binary, directory, *options):
+    script = directory / "final.tee"
+    (directory / "finalmath.tee").write_text("function inc(n) do\n    return n + 1\nend")
+    source = ('import finalmath as m\ncount = 0\n'
+              'function tick() do\n    ::count = ::count + 1\n    return ::count + 40\nend\n'
+              'if true then\n    return tick()\nend\ncount = 900')
+    script.write_text(source)
+    with Terminal(binary, directory, "--standard", *options, script.name, columns=120) as t:
+        t.expect("F1 Help")
+        for debug in (False, True):
+            if debug:
+                t.send("\x1b[19~")
+                t.expect("line 2:1 (entry)")
+                t.send("c")
+                t.expect("Debug finished | Output")
+            else:
+                t.send("\x1b[18~")
+                t.expect("Run finished | Output")
+                t.expect("41")
+            t.expect("e Evaluate")
+            t.send("e")
+            frame = t.expect("Evaluate: ")
+            if b"count = 1" not in frame:
+                frame = t.expect("count = 1")
+            assert b"Globals" in frame, frame[-1500:]
+            t.send("m::inc(count)\r")
+            t.expect("=> 2")
+            t.send("tick()\r")
+            t.expect("=> 42")
+            t.send("\x1b")
+            t.expect("Esc Edit")
+            t.send("\x1b")
+            t.expect("F1 Help")
+            t.send("\x1bo")
+            t.expect("e Evaluate")
+            t.send("ecount\r")
+            t.expect("=> 2")
+            t.send("\x1b[24~")
+            t.expect("F1 Help")
+        t.send("\x11")
+        t.exited()
+    assert script.read_text() == source
+
+
+def external_shell_session(binary, directory, runtime, dap_shell):
+    script = directory / "shell.tee"
+    gate = directory / "finish-shell"
+    command = ("echo live-out; echo live-err >&2; i=0; "
+               "while [ ! -f finish-shell ] && [ $i -lt 150 ]; do sleep .05; i=$((i+1)); done; "
+               "printf tail")
+    script.write_text(f'x = 41\nr = SHELL({json.dumps(command)})\nreturn {{"value":x}}')
+    with Terminal(binary, directory, "--standard", "--runtime", runtime, script.name, columns=180) as t:
+        t.expect("F1 Help")
+        for debug in (False, True):
+            if debug:
+                t.send("\x1b[19;5~\x1b[A\r")  # recall --show-shell from the run
+                if not dap_shell:
+                    t.expect("does not advertise --show-shell")
+                    break
+                t.expect("line 1:1 (entry)")
+                t.send("c")
+            else:
+                t.send("\x1b[18;5~\t \r")  # Ctrl+F7, check --show-shell
+            # The command cannot finish until both streams reach Output.
+            t.expect("[stderr] live-out")
+            t.expect("[stderr] live-err")
+            gate.touch()
+            t.expect(("Debug" if debug else "Run") + " finished | Output")
+            t.expect("[stderr] tail")
+            if not debug:
+                t.expect('{"value":41}')  # keep a single JSON encoding on newer adapters
+            gate.unlink()
+            if dap_shell:
+                t.expect("e Evaluate")
+                t.send("ex + 1\r")
+                t.expect("=> 42")
+                t.send("\x1b")
+                t.expect("Esc Edit")
+        t.send("\x11")
+        t.exited()
+
+
 def external_runtime_session(binary, directory, runtime):
+    final_evaluate_session(binary, directory, "--runtime", runtime)
     import_session(binary, directory, "--runtime", runtime)
     project = directory / "source files"
     project.mkdir()
@@ -2183,12 +2289,19 @@ def external_runtime_session(binary, directory, runtime):
         t.send("\x0b")
         help_text = subprocess.check_output([runtime, "--help"], text=True)
         external_check = any(line.strip().startswith("--check ") for line in help_text.splitlines())
+        dap_shell = "--show-shell and --show-result apply" in help_text
         t.expect("Syntax OK (external runtime)" if external_check else "Syntax OK (bundled parser)")
         assert not marker.exists()
         t.send("\x1b[18~")
         t.expect("Run finished | Output")
         t.expect("external-42")
         assert marker.read_text() == "ran"
+        marker.unlink()
+        t.send("ex + 1\r")
+        t.expect("=> 43")
+        assert not marker.exists()  # evaluation must not repeat the script
+        t.send("\x1b")
+        t.expect("Esc Edit")
         t.send("\x1b[19~")
         t.expect("line 2:1 (entry)")
         t.send("\x1b[21~")  # step over the imported function
@@ -2259,13 +2372,18 @@ def external_runtime_session(binary, directory, runtime):
         t.expect('{"prop":"한 글","arg":"two words"}')
         t.send("\x1b[19;5~\x1b[A\r")
         t.expect("External debugger: turn off")
-        t.send(" \t \r")  # clear unsupported switches, preserve -p and script arguments
+        # The prompt focuses --result-only. Only older adapters also need --show-shell off.
+        t.send(" \r" if dap_shell else " \x1b[Z \r")
         t.expect("line 1:1 (entry)")
         t.send("c")
         t.expect("Debug finished | Output")
         t.expect("value- 한 글 two words")
+        if dap_shell:
+            t.expect("[stderr] shell-log")
         t.send("\x11")
         t.exited()
+
+    external_shell_session(binary, directory, runtime, dap_shell)
 
     if external_check:
         script.write_text("import missing as m\nreturn m::value()")
@@ -2307,6 +2425,7 @@ if __name__ == "__main__":
         vi_count_session(binary, Path(temp))
         vi_visual_session(binary, Path(temp))
         debug_session(binary, Path(temp))
+        final_evaluate_session(binary, Path(temp))
         import_session(binary, Path(temp))
         argument_history_sessions(binary, Path(temp))
         runtime_option_sessions(binary, Path(temp))
@@ -2330,4 +2449,4 @@ if __name__ == "__main__":
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 48 terminal sessions passed.")
+    print("All 49 terminal sessions passed.")

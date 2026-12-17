@@ -440,7 +440,7 @@ impl SourcePane {
             .syntax
             .as_ref()
             .filter(|_| colors)
-            .map_or(&[][..], |s| s.tokens.as_slice());
+            .map_or(&[][..], |s| s.tokens());
         let base_color = if colors && e.syntax.is_none() {
             Color::White
         } else {

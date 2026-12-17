@@ -525,10 +525,11 @@ impl Buffer {
         }
     }
 
-    pub fn comment_lines(&mut self, action: LineComment) {
+    pub fn comment_lines(&mut self, action: LineComment, prefix: &str) {
         // Comment edits rebase the two half-open selection boundaries.
         self.end_inclusive_selection(true);
         let rows = self.selected_rows();
+        let marker = prefix.trim_end();
         let body = |row| self.line(row).trim_start_matches([' ', '\t']);
         let remove = match action {
             LineComment::Add => false,
@@ -536,18 +537,19 @@ impl Buffer {
             LineComment::Toggle => rows
                 .clone()
                 .map(body)
-                .all(|s| s.is_empty() || s.starts_with("//")),
+                .all(|s| s.is_empty() || s.starts_with(marker)),
         };
-        let prefix = if remove { "" } else { "// " };
+        let prefix = if remove { "" } else { prefix };
         let mut edits = rows
             .filter_map(|row| {
                 let content = body(row);
-                if content.is_empty() || (action == LineComment::Add && content.starts_with("//")) {
+                if content.is_empty() || (action == LineComment::Add && content.starts_with(marker))
+                {
                     return None;
                 }
                 let removed = if remove {
-                    let rest = content.strip_prefix("//")?;
-                    2 + usize::from(rest.starts_with(' '))
+                    let rest = content.strip_prefix(marker)?;
+                    marker.len() + usize::from(rest.starts_with(' '))
                 } else {
                     0
                 };

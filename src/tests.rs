@@ -1099,6 +1099,8 @@ fn plain_text_skips_the_syntax_checker_formatter_and_completions() {
         Some("notes.txt"),
         Some("backup.tee.bak"),
         Some("a.jsonl"),
+        Some("task.sh"),
+        Some("task.csh.bak"),
     ] {
         let mut e = editor_for(name, "if true then\r\nPRI", Mode::Standard);
         assert!(e.syntax.is_none());
@@ -1121,6 +1123,100 @@ fn plain_text_skips_the_syntax_checker_formatter_and_completions() {
         key(&mut e, KeyCode::Enter);
         assert_eq!(e.buffer.text(), "if true then\r\n\r\nPRI ");
     }
+}
+
+#[test]
+fn tcsh_highlights_shell_words_and_expansions_without_losing_utf8_offsets() {
+    use Color::{Blue, Cyan, DarkGrey, Green, Magenta, Reset, Yellow};
+    let source = concat!(
+        "#!/usr/bin/tcsh\r\nif ( $#argv > 0 && $?HOME ) then\r\n",
+        "  setenv NAME \"한글 # ${HOME}/$argv[1]\" # 설명\n",
+        "  echo '$literal # text' \\# \"\\$escaped\" /bin/echo $1 $$ $*\nendif",
+    );
+    for name in ["task.TsH", "task.tcsh", "task.CSH"] {
+        let e = editor_for(Some(name), source, Mode::Standard);
+        let tokens = e.syntax.as_ref().unwrap().tokens();
+        let mut end = 0;
+        let mut colors = Vec::new();
+        for token in tokens {
+            assert_eq!(token.piece.start, end);
+            end = token.piece.end;
+            assert!(end > token.piece.start);
+            colors.push((token.piece.text(source), token.color));
+        }
+        assert_eq!(end, source.len());
+        for expected in [
+            ("#!/usr/bin/tcsh", DarkGrey),
+            ("if", Magenta),
+            ("$#argv", Blue),
+            ("0", Yellow),
+            ("$?HOME", Blue),
+            ("then", Magenta),
+            ("setenv", Cyan),
+            ("\"한글 # ", Green),
+            ("${HOME}", Blue),
+            ("$argv", Blue),
+            ("# 설명", DarkGrey),
+            ("echo", Cyan),
+            ("'$literal # text'", Green),
+            ("\\#", Reset),
+            ("\"\\$escaped\"", Green),
+            ("/bin/echo", Reset),
+            ("$1", Blue),
+            ("$$", Blue),
+            ("$*", Blue),
+            ("endif", Magenta),
+        ] {
+            assert!(colors.contains(&expected), "{name}: missing {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn tcsh_edits_recover_from_open_quotes_and_skip_brackets_in_strings_and_comments() {
+    let mut e = editor_for(Some("task.tsh"), "", Mode::Standard);
+    let text = "echo \"$name\nforeach x ( ')' \\) # )\n)";
+    paste(&mut e, text);
+    let tokens = e.syntax.as_ref().unwrap().tokens();
+    assert!(tokens
+        .iter()
+        .any(|t| t.piece.text(text) == "foreach" && t.color == Color::Magenta));
+    e.buffer.go(text.find('(').unwrap(), false);
+    assert_eq!(
+        matching_bracket(&e.buffer, e.syntax.as_ref()),
+        Some(text.len() - 1)
+    );
+    ctrl(&mut e, 'a');
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.text(), format!("# {}", text.replace('\n', "\n# ")));
+    assert_eq!(
+        e.syntax.as_ref().unwrap().tokens()[0].color,
+        Color::DarkGrey
+    );
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.text(), text);
+}
+
+#[test]
+fn tcsh_save_as_switches_highlighting_and_disables_propertee_tools() {
+    let dir = Scratch::new();
+    let mut e = editor_for(Some("script.tee"), "PRI", Mode::Standard);
+    key(&mut e, KeyCode::F(6));
+    prompt_value(&mut e, &dir.path("script.tcsh"));
+    ctrl(&mut e, 'k');
+    assert_eq!(e.message, "Syntax checking is off for tcsh");
+    key(&mut e, KeyCode::F(4));
+    assert_eq!(e.message, "Formatting is off for tcsh");
+    assert_eq!(e.buffer.revision, 0);
+    key(&mut e, KeyCode::End);
+    key(&mut e, KeyCode::Tab);
+    assert!(e.completion.is_none());
+    assert_eq!(e.buffer.text(), "PRI ");
+    typed(&mut e, "SUBSTRING(");
+    assert!(e.signature.is_none());
+    key(&mut e, KeyCode::F(6));
+    prompt_value(&mut e, &dir.path("again.tee"));
+    assert!(e.propertee().is_some());
 }
 
 #[test]
@@ -3912,6 +4008,13 @@ fn wheel_scrolls_paused_variables_from_the_top() {
         assert_eq!(e.buffer.cursor(), cursor);
     }
 
+    typed(&mut e, "ev1");
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 59, 3), size);
+    assert_eq!(e.visible_execution().unwrap().variables_scroll, 6);
+    view.handle(&mut e, mouse(MouseEventKind::ScrollUp, 59, 3), size);
+    assert!(matches!(&e.panel, Panel::Prompt(_, input) if input.value == "v1"));
+    key(&mut e, KeyCode::Esc);
+
     // Holding the pointer beyond Variables scrolls this pane even over Output.
     let lines = e.execution.as_ref().unwrap().variables().to_vec();
     let x = size.0 - e.variables_width(usize::from(size.0)) as u16;
@@ -4023,6 +4126,163 @@ fn debugger_steps_into_over_and_out_with_live_breakpoints_and_scopes() {
     let run = wait_execution(&mut e, |r| !r.active());
     assert!(matches!(run.state, State::Finished));
     assert!(run.output.iter().any(|s| s == "8"));
+}
+
+#[test]
+fn finished_runs_retain_globals_without_replaying_the_script_or_polling_while_idle() {
+    for key_number in [7, 8] {
+        let mut e = editor("x = 15\nPRINT(\"once\")\nresult = x * 2", Mode::Standard);
+        key(&mut e, KeyCode::F(key_number));
+        if key_number == 8 {
+            wait_execution(&mut e, |run| matches!(run.state, State::Paused(_)));
+            typed(&mut e, "c");
+        }
+        let run = wait_execution(&mut e, |run| !run.active());
+        assert!(run.can_evaluate());
+        assert!(e.poll_interval().is_none());
+        key(&mut e, KeyCode::Tab);
+        let run = wait_execution(&mut e, |run| !run.needs_poll());
+        assert!(run.variables().iter().any(|v| v.trim() == "result = 30"));
+        assert!(e.variables_width(90) > 0);
+        key(&mut e, KeyCode::Tab);
+        assert_eq!(e.variables_width(90), 0);
+        typed(&mut e, "e");
+        for (input, expected) in [
+            ("x + )", "Eval error:"),
+            ("x = 3", "=> OK"),
+            ("x + result", "=> 33"),
+        ] {
+            paste(&mut e, input);
+            key(&mut e, KeyCode::Enter);
+            assert!(e.poll_interval().is_some());
+            let run = wait_execution(&mut e, |r| !r.needs_poll());
+            assert!(matches!(run.state, State::Finished));
+            assert!(
+                run.output.back().unwrap().starts_with(expected),
+                "{:?}",
+                run.output
+            );
+            assert_eq!(run.output.iter().filter(|s| *s == "once").count(), 1);
+        }
+        assert!(e.poll_interval().is_none());
+        key(&mut e, KeyCode::F(12));
+        assert!(e.current_execution().is_none());
+        assert!(matches!(e.panel, Panel::Editing));
+    }
+}
+
+#[test]
+fn failed_and_stopped_scripts_do_not_expose_a_previous_sessions_variables() {
+    let mut e = editor("x = 123", Mode::Standard);
+    key(&mut e, KeyCode::F(7));
+    assert!(wait_execution(&mut e, |run| !run.active()).can_evaluate());
+    key(&mut e, KeyCode::Esc);
+    ctrl(&mut e, 'a');
+    paste(&mut e, "FAIL(\"stop\")");
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |run| !run.active());
+    assert!(matches!(run.state, State::Failed(_)) && !run.can_evaluate());
+    typed(&mut e, "e");
+    assert!(matches!(e.panel, Panel::Editing));
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |run| matches!(run.state, State::Paused(_)));
+    key(&mut e, KeyCode::F(12));
+    let run = wait_execution(&mut e, |run| !run.active());
+    assert!(matches!(run.state, State::Stopped) && !run.can_evaluate());
+}
+
+#[test]
+fn evaluate_at_a_breakpoint_uses_live_scope_and_keeps_debug_controls_out_of_input() {
+    let source = "x=3\nfunction twice(n) do\n    return n*2\nend\nPRINT(twice(4))";
+    let mut e = editor(source, Mode::ViNormal);
+    e.buffer.breakpoints.insert(3);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "c");
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "e::x + n");
+    let mut view = View::default();
+    let screen = rendered(&mut view, &mut e, (96, 24), true).contents();
+    for expected in [
+        "Evaluate: ::x + n",
+        "line 3:5 (breakpoint)",
+        "Variables",
+        "n = 4",
+    ] {
+        assert!(screen.contains(expected), "{screen}");
+    }
+    key(&mut e, KeyCode::Enter);
+    let run = wait_execution(&mut e, |r| !r.evaluating);
+    assert_eq!(run.output[0], "> ::x + n");
+    assert_eq!(run.output[1], "=> 7");
+    typed(&mut e, "x + n");
+    key(&mut e, KeyCode::Enter);
+    let run = wait_execution(&mut e, |r| !r.evaluating);
+    assert!(run.output.back().unwrap().starts_with("Eval error:"));
+
+    paste(&mut e, "n = 8");
+    key(&mut e, KeyCode::Up);
+    key(&mut e, KeyCode::Up);
+    assert!(matches!(&e.panel, Panel::Prompt(_, input) if input.value == "::x + n"));
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::Down);
+    key(&mut e, KeyCode::Enter);
+    let run = wait_execution(&mut e, |r| !r.evaluating);
+    assert!(run.variables().iter().any(|line| line.trim() == "n = 8"));
+    assert!(matches!(&run.state, State::Paused(p) if p.reason == "breakpoint" && p.at.line == 3));
+    typed(&mut e, "n = 100");
+    key(&mut e, KeyCode::Esc);
+    assert!(matches!(e.panel, Panel::Editing));
+    assert_eq!(e.buffer.text(), source);
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Finished));
+    assert!(run.output.iter().any(|s| s == "16"));
+}
+
+#[test]
+fn evaluate_can_be_stopped_while_the_debugger_is_busy() {
+    let mut e = editor("PRINT(123)", Mode::Standard);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "e");
+    paste(&mut e, r#"PRINT("evaluating"); SLEEP(60000)"#);
+    key(&mut e, KeyCode::Enter);
+    wait_execution(&mut e, |r| r.output.iter().any(|s| s == "evaluating"));
+    key(&mut e, KeyCode::F(12));
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Stopped));
+    assert!(!run.output.iter().any(|s| s == "123"));
+    assert!(matches!(e.panel, Panel::Editing));
+}
+
+#[test]
+fn evaluate_leaves_a_stopped_worker_and_follows_the_next_break() {
+    let source =
+        "function work() do\n    debug\nend\nmulti jobs do\n    thread w: work()\nend\ndebug";
+    let mut e = editor(source, Mode::Standard);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    typed(&mut e, "c");
+    wait_execution(
+        &mut e,
+        |r| matches!(&r.state, State::Paused(p) if p.thread == "work"),
+    );
+    typed(&mut e, "e");
+    paste(&mut e, r#"STOP_THREAD("w"); SLEEP(1)"#);
+    key(&mut e, KeyCode::Enter);
+    let run = wait_execution(
+        &mut e,
+        |r| matches!(&r.state, State::Paused(p) if p.at.line == 7),
+    );
+    assert!(!run.evaluating);
+    assert!(matches!(e.panel, Panel::Editing));
+    assert_eq!(e.buffer.row(), 6);
+    typed(&mut e, "c");
+    assert!(matches!(
+        wait_execution(&mut e, |r| !r.active()).state,
+        State::Finished
+    ));
 }
 
 #[test]

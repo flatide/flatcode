@@ -262,18 +262,9 @@ impl Editor {
 
     pub(super) fn submit_arguments(&mut self, mut prompt: ArgumentPrompt) {
         let saved = prompt.values.saved();
-        if self.runtime.is_some()
-            && prompt.kind == Kind::Debug
-            && (saved.show_shell || saved.result_only)
-        {
-            self.message =
-                "External debugger: turn off --show-shell and --result-only, or run with Ctrl+F7"
-                    .into();
-            prompt.field = if saved.show_shell {
-                ArgumentField::ShowShell
-            } else {
-                ArgumentField::ResultOnly
-            };
+        if self.runtime.is_some() && prompt.kind == Kind::Debug && saved.result_only {
+            self.message = "External debugger: turn off --result-only, or run with Ctrl+F7".into();
+            prompt.field = ArgumentField::ResultOnly;
             self.panel = Panel::Arguments(prompt);
             return;
         }

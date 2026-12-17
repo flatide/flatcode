@@ -1,6 +1,6 @@
 //! ProperTee's stdio Debug Adapter Protocol client.
 use super::external::Output;
-use super::{clipped, Control, DebugCommand, Location, Notice, Pause, Request};
+use super::{clipped, Control, DebugCommand, Kind, Location, Notice, Pause, Request};
 use propertee_cli::dap_wire::{as_list, as_map, encode_frame, int_or_zero, obj, FrameReader};
 use propertee_core::value::{Obj, Value};
 use std::collections::{BTreeSet, VecDeque};
@@ -20,6 +20,12 @@ struct Client<'a> {
     pending: VecDeque<Obj>,
     sequence: i32,
     output: &'a Output<'a>,
+}
+
+struct PausedFrame {
+    id: i32,
+    stack: Vec<String>,
+    finished: bool,
 }
 
 impl Client<'_> {
@@ -44,7 +50,7 @@ impl Client<'_> {
 
     // Events may arrive before the response to any request. Stream output immediately
     // and preserve the order of stop and exit events for the main session loop.
-    fn request(&mut self, command: &str, args: Obj) -> io::Result<Obj> {
+    fn exchange(&mut self, command: &str, args: Obj) -> io::Result<Obj> {
         self.send(command, args)?;
         loop {
             let frame = self
@@ -55,11 +61,15 @@ impl Client<'_> {
                 "event" if string(&frame, "event") == "output" => self.output_event(&frame)?,
                 "event" => self.pending.push_back(frame),
                 "response" if int_or_zero(frame.get("request_seq")) == self.sequence => {
-                    return Ok(as_map(frame.get("body")));
+                    return Ok(frame);
                 }
                 _ => {}
             }
         }
+    }
+
+    fn request(&mut self, command: &str, args: Obj) -> io::Result<Obj> {
+        Ok(as_map(self.exchange(command, args)?.get("body")))
     }
 
     fn breakpoints(&mut self, source: Option<&str>, lines: &BTreeSet<u32>) -> io::Result<()> {
@@ -80,7 +90,72 @@ impl Client<'_> {
         Ok(())
     }
 
-    fn pause(&mut self, thread_id: i32, body: &Obj, first: bool) -> io::Result<()> {
+    fn expression(
+        &mut self,
+        frame: &PausedFrame,
+        source: String,
+    ) -> io::Result<Result<String, String>> {
+        let response = self.exchange(
+            "evaluate",
+            obj([
+                ("frameId", frame.id.into()),
+                ("context", "repl".into()),
+                ("expression", source.into()),
+            ]),
+        )?;
+        let result = if response.get("success").and_then(Value::as_bool) == Some(false) {
+            Err(string(&response, "message").to_owned())
+        } else {
+            Ok(string(&as_map(response.get("body")), "result").to_owned())
+        };
+        Ok(result)
+    }
+
+    fn evaluate(&mut self, frame: &PausedFrame, source: String) -> io::Result<()> {
+        let result = self.expression(frame, source)?;
+        let inspector = self.inspector(frame)?;
+        self.output
+            .events
+            .send(Notice::Evaluated(result, inspector.into()))
+            .map_err(|_| io::Error::other("debug session closed"))
+    }
+
+    fn inspector(&mut self, frame: &PausedFrame) -> io::Result<Vec<String>> {
+        let scopes = self.request("scopes", obj([("frameId", frame.id.into())]))?;
+        let mut inspector = Vec::new();
+        for scope in as_list(scopes.get("scopes")) {
+            let scope = as_map(Some(&scope));
+            if frame.finished && string(&scope, "name") == "Locals" {
+                continue;
+            }
+            let reference = int_or_zero(scope.get("variablesReference"));
+            let variables =
+                self.request("variables", obj([("variablesReference", reference.into())]))?;
+            let mut vars = as_list(variables.get("variables"));
+            if let Some(plan) = self.output.final_frame.filter(|_| frame.finished) {
+                vars.retain(|var| string(&as_map(Some(var)), "name") != plan.scratch);
+            }
+            inspector.push(format!("{} ({})", string(&scope, "name"), vars.len()));
+            for var in vars {
+                let var = as_map(Some(&var));
+                inspector.push(clipped(&format!(
+                    "  {} = {}",
+                    string(&var, "name"),
+                    string(&var, "value")
+                )));
+            }
+        }
+        inspector.extend_from_slice(&frame.stack);
+        Ok(inspector)
+    }
+
+    fn pause(
+        &mut self,
+        thread_id: i32,
+        body: &Obj,
+        first: bool,
+        request: &Request,
+    ) -> io::Result<Option<PausedFrame>> {
         let stack = self.request("stackTrace", obj([("threadId", thread_id.into())]))?;
         let frames = as_list(stack.get("stackFrames"));
         let top = as_map(frames.first());
@@ -100,32 +175,53 @@ impl Client<'_> {
             .ok_or_else(|| io::Error::other("debug adapter returned no source location"))
         };
         let at = location(&top)?;
-        let scopes = self.request(
-            "scopes",
-            obj([("frameId", int_or_zero(top.get("id")).into())]),
-        )?;
-        let mut inspector = Vec::new();
-        for scope in as_list(scopes.get("scopes")) {
-            let scope = as_map(Some(&scope));
-            let reference = int_or_zero(scope.get("variablesReference"));
-            let variables =
-                self.request("variables", obj([("variablesReference", reference.into())]))?;
-            let vars = as_list(variables.get("variables"));
-            inspector.push(format!("{} ({})", string(&scope, "name"), vars.len()));
-            for var in vars {
-                let var = as_map(Some(&var));
-                inspector.push(clipped(&format!(
-                    "  {} = {}",
-                    string(&var, "name"),
-                    string(&var, "value")
-                )));
+        let id = int_or_zero(top.get("id"));
+        if let Some(plan) = self
+            .output
+            .final_frame
+            .filter(|plan| at.source == self.output.entry && plan.contains(at.line, at.column))
+        {
+            let frame = PausedFrame {
+                id,
+                stack: Vec::new(),
+                finished: true,
+            };
+            if plan.show_result {
+                let implicit = plan.fallthrough(at.line);
+                let name = if implicit { "result" } else { &plan.scratch };
+                // We are holding the frame before exit, so the adapter has not
+                // emitted its final line yet. New adapters already return JSON
+                // for evaluate. Applying JSON_FORMAT again would quote it twice.
+                let expression = if self.output.dap_show_result {
+                    name.to_owned()
+                } else {
+                    format!("JSON_FORMAT({name})")
+                };
+                let json = match self.expression(&frame, expression)? {
+                    Ok(json) => json,
+                    Err(e) if implicit && e.contains("Variable 'result' is not defined") => {
+                        "{}".into()
+                    }
+                    Err(e) => return Err(io::Error::other(e)),
+                };
+                self.output.line(&json, false)?;
             }
+            self.output
+                .events
+                .send(Notice::Ready)
+                .map_err(|_| io::Error::other("debug session closed"))?;
+            return Ok(Some(frame));
         }
-        inspector.push("Call stack".into());
+        if request.kind == Kind::Run {
+            // Ordinary runs ignore user debug statements, including in imports.
+            self.request("continue", obj([("threadId", thread_id.into())]))?;
+            return Ok(None);
+        }
+        let mut stack = vec!["Call stack".into()];
         for frame in frames {
             let frame = as_map(Some(&frame));
             let loc = location(&frame)?;
-            inspector.push(format!(
+            stack.push(format!(
                 "  {}  {}:{}:{}",
                 string(&frame, "name"),
                 loc.source,
@@ -145,7 +241,20 @@ impl Client<'_> {
             "step" => "step",
             _ => "breakpoint",
         };
-        inspector.push(clipped(string(body, "description")));
+        // Show original source, never the private return assignment.
+        let description = string(body, "description");
+        let original = self
+            .output
+            .final_frame
+            .filter(|plan| at.source == self.output.entry && description.contains(&plan.scratch))
+            .and_then(|_| request.text.lines().nth(at.line as usize - 1));
+        stack.push(clipped(original.map(str::trim).unwrap_or(description)));
+        let frame = PausedFrame {
+            id,
+            stack,
+            finished: false,
+        };
+        let inspector = self.inspector(&frame)?;
         self.output
             .events
             .send(Notice::Pause(Pause {
@@ -154,7 +263,8 @@ impl Client<'_> {
                 reason,
                 inspector: inspector.into(),
             }))
-            .map_err(|_| io::Error::other("debug session closed"))
+            .map_err(|_| io::Error::other("debug session closed"))?;
+        Ok(Some(frame))
     }
 
     fn session(&mut self, request: &Request, commands: Receiver<Control>) -> io::Result<i32> {
@@ -166,6 +276,7 @@ impl Client<'_> {
                 ("columnsStartAt1", true.into()),
             ]),
         )?;
+        let debug = request.kind == Kind::Debug;
         let root = request
             .root
             .to_str()
@@ -188,34 +299,39 @@ impl Client<'_> {
                         .into(),
                 ),
                 ("props", request.options.props.clone().into()),
-                ("stopOnEntry", true.into()),
+                ("stopOnEntry", debug.into()),
             ]),
         )?;
         // ProperTee 0.5.1 ignores stopOnEntry. Temporary breakpoints find the first
         // executable line even when a newer runtime accepts syntax unknown to the editor.
         let mut entry_breaks = request.breaks.get(&None).cloned().unwrap_or_default();
-        for (source, lines) in &request.breaks {
-            if source.is_some() {
-                self.breakpoints(source.as_deref(), lines)?;
+        if debug {
+            for (source, lines) in &request.breaks {
+                if source.is_some() {
+                    self.breakpoints(source.as_deref(), lines)?;
+                }
             }
+            let entry_points = request
+                .text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| !line.trim().is_empty())
+                .map(|(i, _)| (i + 1) as u32)
+                .collect();
+            self.breakpoints(None, &entry_points)?;
         }
-        let entry_points = request
-            .text
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-            .map(|(i, _)| (i + 1) as u32)
-            .collect();
-        self.breakpoints(None, &entry_points)?;
         self.request("configurationDone", Obj::new())?;
-        let mut first = true;
+        let mut first = debug;
         let mut thread_id = 0;
+        let mut paused = None;
         let mut exit_code = 0;
         loop {
             while let Ok(control) = commands.try_recv() {
                 match control {
+                    Control::Inspect => {} // Only sent after the final stop.
                     Control::Resume(DebugCommand::Quit) => return Ok(0),
                     Control::Resume(cmd) => {
+                        paused = None;
                         let name = match cmd {
                             DebugCommand::Continue => "continue",
                             DebugCommand::StepInto => "stepIn",
@@ -224,6 +340,11 @@ impl Client<'_> {
                             DebugCommand::Quit => unreachable!(),
                         };
                         self.request(name, obj([("threadId", thread_id.into())]))?;
+                    }
+                    Control::Evaluate(source) => {
+                        if let Some(frame) = &paused {
+                            self.evaluate(frame, source)?;
+                        }
                     }
                     Control::Breakpoints(source, lines) => {
                         if source.is_some() || !first {
@@ -252,8 +373,26 @@ impl Client<'_> {
                     }
                     let body = as_map(frame.get("body"));
                     thread_id = int_or_zero(body.get("threadId"));
-                    self.pause(thread_id, &body, first)?;
+                    paused = self.pause(thread_id, &body, first, request)?;
                     first = false;
+                    if let Some(frame) = paused.as_ref().filter(|frame| frame.finished) {
+                        // No more stepping. Sleep until Evaluate, a rerun or close.
+                        while let Ok(control) = commands.recv() {
+                            match control {
+                                Control::Inspect => {
+                                    let vars = self.inspector(frame)?;
+                                    self.output
+                                        .events
+                                        .send(Notice::Inspected(vars.into()))
+                                        .map_err(|_| io::Error::other("debug session closed"))?;
+                                }
+                                Control::Evaluate(source) => self.evaluate(frame, source)?,
+                                Control::Resume(_) => break,
+                                Control::Breakpoints(..) => {}
+                            }
+                        }
+                        return Ok(0);
+                    }
                 }
                 "exited" => exit_code = int_or_zero(as_map(frame.get("body")).get("exitCode")),
                 "terminated" => return Ok(exit_code),
@@ -279,6 +418,8 @@ pub(super) fn debug(
                 let frame = match reader.read_message() {
                     Ok(Some(frame))
                         if string(&frame, "type") == "response"
+                            // An invalid expression is a normal reply to the REPL.
+                            && string(&frame, "command") != "evaluate"
                             && frame.get("success").and_then(Value::as_bool) == Some(false) =>
                     {
                         Err(io::Error::other(format!(

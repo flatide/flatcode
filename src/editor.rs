@@ -2,7 +2,7 @@ use crate::buffer::{Buffer, LineComment, Side, TAB_STOP};
 use crate::diff::Diff;
 use crate::execution::{DebugPane, Execution, Kind, Location, SourceBreakpoints, State};
 use crate::file::{path_key, ScriptFile};
-use crate::language::{self, Completion, Signature, Syntax};
+use crate::language::{self, Completion, Highlighting, Signature, Syntax};
 use crate::runtime::{CheckResult, SyntaxCheck};
 use crate::shell::{self, Shell, ShellPane};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -64,6 +64,7 @@ pub enum Action {
 pub enum PromptKind {
     SaveAs(Option<Action>),
     Find { forward: bool },
+    Evaluate(EvalRecall),
     ReplaceFind,
     ReplaceWith(String),
     Command,
@@ -75,10 +76,36 @@ impl PromptKind {
             PromptKind::SaveAs(_) => "Save as: ",
             PromptKind::Find { forward: true } => "Find: ",
             PromptKind::Find { forward: false } => "Find backward: ",
+            PromptKind::Evaluate(_) => "Evaluate: ",
             PromptKind::ReplaceFind => "Replace all - find: ",
             PromptKind::ReplaceWith(_) => "Replace all - with: ",
             PromptKind::Command => ":",
         }
+    }
+}
+
+#[derive(Default)]
+pub struct EvalRecall {
+    offset: usize, // zero is the draft, one is the newest expression
+    draft: Input,
+}
+
+impl EvalRecall {
+    fn navigate(&mut self, key: KeyCode, history: &[String], input: &mut Input) {
+        let next = match key {
+            KeyCode::Up if self.offset < history.len() => self.offset + 1,
+            KeyCode::Down if self.offset > 0 => self.offset - 1,
+            _ => return,
+        };
+        if self.offset == 0 {
+            self.draft = mem::take(input);
+        }
+        self.offset = next;
+        *input = if next == 0 {
+            mem::take(&mut self.draft)
+        } else {
+            Input::from(history[history.len() - next].clone())
+        };
     }
 }
 
@@ -159,7 +186,7 @@ pub struct Document {
     mirror_divider: Option<(usize, usize)>,
     pub buffer: Buffer,
     pub file: ScriptFile,
-    pub syntax: Option<Syntax>,
+    pub syntax: Option<Highlighting>,
     pub mode: Mode,
     pub panel: Panel,
     pub execution: Option<Box<Execution>>,
@@ -274,7 +301,7 @@ impl Document {
         }
         Self {
             mirror_divider: None,
-            syntax: file.supports_syntax().then(|| Syntax::new(buffer.text())),
+            syntax: Highlighting::for_file(&file, buffer.text()),
             buffer,
             file,
             mode,
@@ -293,13 +320,22 @@ impl Document {
         }
     }
 
+    pub fn propertee(&self) -> Option<&Syntax> {
+        match &self.syntax {
+            Some(Highlighting::ProperTee(syntax)) => Some(syntax),
+            _ => None,
+        }
+    }
+
     pub fn dirty(&self) -> bool {
         self.file.dirty(self.buffer.text())
     }
 
     fn shows_execution(&self, run: &Execution) -> bool {
-        matches!(self.panel, Panel::Editing)
-            || !run.active() && matches!(self.panel, Panel::Prompt(..) | Panel::Confirm(_))
+        matches!(
+            self.panel,
+            Panel::Editing | Panel::Prompt(PromptKind::Evaluate(_), _)
+        ) || !run.active() && matches!(self.panel, Panel::Prompt(..) | Panel::Confirm(_))
     }
 
     pub fn execution_for_source(&self) -> Option<&Execution> {
@@ -357,6 +393,10 @@ impl Document {
         self.panel = Panel::Prompt(kind, Input::from(value));
     }
 
+    fn prompt_evaluate(&mut self) {
+        self.prompt(PromptKind::Evaluate(EvalRecall::default()), String::new());
+    }
+
     fn browse(&mut self, purpose: BrowserPurpose) {
         self.reset_pending_input();
         self.panel = Panel::Browser(FileBrowser::new(self.file.path.as_deref(), purpose));
@@ -403,9 +443,27 @@ impl Document {
         }
     }
 
+    fn require_propertee(&mut self, feature: &str) -> bool {
+        let kind = match &self.syntax {
+            Some(Highlighting::ProperTee(_)) => return true,
+            Some(Highlighting::Tcsh(_)) => "tcsh",
+            None => "plain text",
+        };
+        self.message = format!("{feature} is off for {kind}");
+        false
+    }
+
+    fn comment_lines(&mut self, action: LineComment) {
+        let prefix = if matches!(self.syntax, Some(Highlighting::Tcsh(_))) {
+            "# "
+        } else {
+            "// "
+        };
+        self.buffer.comment_lines(action, prefix);
+    }
+
     fn format(&mut self) {
-        if self.syntax.is_none() {
-            self.message = "Formatting is off for plain text".into();
+        if !self.require_propertee("Formatting") {
             return;
         }
         let result = if self.file.has_extension("json") {
@@ -422,8 +480,7 @@ impl Document {
 
     fn check_syntax_with(&mut self, runtime: Option<&Path>) {
         self.syntax_check = None;
-        if self.syntax.is_none() {
-            self.message = "Syntax checking is off for plain text".into();
+        if !self.require_propertee("Syntax checking") {
             return;
         }
         if let (Some(runtime), Some(path)) = (runtime, self.file.path.as_deref()) {
@@ -481,7 +538,7 @@ impl Document {
     }
 
     fn insert_newline(&mut self) {
-        if self.syntax.is_some() {
+        if self.propertee().is_some() {
             language::insert_newline(&mut self.buffer);
         } else {
             let newline = self.buffer.newline().to_owned();
@@ -499,7 +556,7 @@ impl Document {
         // Trigger on the opening parenthesis and restore the outer call on ')'.
         // Merely browsing a file should not open popups.
         if previous.is_some() || edited && source[..cursor].ends_with(['(', ')']) {
-            self.signature = self.syntax.as_ref().and_then(|syntax| {
+            self.signature = self.propertee().and_then(|syntax| {
                 syntax.signature(source, cursor, self.file.path.as_deref(), previous)
             });
         }
@@ -512,7 +569,7 @@ impl Document {
             }
             return;
         }
-        if let Some(c) = self.syntax.as_ref().and_then(|syntax| {
+        if let Some(c) = self.propertee().and_then(|syntax| {
             syntax.complete(
                 self.buffer.text(),
                 self.buffer.cursor(),
@@ -636,7 +693,7 @@ impl Editor {
         self.reset_pending_input();
         self.found = None;
         // Finish cancelling the old worker before the new script can produce side effects.
-        self.execution.take_if(|r| r.active());
+        self.execution.take_if(|r| r.active() || r.can_evaluate());
         match Execution::start(
             kind,
             self.buffer.text(),
@@ -734,6 +791,12 @@ impl Editor {
                 self.launch(Kind::Debug, Options::default())
             }
             KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
+            KeyCode::Char('e') if run.can_evaluate() => {
+                if !run.active() {
+                    run.show_variables();
+                }
+                self.prompt_evaluate();
+            }
             KeyCode::F(10) | KeyCode::Char('n') => run.resume(DebugCommand::StepOver),
             KeyCode::F(11) if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 run.resume(DebugCommand::StepOut)
@@ -741,12 +804,10 @@ impl Editor {
             KeyCode::Char('o') => run.resume(DebugCommand::StepOut),
             KeyCode::F(11) | KeyCode::Char('s') => run.resume(DebugCommand::StepInto),
             KeyCode::F(9) | KeyCode::Char('b') => self.breakpoint(),
-            KeyCode::Tab | KeyCode::BackTab if matches!(run.state, State::Paused(_)) => {
-                run.pane = match run.pane {
-                    DebugPane::Variables => DebugPane::Output,
-                    DebugPane::Output => DebugPane::Variables,
-                };
-            }
+            KeyCode::Tab | KeyCode::BackTab if run.can_evaluate() => match run.pane {
+                DebugPane::Variables => run.pane = DebugPane::Output,
+                DebugPane::Output => run.show_variables(),
+            },
             KeyCode::Up | KeyCode::Char('k') => self.buffer.vertical(-1, false),
             KeyCode::Down | KeyCode::Char('j') => self.buffer.vertical(1, false),
             KeyCode::PageUp => run.scroll_rows(run.pane, -(page as isize), page),
@@ -1108,9 +1169,10 @@ impl Editor {
 
     pub fn variables_width(&self, width: usize) -> usize {
         if width < 3
-            || !self
-                .visible_execution()
-                .is_some_and(|run| run.kind == Kind::Debug && run.active())
+            || !self.visible_execution().is_some_and(|run| {
+                (run.kind == Kind::Debug && run.active())
+                    || (run.focused && run.can_evaluate() && run.pane == DebugPane::Variables)
+            })
         {
             return 0;
         }
@@ -1267,9 +1329,9 @@ impl Editor {
         let result = self.check_save_path(&path).and_then(|()| {
             let doc = &mut self.tabs[self.active];
             doc.file.save(path.clone(), doc.buffer.text())?;
-            let enabled = doc.file.supports_syntax();
-            if enabled != doc.syntax.is_some() {
-                doc.syntax = enabled.then(|| Syntax::new(doc.buffer.text()));
+            if previous_path.as_deref().and_then(Path::extension) != path.extension() {
+                doc.syntax = Highlighting::for_file(&doc.file, doc.buffer.text());
+                doc.syntax_check = None;
                 doc.completion = None;
                 doc.signature = None;
             }
@@ -1295,7 +1357,7 @@ impl Editor {
     pub fn poll_interval(&self) -> Option<Duration> {
         let mut runs = self.tabs.iter().filter_map(|doc| doc.execution.as_deref());
         if self.shell.is_some()
-            || runs.clone().any(Execution::active)
+            || runs.clone().any(Execution::needs_poll)
             || self.tabs.iter().any(|doc| doc.syntax_check.is_some())
         {
             Some(Duration::from_millis(30))
@@ -1375,6 +1437,7 @@ impl Editor {
                 continue;
             };
             let was_positioned = run.location().is_some();
+            let was_active = run.active();
             if run.poll() {
                 if !was_positioned {
                     if let Some(at) = run.entry_location() {
@@ -1382,6 +1445,7 @@ impl Editor {
                     }
                 }
                 if run.kind == Kind::Debug
+                    && was_active
                     && (!run.active() || !was_positioned && matches!(run.state, State::Paused(_)))
                 {
                     stops.push(index);
@@ -1393,6 +1457,13 @@ impl Editor {
                 redraw |= index == owner && self.diff.is_none();
             }
         }
+        if matches!(self.panel, Panel::Prompt(PromptKind::Evaluate(_), _))
+            && !self
+                .current_execution()
+                .is_some_and(Execution::can_evaluate)
+        {
+            self.panel = Panel::Editing;
+        }
         for index in stops {
             self.follow_debug_stop(index);
         }
@@ -1401,6 +1472,15 @@ impl Editor {
 
     fn submit(&mut self, kind: PromptKind, input: Input) {
         match kind {
+            PromptKind::Evaluate(_) => {
+                if let Some(run) = self.current_execution_mut() {
+                    if run.evaluate(&input.value) {
+                        self.prompt_evaluate();
+                    } else {
+                        self.panel = Panel::Prompt(kind, input);
+                    }
+                }
+            }
             PromptKind::Find { forward } => {
                 if !input.value.is_empty() {
                     self.search = input.value
@@ -1489,8 +1569,8 @@ impl Editor {
             }
             ("format", "") => self.format(),
             ("check", "") => self.check_syntax(),
-            ("comment", "") => self.buffer.comment_lines(LineComment::Add),
-            ("uncomment", "") => self.buffer.comment_lines(LineComment::Remove),
+            ("comment", "") => self.comment_lines(LineComment::Add),
+            ("uncomment", "") => self.comment_lines(LineComment::Remove),
             ("terminal", "") => self.toggle_shell(),
             ("run", "") => self.launch(Kind::Run, Options::default()),
             ("debug", "") => self.launch(Kind::Debug, Options::default()),
@@ -1706,7 +1786,18 @@ impl Editor {
                 }
                 return;
             }
-            Panel::Prompt(kind, mut input) => {
+            Panel::Prompt(mut kind, mut input) => {
+                if let PromptKind::Evaluate(recall) = &mut kind {
+                    self.message.clear();
+                    let Some(run) = self.current_execution_mut() else {
+                        return;
+                    };
+                    if k.code == KeyCode::F(12) {
+                        self.execution_key(k, page);
+                        return;
+                    }
+                    recall.navigate(k.code, &run.eval_history, &mut input);
+                }
                 match k.code {
                     KeyCode::Esc => {}
                     KeyCode::Enter => self.submit(kind, input),
@@ -1788,7 +1879,7 @@ impl Editor {
                 }
                 KeyCode::Char('k') => self.check_syntax(),
                 // Legacy terminals send Ctrl+/ as 0x1f, which crossterm decodes as Ctrl+7.
-                KeyCode::Char('/' | '_' | '7') => doc.buffer.comment_lines(LineComment::Toggle),
+                KeyCode::Char('/' | '_' | '7') => doc.comment_lines(LineComment::Toggle),
                 KeyCode::Char('h') => self.prompt(PromptKind::ReplaceFind, String::new()),
                 KeyCode::Char('z') => doc.buffer.undo(1),
                 KeyCode::Char('y' | 'r') => doc.buffer.redo(1),

@@ -1,6 +1,7 @@
 //! Run the current buffer in an isolated runtime process; only stdin/stdout carry DAP.
+use super::final_frame::FinalFrame;
 use super::{dap, AbortHandle, Control, Kind, Location, Notice, Request, State, LINE_BYTES};
-use crate::runtime::{diagnostic_location, supports_show_result, Temporary};
+use crate::runtime::{diagnostic_location, runtime_options, Temporary};
 use propertee_core::value::{format, Value};
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::io::{self, BufRead, BufReader, Read};
@@ -17,6 +18,8 @@ pub(super) struct Output<'a> {
     pub program: &'a str,
     pub entry: &'a str,
     diagnostic: Mutex<Option<Location>>,
+    pub final_frame: Option<&'a FinalFrame>,
+    pub dap_show_result: bool,
 }
 
 impl Output<'_> {
@@ -103,7 +106,26 @@ fn execute(
     cancel: &AbortHandle,
     commands: Receiver<Control>,
 ) -> io::Result<(i32, Option<Location>)> {
-    let snapshot = Temporary::snapshot(&request.text)?;
+    let debug = request.kind == Kind::Debug;
+    let options = if !request.options.result_only && (!debug || request.options.show_shell) {
+        runtime_options(runtime, || cancel.is_aborted()).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let shell_supported = !request.options.show_shell || options.dap_show_shell;
+    if debug && !shell_supported {
+        return Err(io::Error::other(
+            "External debugger does not advertise --show-shell. Update ProperTee or turn off --show-shell.",
+        ));
+    }
+    // Keep the native CLI for flags that the adapter cannot implement.
+    let frame = if debug || (options.dap && shell_supported) {
+        FinalFrame::prepare(request, !debug && options.show_result)
+    } else {
+        None
+    };
+    let use_dap = debug || frame.is_some();
+    let snapshot = Temporary::snapshot(frame.as_ref().map_or(&request.text, |f| &f.source))?;
     let path = snapshot
         .0
         .to_str()
@@ -113,9 +135,18 @@ fn execute(
         entry: &request.entry,
         events,
         diagnostic: Mutex::default(),
+        final_frame: frame.as_ref(),
+        dap_show_result: !debug && options.dap_show_result,
     };
     let mut cmd = Command::new(runtime);
-    if request.kind == Kind::Debug {
+    if use_dap {
+        // These are server switches, not fields in the DAP launch request.
+        if request.options.show_shell {
+            cmd.arg("--show-shell");
+        }
+        if output.dap_show_result {
+            cmd.arg("--show-result");
+        }
         cmd.arg("--dap").stdin(Stdio::piped());
     } else {
         cmd.stdin(Stdio::null())
@@ -126,7 +157,7 @@ fn execute(
         }
         if request.options.result_only {
             cmd.arg("--result-only");
-        } else if supports_show_result(runtime, || cancel.is_aborted()).unwrap_or(false) {
+        } else if options.show_result {
             cmd.arg("--show-result");
         }
         if !request.options.props.is_empty() {
@@ -165,7 +196,7 @@ fn execute(
                 .drain(stdout, false, request.options.result_only)
                 .map(|_| None)
         };
-        if result.is_err() || request.kind == Kind::Debug {
+        if result.is_err() || use_dap {
             kill();
         }
         let stderr = errors

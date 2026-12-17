@@ -1,10 +1,12 @@
 mod format;
 mod lexer;
 mod signature;
+mod tcsh;
 
 pub use signature::Signature;
 
 use crate::buffer::Buffer;
+use crate::file::ScriptFile;
 use crossterm::style::Color;
 use lexer::{pieces, Piece, PieceKind, KEYWORDS};
 use propertee_cli::file_module_resolver::FileModuleResolver;
@@ -95,6 +97,40 @@ pub fn check_syntax(source: &str) -> Result<(), Diagnostic> {
 pub struct Token {
     pub piece: Piece,
     pub color: Color,
+}
+
+pub enum Highlighting {
+    ProperTee(Syntax),
+    Tcsh(Vec<Token>),
+}
+
+impl Highlighting {
+    pub fn for_file(file: &ScriptFile, source: &str) -> Option<Self> {
+        if file.has_extension("tee") || file.has_extension("json") {
+            Some(Self::ProperTee(Syntax::new(source)))
+        } else if ["tsh", "tcsh", "csh"]
+            .iter()
+            .any(|ext| file.has_extension(ext))
+        {
+            Some(Self::Tcsh(tcsh::tokens(source)))
+        } else {
+            None
+        }
+    }
+
+    pub fn refresh(&mut self, source: &str) {
+        match self {
+            Self::ProperTee(syntax) => syntax.refresh(source),
+            Self::Tcsh(tokens) => *tokens = tcsh::tokens(source),
+        }
+    }
+
+    pub fn tokens(&self) -> &[Token] {
+        match self {
+            Self::ProperTee(syntax) => &syntax.tokens,
+            Self::Tcsh(tokens) => tokens,
+        }
+    }
 }
 
 pub struct Syntax {
@@ -373,13 +409,13 @@ fn scan_brackets(
     None
 }
 
-pub fn matching_bracket(buffer: &Buffer, syntax: Option<&Syntax>) -> Option<usize> {
+pub fn matching_bracket(buffer: &Buffer, syntax: Option<&Highlighting>) -> Option<usize> {
     let bytes = buffer.text().as_bytes();
     let cursor = buffer.cursor();
     let (expected, forward) = bracket_partner(*bytes.get(cursor)?)?;
     if let Some(syntax) = syntax {
         // Walk standalone symbols, skipping entire strings and comments in one step.
-        let tokens = &syntax.tokens;
+        let tokens = syntax.tokens();
         let i = tokens.partition_point(|t| t.piece.end <= cursor);
         if tokens.get(i)?.piece.kind != PieceKind::Symbol {
             return None;

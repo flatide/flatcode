@@ -98,7 +98,9 @@ impl Editor {
     }
 
     pub fn follow_definition(&mut self, at: usize) {
-        let Some(syntax) = &self.syntax else { return };
+        let Some(syntax) = self.propertee() else {
+            return;
+        };
         let source = self.buffer.text();
         let Some((name, alias)) = syntax.call_at(source, at) else {
             return;
@@ -139,8 +141,7 @@ impl Editor {
             return;
         }
         let Some(range) = doc
-            .syntax
-            .as_ref()
+            .propertee()
             .and_then(|s| s.definition_range(doc.buffer.text(), name))
         else {
             self.message = format!("Function definition not found: {name}");

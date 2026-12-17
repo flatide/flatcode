@@ -41,10 +41,6 @@ impl ScriptFile {
             .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
     }
 
-    pub fn supports_syntax(&self) -> bool {
-        self.has_extension("tee") || self.has_extension("json")
-    }
-
     pub fn open(path: PathBuf) -> io::Result<Self> {
         let original = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => Some(fs::read_to_string(&path)?),

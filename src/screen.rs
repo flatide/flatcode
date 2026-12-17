@@ -1,7 +1,7 @@
 use crate::buffer::{cell_width, display_width, Side};
 use crate::editor::{
     ArgumentField, ArgumentPrompt, ArgumentRow, BrowserPurpose, Editor, FileBrowser, Input, Mode,
-    Panel, Repaint, ResizablePane,
+    Panel, PromptKind, Repaint, ResizablePane,
 };
 use crate::execution::{DebugPane, Execution, Kind, State};
 use crate::language::{matching_bracket, Completion, Signature};
@@ -52,7 +52,8 @@ const HELP: &[&str] = &[
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Drag vertical divider to resize panes   Alt+Shift+Left/Right Move divider",
     "F11/s Step into calls and imports   F10/n Step over   Shift+F11/o Step out",
-    "Debug: c continue, Tab scroll focus, drag Variables to copy",
+    "Paused or finished   e Evaluate   Enter Submit   Esc Back   Tab Variables",
+    "Tab Switch scroll focus   Drag Variables to copy",
     "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
     "Ctrl+click / Alt+click (Option on Mac)   Go to definition or open Output path",
@@ -1249,7 +1250,7 @@ impl View {
                     if panes.variables.contains(&usize::from(mouse.column)) {
                         e.focus_shell(false);
                         if let Some(run) = e.current_execution_mut() {
-                            if matches!(run.state, State::Paused(_)) {
+                            if run.can_evaluate() {
                                 run.pane = DebugPane::Variables;
                                 let (body, columns) = panes.debug_text_area(run.pane, width);
                                 self.drag = DebugSelection::begin(
@@ -1488,10 +1489,14 @@ impl View {
         delta: isize,
     ) -> bool {
         let y = usize::from(mouse.row);
+        let eval_scroll = matches!(e.panel, Panel::Prompt(PromptKind::Evaluate(_), _))
+            && (panes.execution.contains(&y)
+                || (panes.source.rows.contains(&y)
+                    && panes.variables.contains(&usize::from(mouse.column))));
         if mouse.column >= width
             || y < panes.source.rows.start
             || y >= panes.terminal.end
-            || !matches!(e.panel, Panel::Editing)
+            || !(matches!(e.panel, Panel::Editing) || eval_scroll)
         {
             return false;
         }
@@ -1635,7 +1640,7 @@ impl View {
                 run.is_none()
                     || !selection.fits(body, columns)
                     || (selection.pane() == DebugPane::Variables
-                        && run.is_some_and(|r| !matches!(r.state, State::Paused(_))))
+                        && run.is_some_and(|r| !r.can_evaluate()))
             }
             Some(MouseDrag::Terminal(selection)) => live_shell.is_none_or(|s| {
                 selection.screen.columns() != s.screen().columns()
@@ -1769,6 +1774,15 @@ impl View {
             )?;
         }
         let prompt_hint = match &e.panel {
+            Panel::Prompt(PromptKind::Evaluate(_), _) => Some(if run.is_some_and(|r| r.evaluating) {
+                "Evaluating...   Esc Back to debugger   F12 Stop"
+            } else {
+                if run.is_some_and(|r| !r.active()) {
+                    "Enter Evaluate   Up/Down History   Esc Back to Output   F12 Close"
+                } else {
+                    "Enter Evaluate   Up/Down History   Esc Back to debugger   F12 Stop"
+                }
+            }),
             Panel::Browser(browser) => Some(browser.listing_error.as_deref().unwrap_or(match browser.purpose {
                 BrowserPurpose::Open | BrowserPurpose::Split => "Up/Down Select   Tab Mark   Enter/Click Open   Left Parent   Type path   Esc Cancel",
                 BrowserPurpose::Compare => "Up/Down Select   Enter/Click Compare   Left Parent   Type path   Esc Cancel",
@@ -1858,8 +1872,10 @@ impl View {
                     0
                 };
                 let hint = match run.state {
+                    _ if run.evaluating => "Evaluating...   F12/x Stop",
+                    State::Finished if run.can_evaluate() => "e Evaluate  Tab Vars  Esc Edit  F12 Close Output  F7 Run  F8 Debug",
                     State::Paused(_) => {
-                        "s Into  n Over  o Out  c Continue  b Break  Tab Scroll focus  x Stop"
+                        "s Into  n Over  o Out  c Continue  e Evaluate  b Break  Tab Scroll focus  x Stop"
                     }
                     State::Running | State::Stopping => {
                         "F12/x Stop   F9 Breakpoint   Wheel/PgUp/PgDn Scroll"
@@ -1940,7 +1956,7 @@ impl View {
                         "Alt+? or F1 Help   Ctrl+L Next pane   Ctrl+P Return to tabs   Ctrl+S Save"
                     } else if b.split_side().is_some() {
                         "Alt+? or F1 Help   Ctrl+L Switch pane   Ctrl+\\ Close split   Ctrl+S Save"
-                    } else if e.syntax.is_some() {
+                    } else if e.propertee().is_some() {
                         "Alt+? or F1 Help ^T Shell ^S Save F4 Fmt ^K Check F7 Run F8 Debug F9 Brk ^Q Quit"
                     } else {
                         "Alt+? or F1 Help ^T Shell ^S Save ^O Open ^F Find ^Q Quit"
