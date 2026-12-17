@@ -1,13 +1,17 @@
 //! Run the current buffer in an isolated runtime process; only stdin/stdout carry DAP.
 use super::final_frame::FinalFrame;
 use super::{dap, AbortHandle, Control, Kind, Location, Notice, Request, State, LINE_BYTES};
+use crate::language::Language;
 use crate::runtime::{diagnostic_location, runtime_options, Temporary};
 use propertee_core::value::{format, Value};
 use rustix::process::{kill_process_group, Pid, Signal};
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -107,6 +111,9 @@ fn execute(
     commands: Receiver<Control>,
 ) -> io::Result<(i32, Option<Location>)> {
     let debug = request.kind == Kind::Debug;
+    if request.language.is_script() {
+        return script(request, runtime, events, cancel, commands);
+    }
     let options = if !request.options.result_only && (!debug || request.options.show_shell) {
         runtime_options(runtime, || cancel.is_aborted()).unwrap_or_default()
     } else {
@@ -167,6 +174,109 @@ fn execute(
         }
         cmd.arg(path).args(&request.options.script_args);
     }
+    drive(cmd, output, request, cancel, commands)
+}
+
+// Keep unsaved scripts out of a shared module search path. The owner is
+// Flatcode, so cancelling an adapter also removes its private working files.
+struct ScriptDirectory(PathBuf);
+
+impl ScriptDirectory {
+    fn create() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().canonicalize()?;
+        loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!("flatcode-script-{}-{seq}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for ScriptDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn script(
+    request: &Request,
+    runtime: &Path,
+    events: &SyncSender<Notice>,
+    cancel: &AbortHandle,
+    commands: Receiver<Control>,
+) -> io::Result<(i32, Option<Location>)> {
+    // Preserve the normal __file__ / $0 for an unmodified script. Never overwrite
+    // the user's file to run edits, including when another process changed it.
+    let directory = ScriptDirectory::create()?;
+    let entry = Path::new(&request.entry);
+    let snapshot = !fs::read(entry).is_ok_and(|s| s == request.text.as_bytes());
+    let path = if snapshot {
+        let path = directory.0.join(
+            entry
+                .file_name()
+                .ok_or_else(|| io::Error::other("missing filename"))?,
+        );
+        fs::write(&path, &request.text)?;
+        path
+    } else {
+        entry.to_owned()
+    };
+    let program = path
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF-8 script path"))?;
+    let output = Output {
+        events,
+        program,
+        entry: &request.entry,
+        diagnostic: Mutex::default(),
+        final_frame: None,
+        dap_show_result: false,
+    };
+    let command = if request.kind == Kind::Debug {
+        let mut adapter = dap::adapter(request.language, runtime, &directory.0)?;
+        adapter.stdin(Stdio::piped());
+        adapter
+    } else {
+        let mut interpreter = Command::new(runtime);
+        interpreter.current_dir(&request.root).stdin(Stdio::null());
+        if request.language == Language::Python {
+            interpreter.arg("-u");
+            if snapshot {
+                // An unsaved program lives outside its import root.
+                interpreter.env("PYTHONPATH", python_path(&request.root)?);
+            }
+        } else if request.language == Language::Bash {
+            // Bash -f would disable filename expansion.
+            interpreter
+                .args(["--noprofile", "--norc"])
+                .env_remove("BASH_ENV");
+        } else {
+            interpreter.arg("-f");
+        }
+        interpreter.arg(program).args(&request.options.script_args);
+        interpreter
+    };
+    drive(command, output, request, cancel, commands)
+}
+
+pub(super) fn python_path(root: &Path) -> io::Result<std::ffi::OsString> {
+    let existing = std::env::var_os("PYTHONPATH");
+    let paths = existing.iter().flat_map(std::env::split_paths);
+    std::env::join_paths(std::iter::once(root.to_owned()).chain(paths)).map_err(io::Error::other)
+}
+
+fn drive(
+    mut cmd: Command,
+    output: Output<'_>,
+    request: &Request,
+    cancel: &AbortHandle,
+    commands: Receiver<Control>,
+) -> io::Result<(i32, Option<Location>)> {
     if cancel.is_aborted() {
         return Err(io::Error::other("cancelled"));
     }
@@ -174,7 +284,14 @@ fn execute(
         .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{}: {error}", cmd.get_program().to_string_lossy()),
+            )
+        })?;
+    let use_dap = child.stdin.is_some();
     let group = Arc::new(Mutex::new(Some(Pid::from_child(&child))));
     let kill = {
         let group = group.clone();

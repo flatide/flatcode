@@ -1099,7 +1099,7 @@ fn plain_text_skips_the_syntax_checker_formatter_and_completions() {
         Some("notes.txt"),
         Some("backup.tee.bak"),
         Some("a.jsonl"),
-        Some("task.sh"),
+        Some("task.sh.bak"),
         Some("task.csh.bak"),
     ] {
         let mut e = editor_for(name, "if true then\r\nPRI", Mode::Standard);
@@ -1123,6 +1123,57 @@ fn plain_text_skips_the_syntax_checker_formatter_and_completions() {
         key(&mut e, KeyCode::Enter);
         assert_eq!(e.buffer.text(), "if true then\r\n\r\nPRI ");
     }
+}
+
+#[test]
+fn bash_uses_extensions_dotfiles_and_named_shebangs_only() {
+    use crate::language::Language;
+    for path in [
+        "deploy.sh",
+        "run.BaSH",
+        "user/.bashrc",
+        ".bash_profile",
+        ".bash_aliases",
+    ] {
+        let e = editor_for(Some(path), "echo ok", Mode::Standard);
+        assert_eq!(e.language(), Language::Bash, "{path}");
+        assert!(e.syntax.is_some());
+    }
+    for line in [
+        "#!/bin/bash",
+        "#!/usr/bin/env bash",
+        "#! /usr/bin/env -S bash -eux",
+    ] {
+        let mut e = editor_for(Some("deploy"), "", Mode::Standard);
+        paste(&mut e, line);
+        assert_eq!(e.language(), Language::Bash);
+        assert!(e.syntax.is_some());
+        ctrl(&mut e, 'a');
+        paste(&mut e, "#!/bin/sh");
+        assert_eq!(e.language(), Language::Plain);
+        assert!(e.syntax.is_none());
+        assert!(editor(line, Mode::Standard).syntax.is_none());
+        assert!(editor_for(Some("notes.txt"), line, Mode::Standard)
+            .syntax
+            .is_none());
+    }
+}
+
+#[test]
+fn bash_save_as_enables_shell_comments_and_completions() {
+    let dir = Scratch::new();
+    let mut e = editor("", Mode::Standard);
+    paste(&mut e, "MY_FOLDER=ok\necho \"$MY_F");
+    ctrl(&mut e, 's');
+    prompt_value(&mut e, &dir.path("example.sh"));
+    key(&mut e, KeyCode::Tab);
+    assert_eq!(e.buffer.line(1), "echo \"$MY_FOLDER");
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.line(1), "# echo \"$MY_FOLDER");
+    ctrl(&mut e, '/');
+    paste(&mut e, "\"\nprin");
+    key(&mut e, KeyCode::Tab);
+    assert_eq!(e.buffer.line(2), "printf");
 }
 
 #[test]
@@ -1198,13 +1249,45 @@ fn tcsh_edits_recover_from_open_quotes_and_skip_brackets_in_strings_and_comments
 }
 
 #[test]
+fn shell_tab_completes_builtins_and_declared_variables_but_skips_comments() {
+    let mut e = editor_for(Some("demo.csh"), "", Mode::Standard);
+    typed(&mut e, "seten");
+    key(&mut e, KeyCode::Tab);
+    assert_eq!(e.buffer.text(), "setenv");
+    paste(&mut e, " MY_FOLDER demo\necho \"$MY_F");
+    key(&mut e, KeyCode::Tab);
+    assert_eq!(e.buffer.line(1), "echo \"$MY_FOLDER");
+    paste(&mut e, "\" # seten");
+    key(&mut e, KeyCode::Tab);
+    assert!(e.buffer.line(1).trim_end().ends_with("# seten"));
+}
+
+#[test]
+fn python_has_its_own_comments_and_launch_fields() {
+    let mut e = editor_for(Some("example.PY"), "print(123)", Mode::Standard);
+    assert!(e.propertee().is_none());
+    assert!(e.syntax.is_some());
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.text(), "# print(123)");
+    ctrl(&mut e, '/');
+    assert_eq!(e.buffer.text(), "print(123)");
+    modified(&mut e, KeyCode::F(7), KeyModifiers::CONTROL);
+    key(&mut e, KeyCode::Tab);
+    let Panel::Arguments(prompt) = &e.panel else {
+        panic!("missing argument prompt")
+    };
+    assert!(prompt.field == crate::editor::ArgumentField::Args);
+    assert!(prompt.row_at(0, 10, 9).is_none());
+    assert_eq!(prompt.history_label("--show-shell\t\t{}\tmy arg"), "my arg");
+}
+
+#[test]
 fn tcsh_save_as_switches_highlighting_and_disables_propertee_tools() {
     let dir = Scratch::new();
     let mut e = editor_for(Some("script.tee"), "PRI", Mode::Standard);
     key(&mut e, KeyCode::F(6));
     prompt_value(&mut e, &dir.path("script.tcsh"));
-    ctrl(&mut e, 'k');
-    assert_eq!(e.message, "Syntax checking is off for tcsh");
+    assert_eq!(e.language(), crate::language::Language::Tcsh);
     key(&mut e, KeyCode::F(4));
     assert_eq!(e.message, "Formatting is off for tcsh");
     assert_eq!(e.buffer.revision, 0);
@@ -3082,6 +3165,18 @@ fn finished_output_survives_editing_and_tab_switches_until_replaced_or_closed() 
 #[test]
 fn output_diagnostics_require_positions_and_preserve_the_source_path() {
     use crate::runtime::diagnostic_location;
+    let shell = "[stderr] /tmp/경로: test.sh: line 9: missing: command not found";
+    let at = diagnostic_location(shell, "run.sh").unwrap();
+    assert_eq!(
+        (at.source.as_str(), at.line, at.column),
+        ("/tmp/경로: test.sh", 9, 0)
+    );
+    let frame = "[stderr]   File \"/tmp/테스트 x.py\", line 24, in run";
+    let at = diagnostic_location(frame, "entry.py").unwrap();
+    assert_eq!(
+        (at.source.as_str(), at.line, at.column),
+        ("/tmp/테스트 x.py", 24, 0)
+    );
     let path = "/project: test/line line 2/helpers.tee";
     for message in [
         format!("[stderr] [THREAD ERROR] Runtime Error at {path} line 7:4: bad call"),
@@ -3397,6 +3492,15 @@ esac
         )
         .unwrap();
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        // macOS can spend tens of seconds validating a newly created executable.
+        // Finish that first launch before measuring the runtime's option probe.
+        #[cfg(target_os = "macos")]
+        assert!(std::process::Command::new(&runtime)
+            .arg("--help")
+            .output()
+            .unwrap()
+            .status
+            .success());
         fs::write(&runs, "").unwrap();
         let mut e = editor(source, Mode::Standard);
         e.execution = Some(Box::new(

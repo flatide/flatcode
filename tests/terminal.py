@@ -288,8 +288,9 @@ def file_syntax_session(binary, directory):
         t.expect("\x1b[38;5;12m$USER")
         t.expect("\x1b[38;5;8m# note")
         t.expect("Saved env.TcSh")
-        t.send("\x0b")
-        t.expect("Syntax checking is off for tcsh")
+        if shutil.which("tcsh"):
+            t.send("\x0b")
+            t.expect("Syntax OK (tcsh)")
         t.send("\x11")
         t.exited()
     assert (directory / "plain.log").read_text() == source

@@ -2,7 +2,7 @@ use crate::buffer::{Buffer, LineComment, Side, TAB_STOP};
 use crate::diff::Diff;
 use crate::execution::{DebugPane, Execution, Kind, Location, SourceBreakpoints, State};
 use crate::file::{path_key, ScriptFile};
-use crate::language::{self, Completion, Highlighting, Signature, Syntax};
+use crate::language::{self, Completion, Highlighting, Language, Signature, Syntax};
 use crate::runtime::{CheckResult, SyntaxCheck};
 use crate::shell::{self, Shell, ShellPane};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -20,12 +20,14 @@ use unicode_segmentation::UnicodeSegmentation;
 mod arguments;
 mod browser;
 mod compare;
+mod services;
 mod session;
 mod tabs;
 mod vi;
 use arguments::ArgumentHistory;
 pub use arguments::{ArgumentField, ArgumentPrompt, ArgumentRow};
 pub use browser::{BrowserPurpose, FileBrowser};
+use services::Services;
 use vi::{Operator, ViInput};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -194,6 +196,7 @@ pub struct Document {
     // While stepping through an import, the entry tab still owns the worker and output.
     debug_owner: Option<usize>,
     syntax_check: Option<SyntaxCheck>,
+    pub services: Services,
     pub completion: Option<Completion>,
     pub signature: Option<Signature>,
     pub message: String,
@@ -302,6 +305,7 @@ impl Document {
         Self {
             mirror_divider: None,
             syntax: Highlighting::for_file(&file, buffer.text()),
+            services: Services::new(&file, &buffer),
             buffer,
             file,
             mode,
@@ -443,18 +447,12 @@ impl Document {
         }
     }
 
-    fn require_propertee(&mut self, feature: &str) -> bool {
-        let kind = match &self.syntax {
-            Some(Highlighting::ProperTee(_)) => return true,
-            Some(Highlighting::Tcsh(_)) => "tcsh",
-            None => "plain text",
-        };
-        self.message = format!("{feature} is off for {kind}");
-        false
+    pub fn language(&self) -> Language {
+        Language::detect(self.file.path.as_deref(), self.buffer.text())
     }
 
     fn comment_lines(&mut self, action: LineComment) {
-        let prefix = if matches!(self.syntax, Some(Highlighting::Tcsh(_))) {
+        let prefix = if self.language().is_script() {
             "# "
         } else {
             "// "
@@ -463,13 +461,19 @@ impl Document {
     }
 
     fn format(&mut self) {
-        if !self.require_propertee("Formatting") {
-            return;
-        }
-        let result = if self.file.has_extension("json") {
-            language::format_json_buffer(&mut self.buffer)
-        } else {
-            language::format_buffer(&mut self.buffer)
+        let result = match self.language() {
+            Language::Python | Language::Bash => return self.start_formatter(),
+            Language::Json => language::format_json_buffer(&mut self.buffer),
+            Language::ProperTee => language::format_buffer(&mut self.buffer),
+            other => {
+                let name = match other {
+                    Language::Csh => "csh",
+                    Language::Tcsh => "tcsh",
+                    _ => "plain text",
+                };
+                self.message = format!("Formatting is off for {name}");
+                return;
+            }
         };
         self.message = match result {
             Ok(true) => "Formatted".into(),
@@ -480,20 +484,30 @@ impl Document {
 
     fn check_syntax_with(&mut self, runtime: Option<&Path>) {
         self.syntax_check = None;
-        if !self.require_propertee("Syntax checking") {
+        let language = self.language();
+        let Some(path) = self
+            .file
+            .path
+            .as_deref()
+            .filter(|_| language != Language::Plain)
+        else {
+            self.message = "Syntax checking is off for plain text".into();
             return;
-        }
-        if let (Some(runtime), Some(path)) = (runtime, self.file.path.as_deref()) {
-            match SyntaxCheck::start(runtime, path, self.buffer.text(), self.buffer.revision) {
-                Ok(check) => {
-                    self.syntax_check = Some(check);
-                    self.message = "Checking syntax…".into();
-                }
-                Err(e) => self.message = format!("{}: {e}", runtime.display()),
+        };
+        match SyntaxCheck::start(
+            language,
+            runtime,
+            path,
+            self.buffer.text(),
+            self.buffer.revision,
+        ) {
+            Ok(Some(check)) => {
+                self.syntax_check = Some(check);
+                self.message = "Checking syntax…".into();
             }
-            return;
+            Ok(None) => self.check_builtin(),
+            Err(e) => self.message = format!("Syntax check: {e}"),
         }
-        self.check_builtin();
     }
 
     fn poll_check(&mut self) -> bool {
@@ -513,7 +527,16 @@ impl Document {
                 self.check_builtin();
                 self.message.push_str(" (bundled parser)");
             }
-            Ok(Some(CheckResult::Passed)) => self.message = "Syntax OK (external runtime)".into(),
+            Ok(Some(CheckResult::Passed)) => {
+                self.message = match self.language() {
+                    Language::Python => "Syntax OK (Python)",
+                    Language::Bash => "Syntax OK (Bash)",
+                    Language::Tcsh => "Syntax OK (tcsh)",
+                    Language::Csh => "Syntax OK (csh)",
+                    _ => "Syntax OK (external runtime)",
+                }
+                .into()
+            }
             Ok(Some(CheckResult::Diagnostic(message, at))) => {
                 if let Some((line, column)) = at {
                     self.buffer.go_to_source(line, column);
@@ -569,7 +592,10 @@ impl Document {
             }
             return;
         }
-        if let Some(c) = self.propertee().and_then(|syntax| {
+        if self.services.complete(&self.buffer) {
+            return;
+        }
+        if let Some(c) = self.syntax.as_ref().and_then(|syntax| {
             syntax.complete(
                 self.buffer.text(),
                 self.buffer.cursor(),
@@ -693,6 +719,7 @@ impl Editor {
         self.reset_pending_input();
         self.found = None;
         // Finish cancelling the old worker before the new script can produce side effects.
+        self.services.cancel_format();
         self.execution.take_if(|r| r.active() || r.can_evaluate());
         match Execution::start(
             kind,
@@ -986,6 +1013,9 @@ impl Editor {
         }
         let tab = (self.active, self.tabs.len());
         let revision = self.buffer.revision;
+        if !matches!(event, Event::Key(k) if k.kind == KeyEventKind::Release) {
+            self.services.cancel_completion();
+        }
         let cursor = self.buffer.cursor();
         match event {
             Event::Key(k)
@@ -1004,10 +1034,7 @@ impl Editor {
             let edited = self.buffer.revision != revision;
             if edited {
                 let doc = &mut self.tabs[self.active];
-                if let Some(syntax) = &mut doc.syntax {
-                    syntax.refresh(doc.buffer.text());
-                }
-                self.found = None;
+                doc.refresh_language();
             }
             if edited || cursor != self.buffer.cursor() || self.mode.vi_command() {
                 self.update_signature(edited);
@@ -1329,7 +1356,8 @@ impl Editor {
         let result = self.check_save_path(&path).and_then(|()| {
             let doc = &mut self.tabs[self.active];
             doc.file.save(path.clone(), doc.buffer.text())?;
-            if previous_path.as_deref().and_then(Path::extension) != path.extension() {
+            if previous_path.as_ref() != Some(&path) {
+                doc.services = Services::new(&doc.file, &doc.buffer);
                 doc.syntax = Highlighting::for_file(&doc.file, doc.buffer.text());
                 doc.syntax_check = None;
                 doc.completion = None;
@@ -1358,7 +1386,10 @@ impl Editor {
         let mut runs = self.tabs.iter().filter_map(|doc| doc.execution.as_deref());
         if self.shell.is_some()
             || runs.clone().any(Execution::needs_poll)
-            || self.tabs.iter().any(|doc| doc.syntax_check.is_some())
+            || self
+                .tabs
+                .iter()
+                .any(|doc| doc.syntax_check.is_some() || doc.services.pending())
         {
             Some(Duration::from_millis(30))
         } else {
@@ -1433,6 +1464,7 @@ impl Editor {
         let owner = self.execution_tab();
         for (index, doc) in self.tabs.iter_mut().enumerate() {
             redraw |= doc.poll_check() && index == self.active;
+            redraw |= doc.poll_services() && index == self.active;
             let Some(run) = &mut doc.execution else {
                 continue;
             };

@@ -34,13 +34,6 @@ pub fn path_key(path: &Path) -> PathBuf {
 }
 
 impl ScriptFile {
-    pub fn has_extension(&self, extension: &str) -> bool {
-        self.path
-            .as_deref()
-            .and_then(Path::extension)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
-    }
-
     pub fn open(path: PathBuf) -> io::Result<Self> {
         let original = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => Some(fs::read_to_string(&path)?),

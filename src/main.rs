@@ -47,14 +47,18 @@ With no files, restore tabs, splits, cursor positions and view settings. Explici
 Use --no-session to skip restoring and saving the session. A new path is created on save.
 Use --split a.tee b.tee [c.tee ...] to edit files side by side, or --split a.tee for two views.
 Use --vi to start in vi normal mode, or --standard for direct text entry.
-F7/F8 runtime: --runtime PROGRAM, then FLATCODE_RUNTIME, then propertee2 in PATH.
+ProperTee runtime: --runtime PROGRAM, then FLATCODE_RUNTIME, then propertee2 in PATH.
 Use --bundled to select the built-in engine. Ctrl+K uses runtime --check when supported.
+Python (.py), Bash (.sh/.bash), tcsh (.tcsh/.tsh) and csh (.csh) use python3, bash,
+tcsh and csh on PATH. Override with FLATCODE_PYTHON, FLATCODE_BASH, FLATCODE_TCSH
+and FLATCODE_CSH. F8 needs debugpy for Python or Python 3 for the shell adapter.
+F4 uses Ruff for Python and shfmt for Bash.
 The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
 Alt+? or F1 help (:help in vi mode)    F2 switch mode    F4 format
 Tab complete    Ctrl+K check syntax
 F7 run     F8 debug / continue    F9 toggle breakpoint
-While paused or after a successful run, e opens Evaluate    Enter submit    Esc back
+While paused or after a successful ProperTee run, e opens Evaluate    Enter submit    Esc back
 After a run, Esc edits with Output visible    Alt+O switches focus    F12 closes Output
 Ctrl+F7 run / Ctrl+F8 debug with options and arguments   Up/Down recall history
 Tab selects --show-shell, --result-only and -p JSON   Space toggles a checkbox

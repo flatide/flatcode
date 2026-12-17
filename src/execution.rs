@@ -1,6 +1,6 @@
 use crate::buffer::display_width;
 use crate::image_viewer::OutputImages;
-use crate::language::{resolve_import, script_source};
+use crate::language::{resolve_import, script_source, Language};
 use propertee_cli::{args::Options, file_module_resolver::FileModuleResolver, java, stack, wiring};
 use propertee_core::ast::StmtKind;
 use propertee_core::coop::AbortHandle;
@@ -323,6 +323,7 @@ fn emit_json_result(value: &Value, events: &SyncSender<Notice>) -> Result<(), Te
 }
 
 struct Request {
+    language: Language,
     kind: Kind,
     text: String,
     options: Options,
@@ -565,9 +566,17 @@ impl Execution {
         let entry = path
             .as_deref()
             .map_or_else(|| "<memory>".into(), |p| p.to_string_lossy().into_owned());
+        let language = Language::detect(path.as_deref(), source);
         let request = Request {
+            language,
             kind,
-            text: script_source(source).into_owned(),
+            text: match language {
+                Language::Python => source.to_owned(),
+                Language::Bash | Language::Csh | Language::Tcsh => {
+                    source.replace("\r\n", "\n").replace('\r', "\n")
+                }
+                _ => script_source(source).into_owned(),
+            },
             options,
             entry: entry.clone(),
             root,
@@ -577,8 +586,12 @@ impl Execution {
         let (commands, replies) = mpsc::channel();
         let cancel = AbortHandle::new();
         let token = cancel.clone();
+        let runtime = if language.is_script() {
+            Some(PathBuf::from(language.interpreter()))
+        } else {
+            runtime.map(Path::to_owned)
+        };
         let external = runtime.is_some();
-        let runtime = runtime.map(Path::to_owned);
         let thread = thread::Builder::new()
             .name("flatcode-run".into())
             .stack_size(stack::stack_size())

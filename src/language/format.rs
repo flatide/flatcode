@@ -213,7 +213,7 @@ fn signature(source: &str) -> impl Iterator<Item = (PieceKind, &str)> {
         .map(|p| (p.kind, token_text(p, source)))
 }
 
-fn line_ending(source: &str) -> &str {
+pub(crate) fn line_ending(source: &str) -> &str {
     source.find(['\r', '\n']).map_or("\n", |i| {
         if source[i..].starts_with("\r\n") {
             "\r\n"

@@ -2,22 +2,117 @@
 use super::{Color, Piece, PieceKind, Token};
 use PieceKind::*;
 
+const KEYWORDS: &[&str] = &[
+    "if", "then", "else", "endif", "foreach", "while", "end", "switch", "case", "default",
+    "breaksw", "endsw", "break", "continue", "repeat", "goto", "exit", "onintr",
+];
+const BUILTINS: &[&str] = &[
+    "@",
+    "alias",
+    "alloc",
+    "bg",
+    "bindkey",
+    "builtins",
+    "bye",
+    "cd",
+    "chdir",
+    "complete",
+    "dirs",
+    "echo",
+    "echotc",
+    "eval",
+    "exec",
+    "fg",
+    "filetest",
+    "glob",
+    "hashstat",
+    "history",
+    "hup",
+    "jobs",
+    "kill",
+    "limit",
+    "login",
+    "logout",
+    "ls-F",
+    "nice",
+    "nohup",
+    "notify",
+    "popd",
+    "printenv",
+    "pushd",
+    "rehash",
+    "sched",
+    "set",
+    "setenv",
+    "settc",
+    "setty",
+    "shift",
+    "source",
+    "stop",
+    "suspend",
+    "telltc",
+    "termname",
+    "time",
+    "umask",
+    "unalias",
+    "uncomplete",
+    "unhash",
+    "unlimit",
+    "unset",
+    "unsetenv",
+    "wait",
+    "watchlog",
+    "where",
+    "which",
+];
+
 fn word(text: &str) -> (PieceKind, Color) {
-    match text {
-        "if" | "then" | "else" | "endif" | "foreach" | "while" | "end" | "switch" | "case"
-        | "default" | "breaksw" | "endsw" | "break" | "continue" | "repeat" | "goto" | "exit"
-        | "onintr" => (Keyword, Color::Magenta),
-        "@" | "alias" | "alloc" | "bg" | "bindkey" | "builtins" | "bye" | "cd" | "chdir"
-        | "complete" | "dirs" | "echo" | "echotc" | "eval" | "exec" | "fg" | "filetest"
-        | "glob" | "hashstat" | "history" | "hup" | "jobs" | "kill" | "limit" | "login"
-        | "logout" | "ls-F" | "nice" | "nohup" | "notify" | "popd" | "printenv" | "pushd"
-        | "rehash" | "sched" | "set" | "setenv" | "settc" | "setty" | "shift" | "source"
-        | "stop" | "suspend" | "telltc" | "termname" | "time" | "umask" | "unalias"
-        | "uncomplete" | "unhash" | "unlimit" | "unset" | "unsetenv" | "wait" | "watchlog"
-        | "where" | "which" => (Identifier, Color::Cyan),
-        _ if text.bytes().all(|b| b.is_ascii_digit()) => (Integer, Color::Yellow),
-        _ => (Identifier, Color::Reset),
+    if KEYWORDS.contains(&text) {
+        (Keyword, Color::Magenta)
+    } else if BUILTINS.contains(&text) {
+        (Identifier, Color::Cyan)
+    } else if text.bytes().all(|b| b.is_ascii_digit()) {
+        (Integer, Color::Yellow)
+    } else {
+        (Identifier, Color::Reset)
     }
+}
+
+pub(super) fn complete(tokens: &[Token], source: &str, cursor: usize) -> Option<super::Completion> {
+    let idx = tokens.partition_point(|t| t.piece.end < cursor);
+    let piece = tokens.get(idx)?.piece;
+    if cursor <= piece.start || !matches!(piece.kind, Keyword | Identifier) {
+        return None;
+    }
+    let prefix = &source[piece.start..cursor];
+    let mut choices = Vec::new();
+    if prefix.starts_with('$') {
+        // Only offer names declared in this file. Never read the user's environment.
+        let mut words = tokens
+            .iter()
+            .filter(|t| t.piece.kind != Whitespace)
+            .peekable();
+        while let Some(t) = words.next() {
+            if matches!(t.piece.text(source), "set" | "setenv" | "foreach" | "@") {
+                if let Some(next) = words.peek() {
+                    let name = next.piece.text(source);
+                    if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        choices.push(format!("${name}"));
+                    }
+                }
+            }
+        }
+    } else {
+        choices.extend(KEYWORDS.iter().chain(BUILTINS).map(|s| (*s).to_owned()));
+    }
+    choices.retain(|s| s.starts_with(prefix) && s != piece.text(source));
+    choices.sort_unstable();
+    choices.dedup();
+    (!choices.is_empty()).then_some(super::Completion {
+        range: piece.start..piece.end,
+        choices,
+        selected: 0,
+    })
 }
 
 // Count the sigil too, so the '#' in $#argv never opens a comment.
@@ -45,7 +140,7 @@ fn variable_len(text: &str) -> usize {
     end + usize::from(braced)
 }
 
-pub(super) fn tokens(source: &str) -> Vec<Token> {
+pub(crate) fn tokens(source: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut at = 0;
     let mut quote = None;

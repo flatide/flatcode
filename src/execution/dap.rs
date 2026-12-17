@@ -1,14 +1,54 @@
-//! ProperTee's stdio Debug Adapter Protocol client.
-use super::external::Output;
+//! Stdio Debug Adapter Protocol client shared by the supported runtimes.
+use super::external::{python_path, Output};
 use super::{clipped, Control, DebugCommand, Kind, Location, Notice, Pause, Request};
+use crate::language::Language;
 use propertee_cli::dap_wire::{as_list, as_map, encode_frame, int_or_zero, obj, FrameReader};
 use propertee_core::value::{Obj, Value};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, BufReader, Write};
-use std::process::{ChildStdin, ChildStdout};
+use std::path::Path;
+use std::process::{ChildStdin, ChildStdout, Command};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
+
+pub(super) fn adapter(
+    language: Language,
+    interpreter: &Path,
+    directory: &Path,
+) -> io::Result<Command> {
+    let key = match language {
+        Language::Python => "FLATCODE_PYTHON_DAP",
+        Language::Bash => "FLATCODE_BASH_DAP",
+        Language::Csh => "FLATCODE_CSH_DAP",
+        Language::Tcsh => "FLATCODE_TCSH_DAP",
+        _ => unreachable!(),
+    };
+    if let Ok(value) = std::env::var(key) {
+        let args = shlex::split(&value)
+            .ok_or_else(|| io::Error::other(format!("Invalid quoting in {key}")))?;
+        if let Some((program, args)) = args.split_first() {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            return Ok(cmd);
+        }
+    }
+    if language == Language::Python {
+        let mut cmd = Command::new(interpreter);
+        cmd.args(["-m", "debugpy.adapter"]);
+        return Ok(cmd);
+    }
+    let mut cmd = Command::new(Language::Python.interpreter());
+    cmd.args(["-I", "-S", "-B", "-c", include_str!("shell_dap.py")])
+        .arg(interpreter)
+        .arg(directory)
+        .arg(if language == Language::Bash {
+            "bash"
+        } else {
+            "tcsh"
+        });
+    Ok(cmd)
+}
 
 fn string<'a>(object: &'a Obj, key: &str) -> &'a str {
     object.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -31,6 +71,9 @@ struct PausedFrame {
 impl Client<'_> {
     fn output_event(&self, frame: &Obj) -> io::Result<()> {
         let body = as_map(frame.get("body"));
+        if string(&body, "category") == "telemetry" {
+            return Ok(());
+        }
         let stderr = string(&body, "category") == "stderr";
         for line in string(&body, "output").split_terminator('\n') {
             self.output.line(&clipped(line), stderr)?;
@@ -220,7 +263,7 @@ impl Client<'_> {
         let mut stack = vec!["Call stack".into()];
         for frame in frames {
             let frame = as_map(Some(&frame));
-            let loc = location(&frame)?;
+            let Ok(loc) = location(&frame) else { continue };
             stack.push(format!(
                 "  {}  {}:{}:{}",
                 string(&frame, "name"),
@@ -237,7 +280,9 @@ impl Client<'_> {
             .map_or_else(|| thread_id.to_string(), |t| string(&t, "name").to_owned());
         let reason = match string(body, "reason") {
             _ if string(body, "description") == "debug statement" => "debug",
-            _ if first => "entry",
+            "exception" => "exception",
+            "entry" => "entry",
+            _ if first && !request.language.is_script() => "entry",
             "step" => "step",
             _ => "breakpoint",
         };
@@ -267,50 +312,116 @@ impl Client<'_> {
         Ok(Some(frame))
     }
 
-    fn session(&mut self, request: &Request, commands: Receiver<Control>) -> io::Result<i32> {
+    // debugpy defers the launch response until configurationDone. Its
+    // initialized event, not the response, is the signal to send breakpoints.
+    fn wait_initialized(&mut self) -> io::Result<()> {
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|f| string(f, "event") == "initialized")
+        {
+            self.pending.remove(index);
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let frame = self
+                .frames
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .map_err(|err| io::Error::other(format!("Waiting for DAP initialized: {err}")))??;
+            if string(&frame, "type") == "event" {
+                match string(&frame, "event") {
+                    "initialized" => return Ok(()),
+                    "output" => self.output_event(&frame)?,
+                    "terminated" | "exited" => {
+                        return Err(io::Error::other(
+                            "debug adapter exited before initialization",
+                        ))
+                    }
+                    _ => self.pending.push_back(frame),
+                }
+            }
+        }
+    }
+
+    fn launch(&mut self, request: &Request) -> io::Result<()> {
+        let adapter = match request.language {
+            Language::Python => "debugpy",
+            Language::Bash => "bash",
+            Language::Tcsh | Language::Csh => "tcsh-tdb",
+            _ => "propertee2",
+        };
         self.request(
             "initialize",
             obj([
-                ("adapterID", "propertee2".into()),
+                ("adapterID", adapter.into()),
+                ("pathFormat", "path".into()),
                 ("linesStartAt1", true.into()),
                 ("columnsStartAt1", true.into()),
+                ("supportsRunInTerminalRequest", false.into()),
             ]),
         )?;
-        let debug = request.kind == Kind::Debug;
         let root = request
             .root
             .to_str()
-            .ok_or_else(|| io::Error::other("debug adapter requires a UTF-8 module root"))?;
-        // Some adapters acknowledge launch only after configurationDone.
-        self.send(
-            "launch",
-            obj([
-                ("program", self.output.program.into()),
-                ("moduleRoot", root.into()),
-                (
-                    "args",
-                    request
-                        .options
-                        .script_args
-                        .iter()
-                        .cloned()
-                        .map(Value::from)
-                        .collect::<Vec<_>>()
-                        .into(),
-                ),
-                ("props", request.options.props.clone().into()),
-                ("stopOnEntry", debug.into()),
-            ]),
-        )?;
+            .ok_or_else(|| io::Error::other("debug adapter requires a UTF-8 working directory"))?;
+        let args = request
+            .options
+            .script_args
+            .iter()
+            .cloned()
+            .map(Value::from)
+            .collect::<Vec<_>>();
+        let mut launch = obj([
+            ("program", self.output.program.into()),
+            ("args", args.into()),
+            ("stopOnEntry", (request.kind == Kind::Debug).into()),
+        ]);
+        if request.language.is_script() {
+            launch.insert("cwd", root.into());
+            if request.language == Language::Python {
+                launch.insert("console", "internalConsole".into());
+                launch.insert("redirectOutput", true.into());
+                launch.insert("subProcess", false.into());
+                if self.output.program != self.output.entry {
+                    let paths = python_path(&request.root)?;
+                    launch.insert(
+                        "env",
+                        obj([("PYTHONPATH", paths.to_string_lossy().into_owned().into())]).into(),
+                    );
+                }
+            }
+        } else {
+            launch.insert("moduleRoot", root.into());
+            launch.insert("props", request.options.props.clone().into());
+        }
+        self.send("launch", launch)?;
+        if request.language.is_script() {
+            self.wait_initialized()?;
+        }
+        Ok(())
+    }
+
+    fn session(&mut self, request: &Request, commands: Receiver<Control>) -> io::Result<i32> {
+        self.launch(request)?;
+        let debug = request.kind == Kind::Debug;
+        let temporary_entry = debug && !request.language.is_script();
         // ProperTee 0.5.1 ignores stopOnEntry. Temporary breakpoints find the first
         // executable line even when a newer runtime accepts syntax unknown to the editor.
         let mut entry_breaks = request.breaks.get(&None).cloned().unwrap_or_default();
         if debug {
             for (source, lines) in &request.breaks {
-                if source.is_some() {
-                    self.breakpoints(source.as_deref(), lines)?;
+                if let Some(path) = source.as_deref() {
+                    if request.language.is_script()
+                        && Language::of(Some(Path::new(path))) != request.language
+                    {
+                        continue;
+                    }
+                    self.breakpoints(Some(path), lines)?;
                 }
             }
+        }
+        if temporary_entry {
             let entry_points = request
                 .text
                 .lines()
@@ -319,6 +430,8 @@ impl Client<'_> {
                 .map(|(i, _)| (i + 1) as u32)
                 .collect();
             self.breakpoints(None, &entry_points)?;
+        } else if !entry_breaks.is_empty() && debug {
+            self.breakpoints(None, &entry_breaks)?;
         }
         self.request("configurationDone", Obj::new())?;
         let mut first = debug;
@@ -347,7 +460,7 @@ impl Client<'_> {
                         }
                     }
                     Control::Breakpoints(source, lines) => {
-                        if source.is_some() || !first {
+                        if source.is_some() || !first || !temporary_entry {
                             self.breakpoints(source.as_deref(), &lines)?;
                         } else {
                             entry_breaks = lines;
@@ -368,7 +481,7 @@ impl Client<'_> {
             match string(&frame, "event") {
                 "output" => self.output_event(&frame)?,
                 "stopped" => {
-                    if first {
+                    if first && temporary_entry {
                         self.breakpoints(None, &entry_breaks)?;
                     }
                     let body = as_map(frame.get("body"));

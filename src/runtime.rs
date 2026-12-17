@@ -1,13 +1,17 @@
+mod checks;
+pub mod formatter;
+
+pub use checks::{CheckResult, SyntaxCheck};
+
 use crate::execution::Location;
 use crate::file::temporary_file;
-use crate::language::script_source;
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub enum Selection {
@@ -126,109 +130,11 @@ pub fn runtime_options(runtime: &Path, cancelled: impl Fn() -> bool) -> io::Resu
     }
 }
 
-pub enum CheckResult {
-    Builtin,
-    Passed,
-    Diagnostic(String, Option<(u32, u32)>),
-}
-
-pub struct SyntaxCheck {
-    runtime: PathBuf,
-    root: PathBuf,
-    snapshot: Temporary,
-    capture: Temporary,
-    child: Child,
-    probing: bool,
-    pub revision: u64,
-    pub path: PathBuf,
-}
-
-impl SyntaxCheck {
-    pub fn start(runtime: &Path, path: &Path, text: &str, revision: u64) -> io::Result<Self> {
-        let root = std::path::absolute(path)?
-            .parent()
-            .unwrap_or(Path::new("."))
-            .to_owned();
-        let snapshot = Temporary::snapshot(&script_source(text))?;
-        let (capture, file) = Temporary::create()?;
-        let child = Command::new(runtime)
-            .process_group(0)
-            .arg("--help")
-            .stdin(Stdio::null())
-            .stdout(file)
-            .stderr(Stdio::null())
-            .spawn()?;
-        Ok(Self {
-            runtime: runtime.to_owned(),
-            root,
-            snapshot,
-            capture,
-            child,
-            probing: true,
-            revision,
-            path: path.to_owned(),
-        })
-    }
-
-    pub fn poll(&mut self) -> io::Result<Option<CheckResult>> {
-        let Some(status) = self.child.try_wait()? else {
-            return Ok(None);
-        };
-        let mut bytes = Vec::new();
-        File::open(&self.capture.0)?
-            .take(65536)
-            .read_to_end(&mut bytes)?;
-        let text = String::from_utf8_lossy(&bytes);
-        if self.probing {
-            if !status.success() {
-                return Err(io::Error::other(format!(
-                    "runtime --help failed ({status})"
-                )));
-            }
-            if !lists_option(&text, "--check") {
-                return Ok(Some(CheckResult::Builtin));
-            }
-            let file = File::create(&self.capture.0)?;
-            self.child = Command::new(&self.runtime)
-                .process_group(0)
-                .arg("--check")
-                .arg("--module-root")
-                .arg(&self.root)
-                .arg(&self.snapshot.0)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(file)
-                .spawn()?;
-            self.probing = false;
-            return Ok(None);
-        }
-        if status.success() {
-            return Ok(Some(CheckResult::Passed));
-        }
-        let entry = self.path.to_string_lossy();
-        let message = text
-            .trim()
-            .replace(self.snapshot.0.to_string_lossy().as_ref(), &entry);
-        let at = diagnostic_location(&message, &entry)
-            .filter(|at| at.source == entry)
-            .map(|at| (at.line, at.column));
-        let message = if message.is_empty() {
-            format!("runtime --check failed ({status})")
-        } else {
-            message
-        };
-        Ok(Some(CheckResult::Diagnostic(message, at)))
-    }
-}
-
-impl Drop for SyntaxCheck {
-    fn drop(&mut self) {
-        // Repeated checks, closing a tab and quitting all release the checker and its files.
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-            let _ = self.child.wait();
-        }
-    }
+fn bash_diagnostic(message: &str) -> Option<(&str, u32, &str)> {
+    let (source, tail) = message.rsplit_once(": line ")?;
+    let (number, detail) = tail.split_once(": ")?;
+    let line = number.parse().ok()?;
+    (line > 0).then_some((source, line, detail))
 }
 
 // Both the bundled engine and the CLI report one-based character columns.
@@ -246,6 +152,28 @@ pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
     }
 
     let message = message.strip_prefix("[stderr] ").unwrap_or(message);
+    if let Some((path, line, _)) =
+        bash_diagnostic(message).filter(|(path, _, _)| Path::new(path).is_absolute())
+    {
+        return Some(Location {
+            source: path.into(),
+            line,
+            column: 0,
+        });
+    }
+    if let Some(frame) = message.trim_start().strip_prefix("File \"") {
+        let (path, tail) = frame.rsplit_once("\", line ")?;
+        let line = tail
+            .split_once(", in ")
+            .map_or(tail, |(n, _)| n)
+            .parse()
+            .ok()?;
+        return (line > 0 && Path::new(path).is_absolute()).then(|| Location {
+            source: path.into(),
+            line,
+            column: 0,
+        });
+    }
     let message = [
         "Runtime error: ",
         "[HANDLER ERROR] ",

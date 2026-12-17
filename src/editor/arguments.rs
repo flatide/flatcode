@@ -140,6 +140,7 @@ impl From<SavedLaunch<'_>> for LaunchFields {
 
 pub struct ArgumentPrompt {
     pub kind: Kind,
+    propertee: bool,
     pub selected: Option<usize>,
     pub field: ArgumentField,
     pub values: LaunchFields,
@@ -147,9 +148,10 @@ pub struct ArgumentPrompt {
 }
 
 impl ArgumentPrompt {
-    fn new(kind: Kind) -> Self {
+    fn new(kind: Kind, propertee: bool) -> Self {
         Self {
             kind,
+            propertee,
             selected: None,
             field: ArgumentField::Args,
             values: LaunchFields::default(),
@@ -158,7 +160,7 @@ impl ArgumentPrompt {
     }
 
     pub fn row_at(&self, count: usize, height: usize, row: usize) -> Option<ArgumentRow> {
-        let controls = 3.min(height);
+        let controls = if self.propertee { 3.min(height) } else { 0 };
         let rows = 5.min(height - controls).min(count);
         let offset = row.checked_sub(height - rows - controls)?;
         if offset < controls {
@@ -170,8 +172,14 @@ impl ArgumentPrompt {
         (row < height).then(|| ArgumentRow::History(end - rows + offset - controls))
     }
 
-    pub fn history_label(line: &str) -> String {
-        SavedLaunch::read(line).map_or_else(String::new, |saved| saved.label())
+    pub fn history_label(&self, line: &str) -> String {
+        SavedLaunch::read(line).map_or_else(String::new, |saved| {
+            if self.propertee {
+                saved.label()
+            } else {
+                saved.args.to_owned()
+            }
+        })
     }
 
     pub fn option_label(&self, field: ArgumentField) -> String {
@@ -209,7 +217,7 @@ impl ArgumentPrompt {
     pub(super) fn key(&mut self, key: KeyEvent, entries: &[String]) {
         match key.code {
             KeyCode::Up | KeyCode::Down => self.navigate(key.code == KeyCode::Up, entries),
-            KeyCode::Tab | KeyCode::BackTab => {
+            KeyCode::Tab | KeyCode::BackTab if self.propertee => {
                 let back =
                     key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
                 let step = if back { FIELDS.len() - 1 } else { 1 };
@@ -247,6 +255,12 @@ impl ArgumentPrompt {
                 .into(),
             None => mem::take(&mut self.draft),
         };
+        if !self.propertee {
+            self.values = LaunchFields {
+                args: mem::take(&mut self.values.args),
+                ..Default::default()
+            };
+        }
         self.selected = index;
     }
 }
@@ -257,7 +271,8 @@ impl Editor {
         if let Err(e) = self.argument_history.refresh() {
             self.message = format!("Cannot load argument history: {e}");
         }
-        self.panel = Panel::Arguments(ArgumentPrompt::new(kind));
+        let propertee = !self.tabs[self.execution_tab()].language().is_script();
+        self.panel = Panel::Arguments(ArgumentPrompt::new(kind, propertee));
     }
 
     pub(super) fn submit_arguments(&mut self, mut prompt: ArgumentPrompt) {

@@ -1,7 +1,7 @@
 use crate::buffer::{cell_width, display_width, Side};
 use crate::editor::{
-    ArgumentField, ArgumentPrompt, ArgumentRow, BrowserPurpose, Editor, FileBrowser, Input, Mode,
-    Panel, PromptKind, Repaint, ResizablePane,
+    ArgumentField, ArgumentRow, BrowserPurpose, Editor, FileBrowser, Input, Mode, Panel,
+    PromptKind, Repaint, ResizablePane,
 };
 use crate::execution::{DebugPane, Execution, Kind, State};
 use crate::language::{matching_bracket, Completion, Signature};
@@ -52,7 +52,7 @@ const HELP: &[&str] = &[
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Drag vertical divider to resize panes   Alt+Shift+Left/Right Move divider",
     "F11/s Step into calls and imports   F10/n Step over   Shift+F11/o Step out",
-    "Paused or finished   e Evaluate   Enter Submit   Esc Back   Tab Variables",
+    "Paused or after ProperTee finishes   e Evaluate   Enter Submit   Esc Back",
     "Tab Switch scroll focus   Drag Variables to copy",
     "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
@@ -69,6 +69,9 @@ const HELP: &[&str] = &[
     "i a I A  Insert    o O  Open line    Esc  Return to normal",
     "x dd  Delete   12dd  Delete 12 lines   yy p  Copy/paste   u Ctrl+R  Undo/redo",
     "/  Find    n N  Repeat    :w  :wq  :q  :q!  :e path  :format  :check  :terminal",
+    "Python .py   F8 debugpy   F4 Ruff   Tab with FLATCODE_PYTHON_LSP",
+    "Bash .sh/.bash   Ctrl+K bash -n   Tab names   F4 shfmt   F8 debug (Python 3)",
+    "tcsh .tsh/.tcsh or csh .csh   Tab names   F8 line debugger (requires Python 3)",
 ];
 
 #[derive(Default)]
@@ -1718,7 +1721,7 @@ impl View {
                             } else {
                                 "  "
                             };
-                            let label = ArgumentPrompt::history_label(&entries[i]);
+                            let label = prompt.history_label(&entries[i]);
                             text(out, &format!("{marker}{label}"), 0, width)?;
                         }
                         ArgumentRow::Option(ArgumentField::Props)
@@ -1956,6 +1959,10 @@ impl View {
                         "Alt+? or F1 Help   Ctrl+L Next pane   Ctrl+P Return to tabs   Ctrl+S Save"
                     } else if b.split_side().is_some() {
                         "Alt+? or F1 Help   Ctrl+L Switch pane   Ctrl+\\ Close split   Ctrl+S Save"
+                    } else if let Some(diagnostic) = &e.services.diagnostic {
+                        diagnostic
+                    } else if e.language().is_script() {
+                        "Alt+? or F1 Help ^T Shell ^S Save ^K Check F7 Run F8 Debug F9 Brk ^Q Quit"
                     } else if e.propertee().is_some() {
                         "Alt+? or F1 Help ^T Shell ^S Save F4 Fmt ^K Check F7 Run F8 Debug F9 Brk ^Q Quit"
                     } else {

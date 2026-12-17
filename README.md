@@ -1,6 +1,6 @@
 # Flatcode
 
-Linux 터미널에서 ProperTee 스크립트를 편집하는 풀스크린 에디터입니다. UTF-8 파일을 열고 저장하며, 일반 입력 모드와 vi 방식의 명령·입력·비주얼 모드를 제공합니다.
+Linux와 macOS 터미널에서 ProperTee, Python, Bash, tcsh/csh 스크립트를 편집·실행·디버깅하는 풀스크린 에디터입니다. UTF-8 파일을 열고 저장하며, 일반 입력 모드와 vi 방식의 명령·입력·비주얼 모드를 제공합니다.
 
 ## 빌드와 실행
 
@@ -14,7 +14,7 @@ Linux 터미널에서 ProperTee 스크립트를 편집하는 풀스크린 에디
 
 GNU/Linux ARM64에서는 `getconf GNU_LIBC_VERSION`으로 glibc 버전을 확인하세요. 다운로드한 파일에 실행 권한이 없으면 `chmod +x dist/flatcode-linux-aarch64-gnu`를 실행하세요.
 
-실행과 디버깅에 사용할 ProperTee 실행 파일을 지정할 수 있습니다. **명령줄 `--runtime`, 환경 변수 `FLATCODE_RUNTIME`, `PATH`에서 찾은 `propertee2`** 순서로 선택합니다. 같은 경로의 실행 파일을 교체하면 다음 실행부터 새 런타임이 적용됩니다. 별도 런타임이 없으면 기존 내장 엔진으로 실행합니다. 외부 런타임이 설치된 환경에서도 `flatcode --bundled`로 내장 엔진을 선택할 수 있습니다. 직접 지정한 경로를 열 수 없으면 오류를 표시합니다.
+ProperTee 실행 파일을 지정할 수 있습니다. Python과 셸 스크립트의 인터프리터는 [언어별로 따로 설정](#python과-셸-스크립트)합니다. **명령줄 `--runtime`, 환경 변수 `FLATCODE_RUNTIME`, `PATH`에서 찾은 `propertee2`** 순서로 선택합니다. 같은 경로의 실행 파일을 교체하면 다음 실행부터 새 런타임이 적용됩니다. 별도 런타임이 없으면 기존 내장 엔진으로 실행합니다. 외부 런타임이 설치된 환경에서도 `flatcode --bundled`로 내장 엔진을 선택할 수 있습니다. 직접 지정한 경로를 열 수 없으면 오류를 표시합니다.
 
 ```sh
 flatcode --runtime /opt/propertee/bin/propertee2 main.tee
@@ -96,7 +96,7 @@ Flatcode는 ProperTee Rust와 같은 BSD-3-Clause 라이선스로 배포합니�
 | `F4` 또는 `Alt+Shift+F` | 문서 전체 포맷 |
 | `Ctrl+K` | 편집 중인 스크립트의 문법 검사 |
 | `F7`, `F8`, `F9` | 스크립트 실행, 디버깅 시작·계속, 현재 줄 중단점 전환 |
-| `Ctrl+F7`, `Ctrl+F8` | ProperTee 실행 옵션과 스크립트 인자를 선택해 실행·디버깅 시작 |
+| `Ctrl+F7`, `Ctrl+F8` | 인자와 이력을 사용해 실행·디버깅 시작. ProperTee에서는 실행 옵션도 선택 |
 | `Ctrl+T` | 하단 터미널 열기·숨기기 |
 | `Ctrl+G` | 터미널을 열어 둔 채 편집기와 셸 사이에서 입력 포커스 전환 |
 | OUTPUT 제목줄 드래그, `Alt+Shift+↑`·`Alt+Shift+↓` | 출력 창 높이 조절. 셸이 닫혀 있으면 `Alt+↑`·`Alt+↓`도 사용 가능 |
@@ -136,7 +136,7 @@ ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Al
 
 상태줄에 `OSC 52 requested`가 보이면 편집기 내부 복사는 완료됐고, 시스템 클립보드 쓰기는 터미널에 요청한 상태입니다. ETX에서는 Flatcode를 실행한 셸에서 `echo "$DISPLAY"`를 확인하고 `xdpyinfo >/dev/null`로 같은 X 서버에 접속할 수 있는지 검사하세요. 인증 오류가 나오면 해당 ETX 세션의 Xauthority 설정을 확인하세요.
 
-코드를 잠시 비활성화하려면 범위를 선택하고 `Ctrl+/`를 누르세요. 들여쓰기 뒤에 tcsh/csh 파일은 `# `를, 그 밖의 파일은 `// `를 붙이고 빈 줄은 건너뜁니다. 이미 모든 줄이 주석이면 한 겹을 벗깁니다. 코드와 설명 주석이 섞인 범위에서도 같은 키를 두 번 누르면 원문으로 돌아옵니다. vi 명령 모드에서는 `:comment`로 코드 줄에만 주석을 추가하고 `:uncomment`로 주석을 한 겹 해제할 수 있습니다.
+코드를 잠시 비활성화하려면 범위를 선택하고 `Ctrl+/`를 누르세요. 들여쓰기 뒤에 Python과 셸 스크립트는 `# `를, 그 밖의 파일은 `// `를 붙이고 빈 줄은 건너뜁니다. 이미 모든 줄이 주석이면 한 겹을 벗깁니다. 코드와 설명 주석이 섞인 범위에서도 같은 키를 두 번 누르면 원문으로 돌아옵니다. vi 명령 모드에서는 `:comment`로 코드 줄에만 주석을 추가하고 `:uncomment`로 주석을 한 겹 해제할 수 있습니다.
 
 여러 화면에 걸친 범위는 시작점을 클릭하고 휠로 이동한 뒤 끝점에서 `Shift`+클릭하세요. 마우스 버튼을 놓고 스크롤하면 편집 커서와 선택 영역이 유지됩니다. 다시 입력하거나 방향키를 누르면 커서가 있는 줄이 보입니다. Mac 기본 터미널에서 스크롤 입력이 전달되지 않으면 보기 메뉴의 `Allow Mouse Reporting` 설정을 확인하세요. [Apple 터미널 사용 설명서](https://support.apple.com/guide/terminal/turn-on-mouse-reporting-trmlc69728a5/mac)
 
@@ -195,10 +195,65 @@ Mac 기본 터미널에서 SSH 화면을 직접 복사하려면 `⌘R`로 마우
 확장자의 대소문자는 구분하지 않습니다. `Ctrl+S` 또는 `F6`으로 이름을 정해 저장하면 새 확장자가 즉시 적용됩니다.
 
 - `.tee`, `.json` 파일에는 ProperTee 구문 강조와 문법 검사를 적용합니다.
-- `.tsh`, `.tcsh`, `.csh` 파일에는 tcsh/csh 제어문, 내장 명령, 변수, 숫자, 문자열, 주석을 색상으로 구분해 표시합니다. 큰따옴표 안의 `$HOME`은 변수로, 작은따옴표 안의 `$HOME`은 문자열로 표시합니다. ProperTee 문법 검사와 포매터, 자동완성은 꺼지며 `Tab`은 들여쓰기에 사용됩니다.
+- `.py` 파일에서는 Python 키워드, 내장 함수, 숫자, 주석과 여러 줄 문자열을 구분합니다.
+- `.sh`, `.bash` 파일은 Bash로 처리합니다. `.bashrc`, `.bash_profile`, `.bash_login`, `.bash_logout`, `.bash_aliases`와 첫 줄에 `#!/bin/bash` 또는 `#!/usr/bin/env bash`를 지정한 확장자 없는 파일도 인식합니다.
+- `.tsh`, `.tcsh`, `.csh` 파일에서는 셸 제어문, 내장 명령, 변수, 숫자, 문자열, 주석을 구분합니다. 큰따옴표 안의 `$HOME`은 변수로, 작은따옴표 안의 `$HOME`은 문자열로 표시합니다.
 - 그 밖의 파일과 이름 없는 새 문서는 흰색 일반 텍스트로 표시하고 문법 검사를 건너뜁니다. `Tab`은 들여쓰기에 사용됩니다.
 
 **괄호 짝 강조** — 일반 모드와 vi 모드에서 `()`, `{}`, `[]`의 여는 괄호나 닫는 괄호에 커서를 두면 짝을 굵은 글씨와 밑줄로 표시합니다. 구문 강조가 켜진 파일에서는 문자열·주석 안의 괄호를 건너뛰고 짝에 노란 배경을 더합니다. 일반 텍스트에서는 모든 괄호를 대상으로 합니다. `([)]`처럼 중첩 순서가 어긋나면 짝을 표시하지 않습니다.
+
+## Python과 셸 스크립트
+
+`Ctrl+K` 또는 vi의 `:check`는 저장하지 않은 버퍼를 실행 없이 검사합니다. 오류 위치가 있으면 해당 줄로 이동합니다. `F7`은 파일이 있는 폴더에서 실행하고, `F8`은 디버깅을 시작하거나 계속합니다. `Ctrl+F7`과 `Ctrl+F8`으로 인자를 입력할 수 있습니다. 예를 들어 `"two words" 한글`은 두 인자로 전달됩니다. ProperTee 전용 옵션은 적용되지 않습니다.
+
+| 파일 | 기본 실행 파일 | 실행 파일 지정 | 문법 검사 |
+| --- | --- | --- | --- |
+| `.py` | `python3` | `FLATCODE_PYTHON` | Python `compile()` |
+| `.sh`, `.bash` | `bash` | `FLATCODE_BASH` | `bash -n` |
+| `.tcsh`, `.tsh` | `tcsh` | `FLATCODE_TCSH` | `tcsh -f -n` 및 블록 검사 |
+| `.csh` | `csh` | `FLATCODE_CSH` | `csh -f -n` 및 블록 검사 |
+
+저장된 내용과 다르면 임시 복사본을 사용합니다. 이때 `__file__`이나 `$0`은 임시 경로일 수 있습니다. 표준 입력이 필요한 프로그램은 `Ctrl+T`로 하단 터미널을 열어 실행하세요. 디버깅 중에는 `F9`로 중단점을 설정하고 `F10`으로 한 줄씩 실행하며 `F12`로 중지합니다. `e`로 여는 Evaluate는 일시정지 중에 사용할 수 있습니다.
+
+### Python
+
+구문 강조, 문법 검사와 실행에는 별도 Python 패키지가 필요 없습니다. `F8`은 선택한 Python 환경에 설치된 `debugpy`를 사용합니다. `F4`는 `PATH`의 `ruff` 또는 `FLATCODE_RUFF`로 지정한 실행 파일을 사용합니다. 결과는 편집 버퍼에만 적용되며 한 번에 실행 취소할 수 있습니다.
+
+```sh
+export FLATCODE_PYTHON="$PWD/.venv/bin/python"
+"$FLATCODE_PYTHON" -m pip install debugpy ruff
+export FLATCODE_RUFF="$PWD/.venv/bin/ruff"
+# Pyright가 설치되어 있으면 선택적으로 사용
+export FLATCODE_PYTHON_LSP="pyright-langserver --stdio"
+flatcode main.py
+```
+
+`FLATCODE_PYTHON_LSP`를 지정하면 각 Python 탭에서 해당 언어 서버를 시작합니다. 편집 후 서버가 보낸 진단 중 우선순위가 높은 하나를 상태줄에 표시합니다. 식별자나 `.` 뒤에서 `Tab`을 눌러 후보를 찾고 `Enter`로 적용합니다. 단어 치환만 지원하며 스니펫과 추가 import 편집은 적용하지 않습니다.
+
+### Bash
+
+`Ctrl+K`로 현재 버퍼를 검사하면 Bash가 보고한 오류 줄로 이동합니다. 일반 실행과 검사 시 사용자 시작 파일과 `BASH_ENV`를 읽지 않습니다. `Tab`은 내장 명령, 키워드와 현재 문서에서 선언한 변수를 완성합니다. 예를 들어 `APP_NAME=demo`를 선언한 뒤 `$APP_N`에서 `Tab`을 누르면 `$APP_NAME`으로 완성됩니다.
+
+`F8`은 Python 3.9 이상과 Bash를 사용합니다. `F11`은 함수 진입, `F10`은 한 단계 실행, `Shift+F11`은 함수 복귀입니다. 일시정지 중 `e`를 눌러 `$name`, `$1`, `$#`, `$?` 같은 변수 값을 조회할 수 있습니다. 셸 명령이나 임의의 식은 평가하지 않습니다.
+
+내장 디버거는 Bash의 `DEBUG` 트랩을 사용합니다. 서브셸과 `source`로 읽은 파일 내부에서는 멈추지 않습니다. 디버그 실행은 `PIPESTATUS`에 영향을 주거나 스크립트 자체 트랩과 충돌할 수 있습니다. 이 동작에 의존하는 스크립트는 `F7`로 확인하세요.
+
+`F4` 포매팅은 `PATH`의 [shfmt](https://man.archlinux.org/man/extra/shfmt/shfmt.1.en) 또는 `FLATCODE_SHFMT`로 지정한 실행 파일을 사용합니다. 추가 진단과 자동완성은 [Bash Language Server](https://github.com/bash-lsp/bash-language-server)를 설치하고 아래와 같이 선택할 수 있습니다.
+
+```sh
+export FLATCODE_BASH_LSP="bash-language-server start"
+flatcode deploy.sh
+```
+
+### tcsh/csh
+
+`Tab`으로 내장 명령과 제어문, 현재 파일에서 선언한 변수 이름을 완성합니다. 셸이 위치를 보고하지 않는 오류는 메시지만 표시합니다. 일반적인 `if`, `foreach`, `while`, `switch`의 닫는 명령 누락도 검사합니다. 여기 문서(`<<`)가 있으면 추가 블록 검사는 생략합니다.
+
+`F8`은 Python 3.9 이상과 해당 셸을 사용합니다. Flatcode에 포함된 어댑터가 임시 복사본에 중단 지점을 삽입하므로 원본은 바뀌지 않습니다. 한 파일의 논리적 명령 줄 단위로 이동하고, `source`로 읽은 파일 내부에는 진입하지 않습니다. 여기 문서는 지원하지 않습니다. Evaluate에서 `$status`, `$argv[1]` 또는 Variables에 표시된 변수 이름을 입력해 값을 조회할 수 있습니다.
+
+### 외부 디버거 설정
+
+다른 표준 입출력 방식의 DAP 서버를 쓰려면 `FLATCODE_PYTHON_DAP`, `FLATCODE_BASH_DAP`, `FLATCODE_TCSH_DAP` 또는 `FLATCODE_CSH_DAP`에 실행 명령과 인자를 지정하세요. 명령은 셸 확장 없이 실행됩니다. 어댑터는 `launch`의 `program`, `cwd`, `args`, `stopOnEntry`와 `initialized` 이벤트, `configurationDone` 요청을 지원해야 합니다.
 
 ## ProperTee 편집
 
@@ -220,7 +275,7 @@ v0.40.0에서는 기존 `on error`와 `on stop`을 각각 `onerror`와 `onstop`�
 
 `Ctrl+K`를 누르면 저장이나 실행 없이 현재 버퍼의 문법과 처리기 위치 등 로드 시점의 규칙을 검사합니다. vi 명령 모드에서는 `:check`도 사용할 수 있습니다. 외부 런타임이 `--check`를 제공하면 해당 런타임으로 import까지 검사합니다. 이 옵션이 없는 0.5.1 배포본에서는 내장 검사기를 사용하고 결과에 `(bundled parser)`를 표시합니다. 검사를 통과하면 하단에 `Syntax OK`가 나타납니다. 오류가 있으면 커서가 첫 오류 위치로 이동하고 하단에 줄·열 번호와 원인이 표시됩니다.
 
-## 실행과 디버깅
+## ProperTee 실행과 디버깅
 
 `F7`은 **현재 편집 버퍼**를 새 ProperTee 런타임에서 실행합니다. 저장 전 수정과 이름 없는 문서도 실행할 수 있습니다. 내장 엔진과 `--show-result`를 제공하는 외부 런타임에서는 일반 실행 로그 뒤에 최종 결과도 표시됩니다. 예를 들어 `PRINT("log")` 다음 줄에서 `return 42`를 실행하면 로그와 반환값을 함께 볼 수 있습니다. 이전 외부 런타임은 기존 CLI 출력을 표시합니다. 최종 결과만 JSON으로 보려면 `--result-only`를 선택하세요. 오류에 현재 문서의 위치가 있으면 해당 줄에 `!`가 표시됩니다.
 
@@ -333,10 +388,14 @@ cargo test --locked
 cargo test --locked grapheme_edits
 cargo build --locked
 python3 tests/terminal.py
+python3 -B tests/adapters.py target/debug/flatcode
+python3 -B tests/lsp.py target/debug/flatcode
 ```
 
 외부 런타임의 실행·디버깅·문법 검사는 `python3 -B tests/terminal.py target/debug/flatcode --runtime /경로/propertee2`로 확인하세요.
 
-`cargo test`는 편집·저장 동작과 실제 런타임의 실행·디버깅을 검사합니다. 마지막 명령은 빌드된 실행 파일에 가상 터미널로 키를 보내 편집과 디버깅, 셸 탐색과 명령 중단, 창 크기 변경, 종료 후 터미널 복원을 확인합니다.
+`cargo test`는 편집·저장 동작과 실제 런타임의 실행·디버깅을 검사합니다. `tests/terminal.py`는 빌드된 실행 파일에 가상 터미널로 키를 보내 편집과 디버깅, 셸 탐색과 명령 중단, 창 크기 변경, 종료 후 터미널 복원을 확인합니다.
+
+`tests/adapters.py`는 설치된 인터프리터의 검사·실행과 셸 디버거, 모의 DAP 서버를 검증합니다. `tests/lsp.py`는 로컬 테스트 서버로 Python과 Bash의 진단과 자동완성을 확인합니다.
 
 `cargo test --locked --test x11_clipboard -- --ignored`는 전용 Xvfb 서버에서 한글·여러 줄·대용량 텍스트의 양방향 복사와 붙여넣기를 검사합니다. Flatcode의 `PATH`에서 복사 도구를 제외하고, 별도 클라이언트에는 `xclip`, `xsel` 또는 X Toolkit 개발 파일(Linux의 libXt, macOS의 XQuartz)을 사용합니다. Linux 배포 파일 자체를 검사할 때는 `xvfb-run -a python3 -B tests/terminal.py ./dist/flatcode --x11`을 실행하세요.

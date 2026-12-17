@@ -1,14 +1,21 @@
+mod bash;
 mod format;
+mod kind;
 mod lexer;
+pub mod lsp;
+mod python;
 mod signature;
-mod tcsh;
+pub(crate) mod tcsh;
 
+pub(crate) use format::line_ending;
+pub use kind::Language;
+pub(crate) use lexer::PieceKind;
 pub use signature::Signature;
 
 use crate::buffer::Buffer;
 use crate::file::ScriptFile;
 use crossterm::style::Color;
-use lexer::{pieces, Piece, PieceKind, KEYWORDS};
+use lexer::{pieces, Piece, KEYWORDS};
 use propertee_cli::file_module_resolver::FileModuleResolver;
 use propertee_core::ast::{FunctionDef, Import, StmtKind};
 use propertee_core::builtin::Builtins;
@@ -101,34 +108,44 @@ pub struct Token {
 
 pub enum Highlighting {
     ProperTee(Syntax),
+    Bash(Vec<Token>),
     Tcsh(Vec<Token>),
+    Python(Vec<Token>),
 }
 
 impl Highlighting {
     pub fn for_file(file: &ScriptFile, source: &str) -> Option<Self> {
-        if file.has_extension("tee") || file.has_extension("json") {
-            Some(Self::ProperTee(Syntax::new(source)))
-        } else if ["tsh", "tcsh", "csh"]
-            .iter()
-            .any(|ext| file.has_extension(ext))
-        {
-            Some(Self::Tcsh(tcsh::tokens(source)))
-        } else {
-            None
+        match Language::detect(file.path.as_deref(), source) {
+            Language::ProperTee | Language::Json => Some(Self::ProperTee(Syntax::new(source))),
+            Language::Bash => Some(Self::Bash(bash::tokens(source))),
+            Language::Tcsh | Language::Csh => Some(Self::Tcsh(tcsh::tokens(source))),
+            Language::Python => Some(Self::Python(python::tokens(source))),
+            Language::Plain => None,
         }
     }
 
     pub fn refresh(&mut self, source: &str) {
         match self {
             Self::ProperTee(syntax) => syntax.refresh(source),
+            Self::Bash(tokens) => *tokens = bash::tokens(source),
             Self::Tcsh(tokens) => *tokens = tcsh::tokens(source),
+            Self::Python(tokens) => *tokens = python::tokens(source),
+        }
+    }
+
+    pub fn complete(&self, source: &str, cursor: usize, path: Option<&Path>) -> Option<Completion> {
+        match self {
+            Self::ProperTee(syntax) => syntax.complete(source, cursor, path),
+            Self::Bash(tokens) => bash::complete(tokens, source, cursor),
+            Self::Tcsh(tokens) => tcsh::complete(tokens, source, cursor),
+            Self::Python(_) => None,
         }
     }
 
     pub fn tokens(&self) -> &[Token] {
         match self {
             Self::ProperTee(syntax) => &syntax.tokens,
-            Self::Tcsh(tokens) => tokens,
+            Self::Bash(tokens) | Self::Tcsh(tokens) | Self::Python(tokens) => tokens,
         }
     }
 }
@@ -495,7 +512,7 @@ pub fn format_json_buffer(buffer: &mut Buffer) -> Result<bool, String> {
     Ok(apply_format(buffer, &formatted))
 }
 
-fn apply_format(buffer: &mut Buffer, formatted: &str) -> bool {
+pub(crate) fn apply_format(buffer: &mut Buffer, formatted: &str) -> bool {
     let source = buffer.text();
     if formatted == source {
         return false;
