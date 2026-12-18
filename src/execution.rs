@@ -19,6 +19,7 @@ mod dap;
 mod external;
 mod final_frame;
 mod output;
+mod progress;
 pub use output::OutputHistory;
 
 const OUTPUT_LINES: usize = 1000;
@@ -323,6 +324,7 @@ fn emit_json_result(value: &Value, events: &SyncSender<Notice>) -> Result<(), Te
 }
 
 struct Request {
+    progress: Arc<progress::Progress>,
     language: Language,
     kind: Kind,
     text: String,
@@ -438,12 +440,13 @@ impl Request {
                     SimpleTaskRunner::new()
                 };
                 let resolver = Arc::new(resolver);
-                let engine = wiring::engine(
+                let mut engine = wiring::engine(
                     Arc::new(runner),
                     std::mem::take(&mut self.options.script_args),
                     &self.entry,
                     resolver.clone(),
                 );
+                engine.set_thread_observer(Some(self.progress.clone()));
                 self.execute(&engine, &resolver, &events, &cancel, commands)
             });
         let error_location = |e: &TeeError| {
@@ -535,6 +538,9 @@ pub struct Execution {
     pub state: State,
     // A mouse selection can keep this history while the worker appends new lines.
     pub output: Arc<OutputHistory>,
+    reports: Arc<progress::Progress>,
+    pub progress: progress::Snapshot,
+    progress_scroll: usize,
     pub images: OutputImages,
     pub pane: DebugPane,
     pub focused: bool, // Receives editor-side keys while the result pane has focus.
@@ -567,7 +573,9 @@ impl Execution {
             .as_deref()
             .map_or_else(|| "<memory>".into(), |p| p.to_string_lossy().into_owned());
         let language = Language::detect(path.as_deref(), source);
+        let reports = Arc::new(progress::Progress::default());
         let request = Request {
+            progress: reports.clone(),
             language,
             kind,
             text: match language {
@@ -604,6 +612,9 @@ impl Execution {
             entry,
             state: State::Running,
             output: Arc::new(OutputHistory::new(80)),
+            reports,
+            progress: progress::Snapshot::default(),
+            progress_scroll: 0,
             images: OutputImages::default(),
             pane: DebugPane::Output,
             focused: true,
@@ -825,6 +836,7 @@ impl Execution {
             }
         }
         self.worker.take();
+        self.reports.finish();
     }
 
     // A bounded batch keeps input responsive during an output-heavy run.
@@ -855,6 +867,8 @@ impl Execution {
                 }
                 Ok(Notice::Pause(_)) => {}
                 Ok(Notice::Ready) => {
+                    // An adapter held at the final frame won't send progressEnd for main.
+                    self.reports.finish();
                     if !matches!(self.state, State::Stopping) {
                         self.state = State::Finished;
                         self.pane = DebugPane::Output;
@@ -902,6 +916,10 @@ impl Execution {
                 }
                 Err(TryRecvError::Empty) => break,
             }
+            changed = true;
+        }
+        if let Some(progress) = self.reports.snapshot() {
+            self.progress = progress;
             changed = true;
         }
         changed

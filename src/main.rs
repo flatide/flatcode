@@ -49,6 +49,8 @@ Use --split a.tee b.tee [c.tee ...] to edit files side by side, or --split a.tee
 Use --vi to start in vi normal mode, or --standard for direct text entry.
 ProperTee runtime: --runtime PROGRAM, then FLATCODE_RUNTIME, then propertee2 in PATH.
 Use --bundled to select the built-in engine. Ctrl+K uses runtime --check when supported.
+For .tee files, Flatcode uses --lsp when available. FLATCODE_PROPERTEE_LSP overrides
+the server command. Set it to an empty string to disable the language server.
 Python (.py), Bash (.sh/.bash), tcsh (.tcsh/.tsh) and csh (.csh) use python3, bash,
 tcsh and csh on PATH. Override with FLATCODE_PYTHON, FLATCODE_BASH, FLATCODE_TCSH
 and FLATCODE_CSH. F8 needs debugpy for Python or Python 3 for the shell adapter.
@@ -71,7 +73,8 @@ In Output, double-click a path to open text in Flatcode or an image in flateyes
 For images, you can also drag the path and press Enter (m for a new window)
 In the editor, click to move the caret, drag or Shift+click to select, and press Ctrl+C to copy
 Double-click to select a word made of letters, digits and underscores
-Ctrl+click or Alt+click (Option on Mac) to follow a function call or open an Output path
+ProperTee: Alt+G go to definition    Alt+H or hover over a name for help    Esc dismiss
+Ctrl+click or Alt+click (Option on Mac) to go to a definition or open an Output path
 Ctrl+V paste from the system clipboard    Vi p/P paste from the editor register
 Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
@@ -260,9 +263,11 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>, session: bool) -> io:
         let execution_update = editor.poll_execution();
         // A mouse release can arrive in the same poll as a resize notification.
         let current_size = terminal::size()?;
-        let scrolled = current_size == size
-            && view.tick_selection(&mut editor, size, std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let scrolled = current_size == size && view.tick_selection(&mut editor, size, now);
+        let hover = current_size == size && view.tick_hover(&mut editor, now);
         if scrolled
+            || hover
             || repaint == Repaint::All
             || current_size != size
             || (!view.terminal_selection && execution_update)

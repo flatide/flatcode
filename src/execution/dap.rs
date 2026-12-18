@@ -1,5 +1,6 @@
 //! Stdio Debug Adapter Protocol client shared by the supported runtimes.
 use super::external::{python_path, Output};
+use super::progress::Progress;
 use super::{clipped, Control, DebugCommand, Kind, Location, Notice, Pause, Request};
 use crate::language::Language;
 use propertee_cli::dap_wire::{as_list, as_map, encode_frame, int_or_zero, obj, FrameReader};
@@ -52,6 +53,38 @@ pub(super) fn adapter(
 
 fn string<'a>(object: &'a Obj, key: &str) -> &'a str {
     object.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+// ProperTee uses one-based DAP thread ids. A worker can have the same
+// title as the main thread or a worker in another multi block.
+fn progress_id(body: &Obj) -> Option<u32> {
+    let id = string(body, "progressId").strip_prefix("thread-")?;
+    if !matches!(id.as_bytes().first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    id.parse().ok()
+}
+
+fn consume_progress(frame: &Obj, progress: &Progress) -> bool {
+    let event = string(frame, "event");
+    if !matches!(event, "progressStart" | "progressUpdate" | "progressEnd")
+        || string(frame, "type") != "event"
+    {
+        return false;
+    }
+    let body = as_map(frame.get("body"));
+    if let Some(id) = progress_id(&body) {
+        match event {
+            "progressStart" => progress.start(id, string(&body, "title"), string(&body, "message")),
+            "progressUpdate" => {
+                if let Some(message) = body.get("message").and_then(Value::as_str) {
+                    progress.update(id, message);
+                }
+            }
+            _ => progress.end(id),
+        }
+    }
+    true
 }
 
 struct Client<'a> {
@@ -351,16 +384,17 @@ impl Client<'_> {
             Language::Tcsh | Language::Csh => "tcsh-tdb",
             _ => "propertee2",
         };
-        self.request(
-            "initialize",
-            obj([
-                ("adapterID", adapter.into()),
-                ("pathFormat", "path".into()),
-                ("linesStartAt1", true.into()),
-                ("columnsStartAt1", true.into()),
-                ("supportsRunInTerminalRequest", false.into()),
-            ]),
-        )?;
+        let mut initialize = obj([
+            ("adapterID", adapter.into()),
+            ("pathFormat", "path".into()),
+            ("linesStartAt1", true.into()),
+            ("columnsStartAt1", true.into()),
+            ("supportsRunInTerminalRequest", false.into()),
+        ]);
+        if !request.language.is_script() {
+            initialize.insert("supportsProgressReporting", true.into());
+        }
+        self.request("initialize", initialize)?;
         let root = request
             .root
             .to_str()
@@ -525,10 +559,16 @@ pub(super) fn debug(
 ) -> io::Result<Option<i32>> {
     thread::scope(|scope| {
         let (tx, frames) = mpsc::sync_channel(8);
+        let progress = (!request.language.is_script()).then_some(request.progress.as_ref());
         scope.spawn(move || {
             let mut reader = FrameReader::new(BufReader::new(stdout));
             loop {
                 let frame = match reader.read_message() {
+                    // A tight loop can report thousands of changes during a single
+                    // request. Keep only the latest per thread, even during evaluate.
+                    Ok(Some(frame)) if progress.is_some_and(|p| consume_progress(&frame, p)) => {
+                        continue;
+                    }
                     Ok(Some(frame))
                         if string(&frame, "type") == "response"
                             // An invalid expression is a normal reply to the REPL.
@@ -563,4 +603,61 @@ pub(super) fn debug(
         kill();
         result.map(Some)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_routes_by_dap_id_even_when_a_worker_is_named_main() {
+        let progress = Progress::default();
+        let event = |name: &str, id: &str, message: Option<&str>| {
+            let mut body = obj([("progressId", id.into())]);
+            if name == "progressStart" {
+                body.insert("title", "main".into());
+            }
+            if let Some(text) = message {
+                body.insert("message", text.into());
+            }
+            let frame = obj([
+                ("type", "event".into()),
+                ("event", name.into()),
+                ("body", body.into()),
+            ]);
+            consume_progress(&frame, &progress)
+        };
+        assert!(!event("stopped", "thread-1", None));
+        assert!(event("progressStart", "thread-1", Some("preparing")));
+        assert!(event("progressStart", "thread-12", Some("복사")));
+        assert!(event("progressUpdate", "thread-1", Some("running")));
+        assert!(event("progressUpdate", "thread-12", Some("완료")));
+        let current = progress.snapshot().unwrap();
+        assert_eq!(current.main.as_deref(), Some("running"));
+        assert_eq!(current.workers.len(), 1);
+        let worker = &current.workers[0];
+        assert_eq!(worker.id, 12);
+        assert_eq!(worker.key, "main");
+        assert_eq!(worker.message, "완료");
+        assert!(!worker.ended);
+        assert!(event("progressEnd", "thread-12", None));
+        let done = progress.snapshot().unwrap();
+        assert!(done.workers[0].ended);
+        assert_eq!(done.workers[0].message, "완료");
+        assert_eq!(done.main.as_deref(), Some("running"));
+    }
+
+    #[test]
+    fn malformed_progress_ids_cannot_alias_a_thread() {
+        for id in [
+            "thread-0",
+            "thread-01",
+            "thread-+1",
+            "thread-4294967296",
+            "task-1",
+            "",
+        ] {
+            assert_eq!(progress_id(&obj([("progressId", id.into())])), None, "{id}");
+        }
+    }
 }

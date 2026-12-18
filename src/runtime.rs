@@ -69,6 +69,7 @@ fn lists_option(help: &str, option: &str) -> bool {
 
 #[derive(Default)]
 pub struct RuntimeOptions {
+    pub lsp: bool,
     pub show_result: bool,
     pub dap: bool,
     pub dap_show_shell: bool,
@@ -78,6 +79,7 @@ pub struct RuntimeOptions {
 impl RuntimeOptions {
     fn from_help(help: &str) -> Self {
         let mut options = Self {
+            lsp: lists_option(help, "--lsp"),
             show_result: lists_option(help, "--show-result"),
             ..Self::default()
         };
@@ -209,6 +211,12 @@ pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
 #[cfg(test)]
 mod tests {
     use super::RuntimeOptions;
+
+    #[test]
+    fn only_an_advertised_lsp_option_starts_the_server() {
+        assert!(RuntimeOptions::from_help("  --lsp   Language Server Protocol").lsp);
+        assert!(!RuntimeOptions::from_help("  --dap   see also --lsp\n  --lsp-log FILE").lsp);
+    }
 
     #[test]
     fn dap_flags_are_detected_independently_of_script_options() {

@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "flatcode"
-version = "1.18.1"
+version = "1.19.0"
 dependencies = [
  "alacritty_terminal",
  "crossterm",
@@ -381,14 +381,14 @@ dependencies = [
 
 [[package]]
 name = "propertee-cli"
-version = "0.5.1"
+version = "0.11.0"
 dependencies = [
  "propertee-core",
 ]
 
 [[package]]
 name = "propertee-core"
-version = "0.5.1"
+version = "0.11.0"
 dependencies = [
  "regex",
 ]

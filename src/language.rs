@@ -5,6 +5,7 @@ mod lexer;
 pub mod lsp;
 mod python;
 mod signature;
+mod symbols;
 pub(crate) mod tcsh;
 
 pub(crate) use format::line_ending;
@@ -202,10 +203,7 @@ impl Syntax {
                         Color::Yellow
                     }
                     PieceKind::Keyword => Color::Magenta,
-                    // External runtimes support PROGRESS before the bundled engine does.
-                    PieceKind::Identifier if text == "PROGRESS" || self.is_builtin(text) => {
-                        Color::Cyan
-                    }
+                    PieceKind::Identifier if self.is_builtin(text) => Color::Cyan,
                     PieceKind::Integer => Color::Yellow,
                     PieceKind::String => Color::Green,
                     PieceKind::LineComment | PieceKind::BlockComment => Color::DarkGrey,
@@ -329,7 +327,11 @@ impl Syntax {
         )
     }
 
-    pub fn complete(&self, source: &str, cursor: usize, path: Option<&Path>) -> Option<Completion> {
+    pub(crate) fn completion_context<'a>(
+        &self,
+        source: &'a str,
+        cursor: usize,
+    ) -> Option<(Range<usize>, Option<&'a str>)> {
         let index = self.tokens.partition_point(|t| t.piece.end < cursor);
         let word = &self.tokens.get(index)?.piece;
         let is_name = |p: &Piece| matches!(p.kind, PieceKind::Identifier | PieceKind::Keyword);
@@ -348,8 +350,13 @@ impl Syntax {
         } else {
             return None;
         };
+        Some((range, self.qualifier(source, before)))
+    }
+
+    pub fn complete(&self, source: &str, cursor: usize, path: Option<&Path>) -> Option<Completion> {
+        let (range, alias) = self.completion_context(source, cursor)?;
         let prefix = &source[range.start..cursor];
-        if let Some(alias) = self.qualifier(source, before) {
+        if let Some(alias) = alias {
             let mut choices: Vec<_> = path
                 .and_then(|path| self.module_functions(source, path, alias))
                 .into_iter()
@@ -371,7 +378,7 @@ impl Syntax {
         let names = self
             .tokens
             .iter()
-            .filter(|t| t.piece.kind == PieceKind::Identifier && t.piece.start != word.start)
+            .filter(|t| t.piece.kind == PieceKind::Identifier && t.piece.start != range.start)
             .map(|t| t.piece.text(source));
         let mut choices: Vec<_> = KEYWORDS
             .iter()
@@ -513,6 +520,13 @@ pub fn format_buffer(buffer: &mut Buffer) -> Result<bool, String> {
 pub fn format_json_buffer(buffer: &mut Buffer) -> Result<bool, String> {
     let formatted = format::json(buffer.text())?;
     Ok(apply_format(buffer, &formatted))
+}
+
+pub(crate) fn apply_propertee_format(buffer: &mut Buffer, formatted: &str) -> Result<bool, String> {
+    if !format::signature(buffer.text()).eq(format::signature(formatted)) {
+        return Err("Format stopped because it would change the script’s tokens.".into());
+    }
+    Ok(apply_format(buffer, formatted))
 }
 
 pub(crate) fn apply_format(buffer: &mut Buffer, formatted: &str) -> bool {

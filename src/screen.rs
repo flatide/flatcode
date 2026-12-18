@@ -4,7 +4,7 @@ use crate::editor::{
     PromptKind, Repaint, ResizablePane,
 };
 use crate::execution::{DebugPane, Execution, Kind, State};
-use crate::language::{matching_bracket, Completion, Signature};
+use crate::language::{matching_bracket, Completion, Language, Signature};
 use alacritty_terminal::grid::{Dimensions, Row};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
@@ -48,6 +48,7 @@ const HELP: &[&str] = &[
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Wheel Scroll   Drag terminal text to copy   Drag a pane title to resize",
     "Output   Click error to jump   Double-click path to open   Drag to copy",
+    "Progress   Main stays pinned   Wheel or [ / ] scroll through worker threads",
     "Selected image path   Enter Open   m New window",
     "F7 Run   F8 Debug/continue   Ctrl+F7/Ctrl+F8 Options and args   F9 Break   F12 Stop",
     "Drag vertical divider to resize panes   Alt+Shift+Left/Right Move divider",
@@ -56,6 +57,8 @@ const HELP: &[&str] = &[
     "Tab Switch scroll focus   Drag Variables to copy",
     "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
+    "ProperTee .tee   Automatic diagnostics and highlighting with propertee2 --lsp",
+    "ProperTee   Alt+G Definition   Alt+H or hover over a name for help   Esc Dismiss",
     "Ctrl+click / Alt+click (Option on Mac)   Go to definition or open Output path",
     "(  Show parameters   Esc  Hide hint   Alt+Shift+Up/Down  Resize Output",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
@@ -79,6 +82,7 @@ pub struct View {
     drag: Option<MouseDrag>,
     clicks: ClickTracker,
     edge_scroll: Option<EdgeScroll>,
+    hover: Option<HoverTarget>,
     pub terminal_selection: bool,
     shell_offset: usize,
     shell_hint: String,
@@ -155,6 +159,13 @@ struct EdgeScroll {
     pointer: CellPosition,
     step: EdgeStep,
     next: Instant,
+}
+
+struct HoverTarget {
+    tab: usize,
+    revision: u64,
+    at: usize,
+    deadline: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -296,16 +307,19 @@ struct PaneLayout {
     source: SourceLayout,
     variables: Range<usize>, // columns within the source rows, excluding the divider
     execution: Range<usize>,
+    output: Range<usize>, // selectable log rows below the title and progress
     terminal: Range<usize>,
 }
 
 impl PaneLayout {
     fn debug_text_area(&self, pane: DebugPane, width: u16) -> (Range<usize>, Range<usize>) {
-        let (rows, cols) = match pane {
-            DebugPane::Variables => (&self.source.rows, self.variables.clone()),
-            DebugPane::Output => (&self.execution, 0..usize::from(width)),
-        };
-        (rows.start.saturating_add(1)..rows.end, cols)
+        match pane {
+            DebugPane::Variables => (
+                self.source.rows.start + 1..self.source.rows.end,
+                self.variables.clone(),
+            ),
+            DebugPane::Output => (self.output.clone(), 0..usize::from(width)),
+        }
     }
 
     fn new(e: &mut Editor, (width, height): (u16, u16)) -> Self {
@@ -320,6 +334,10 @@ impl PaneLayout {
             0
         };
         let execution_start = terminal_start - execution_rows;
+        let progress = e
+            .visible_execution()
+            .map_or(0, |run| run.progress_height(execution_rows));
+        let output_start = (execution_start + 1 + progress).min(terminal_start);
         let width = usize::from(width);
         let variables_width = e.variables_width(width);
         let variables = width - variables_width..width;
@@ -328,6 +346,7 @@ impl PaneLayout {
             source: SourceLayout::new(e, source_width, body.start..execution_start),
             variables,
             execution: execution_start..terminal_start,
+            output: output_start..terminal_start,
             terminal: terminal_start..body.end,
         }
     }
@@ -588,6 +607,104 @@ fn signature_hint(
     queue!(out, SetAttribute(Attribute::Reset))
 }
 
+// Wrap by display cells, preferring whitespace and preserving combining sequences.
+fn hover_lines(message: &str, width: usize, limit: usize) -> Vec<&str> {
+    let mut lines = Vec::new();
+    for mut rest in message.lines() {
+        loop {
+            let mut cells = 0;
+            let mut space = None;
+            let mut end = rest.len();
+            for (byte, g) in rest.grapheme_indices(true) {
+                if byte > 0 && g.trim().is_empty() {
+                    space = Some(byte);
+                }
+                cells += cell_width(g, cells);
+                if byte > 0 && cells > width {
+                    end = space.unwrap_or(byte);
+                    break;
+                }
+            }
+            lines.push(rest[..end].trim_end());
+            if lines.len() >= limit {
+                return lines;
+            }
+            rest = rest[end..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    lines
+}
+
+fn hover_popup(
+    out: &mut impl Write,
+    message: &str,
+    (col, row): (usize, usize),
+    pane: &SourcePane,
+    rows: &Range<usize>,
+    (width, height): (usize, usize),
+    colors: bool,
+) -> io::Result<()> {
+    let above = row - rows.start;
+    let below = rows.end - row - 1;
+    if rows.len() < 2 || pane.width < 10 {
+        clear_row(out, height - 1)?;
+        text(out, message.lines().next().unwrap_or_default(), 0, width)?;
+        return Ok(());
+    }
+    let max_width = (pane.width - 2).min(68);
+    let limit = above.max(below).min(8);
+    let mut lines = hover_lines(message, max_width, limit + 1);
+    let clipped = lines.len() > limit;
+    lines.truncate(limit);
+    let content = lines
+        .iter()
+        .map(|s| display_width(s))
+        .max()
+        .unwrap_or(0)
+        .min(max_width);
+    if content == 0 {
+        return Ok(());
+    }
+    let x = col.min(pane.x + pane.width - content - 2);
+    let y = if below >= lines.len() {
+        row + 1
+    } else {
+        row - lines.len()
+    };
+    for (i, line) in lines.iter().enumerate() {
+        queue!(out, MoveTo(x as u16, (y + i) as u16))?;
+        if colors {
+            queue!(
+                out,
+                SetBackgroundColor(Color::DarkBlue),
+                SetForegroundColor(Color::White)
+            )?;
+        } else {
+            queue!(out, SetAttribute(Attribute::Reverse))?;
+        }
+        if i == 0 {
+            queue!(out, SetAttribute(Attribute::Bold))?;
+        }
+        write!(out, " ")?;
+        let truncate = clipped && i + 1 == lines.len();
+        let used = text(out, line, 0, content - usize::from(truncate))?;
+        if truncate {
+            write!(out, "…")?;
+        }
+        write!(
+            out,
+            "{:pad$}",
+            "",
+            pad = content + 1 - used - usize::from(truncate)
+        )?;
+        queue!(out, SetAttribute(Attribute::Reset))?;
+    }
+    Ok(())
+}
+
 fn shell_row(screen: &Grid<Cell>, y: usize) -> &Row<Cell> {
     &screen[Line(y as i32 - screen.display_offset() as i32)]
 }
@@ -767,9 +884,11 @@ fn draw_execution(
     out: &mut impl Write,
     run: &Execution,
     selection: Option<&DebugSelection>,
-    pane: &Range<usize>,
+    panes: &PaneLayout,
     width: usize,
+    colors: bool,
 ) -> io::Result<()> {
+    let pane = &panes.execution;
     if pane.is_empty() {
         return Ok(());
     }
@@ -788,6 +907,28 @@ fn draw_execution(
             header.push_str(&format!(" | {}", p.at.source));
         }
     }
+    let mut y = pane.start + 1;
+    let compact = y == panes.output.start;
+    let workers = run.visible_workers(pane.len());
+    if compact {
+        if let Some(main) = &run.progress.main {
+            header.push_str(&format!(" | main  {main}"));
+        } else if let Some(row) = run.progress.workers.first() {
+            header.push_str(&format!(" | T{}  {}  {}", row.id, row.key, row.message));
+        }
+    }
+    if workers.len() < run.progress.workers.len() {
+        if workers.is_empty() {
+            header.push_str(" | Expand Output for threads");
+        } else {
+            header.push_str(&format!(
+                " | Threads {}-{}/{}  [ ] or wheel",
+                workers.start + 1,
+                workers.end,
+                run.progress.workers.len()
+            ));
+        }
+    }
     if !run.focused {
         header.push_str("   Alt+O Focus   F12 Close");
     }
@@ -797,9 +938,48 @@ fn draw_execution(
     header.push_str("   Drag title to resize   Drag to copy   Double-click path to open");
     let used = text(out, &header, 0, width)?;
     write!(out, "{:pad$}", "", pad = width - used)?;
-    let rows = pane.start + 1..pane.end;
-    let first = run.first_row(DebugPane::Output, rows.len());
-    for (i, y) in rows.enumerate() {
+    let mut progress_row = |label: &str, message: &str, ended: bool| -> io::Result<()> {
+        clear_row(out, y)?;
+        if colors {
+            queue!(
+                out,
+                SetForegroundColor(if ended { Color::DarkGrey } else { Color::Cyan })
+            )?;
+        }
+        let prefix = if y == pane.start + 1 {
+            "Progress  "
+        } else {
+            "          "
+        };
+        let suffix = if ended && width >= 32 {
+            "  [ended]"
+        } else {
+            ""
+        };
+        let content = format!("{prefix}{label}  {message}");
+        let cells = width - suffix.len();
+        if display_width(&content) > cells {
+            text(out, &content, 0, cells.saturating_sub(1))?;
+            write!(out, "…")?;
+        } else {
+            text(out, &content, 0, cells)?;
+        }
+        write!(out, "{suffix}")?;
+        y += 1;
+        Ok(())
+    };
+    if let Some(main) = run.progress.main.as_deref().filter(|_| !compact) {
+        progress_row("main", main, false)?;
+    }
+    for row in &run.progress.workers[workers] {
+        progress_row(
+            &format!("T{}  {}", row.id, row.key),
+            &row.message,
+            row.ended,
+        )?;
+    }
+    let first = run.first_row(DebugPane::Output, panes.output.len());
+    for (i, y) in panes.output.clone().enumerate() {
         clear_row(out, y)?;
         if let Some(selection) = selection {
             selection.draw_row(out, i)?;
@@ -811,6 +991,77 @@ fn draw_execution(
 }
 
 impl View {
+    fn can_hover(&self, e: &Editor) -> bool {
+        !self.terminal_selection
+            && self.drag.is_none()
+            && matches!(e.panel, Panel::Editing)
+            && e.diff.is_none()
+            && !e.shell_focused()
+            && e.focused_execution().is_none()
+            && e.completion.is_none()
+            && e.signature.is_none()
+            && e.buffer.selection().is_none()
+            && e.language() == Language::ProperTee
+    }
+
+    fn hover_target(
+        &self,
+        e: &mut Editor,
+        mouse: MouseEvent,
+        size: (u16, u16),
+    ) -> Option<(usize, Range<usize>)> {
+        if !mouse.modifiers.is_empty() || !self.can_hover(e) {
+            return None;
+        }
+        let layout = PaneLayout::new(e, size).source;
+        let pane = layout.active();
+        if !layout.rows.contains(&usize::from(mouse.row))
+            || !(pane.x..pane.x + pane.width).contains(&usize::from(mouse.column))
+        {
+            return None;
+        }
+        let (at, on_text) = pane.hit(&e.buffer, (mouse.row, mouse.column), &layout.rows);
+        if !on_text {
+            return None;
+        }
+        Some((at, e.propertee()?.symbol_range(e.buffer.text(), at)?))
+    }
+
+    fn mouse_hover(&mut self, e: &mut Editor, mouse: MouseEvent, size: (u16, u16)) -> Update {
+        self.hover = None;
+        if let Some((at, range)) = self.hover_target(e, mouse, size) {
+            // Moving within the displayed name keeps its help open.
+            if e.hover().is_some_and(|(byte, _)| range.contains(&byte)) {
+                return Update::None;
+            }
+            self.hover = Some(HoverTarget {
+                tab: e.active_tab(),
+                revision: e.buffer.revision,
+                at,
+                deadline: Instant::now() + Duration::from_millis(500),
+            });
+        }
+        if e.clear_hover() {
+            Update::Redraw
+        } else {
+            Update::None
+        }
+    }
+
+    pub fn tick_hover(&mut self, e: &mut Editor, now: Instant) -> bool {
+        let Some(target) = self.hover.take_if(|h| now >= h.deadline) else {
+            return false;
+        };
+        if target.tab != e.active_tab()
+            || target.revision != e.buffer.revision
+            || !self.can_hover(e)
+        {
+            return false;
+        }
+        e.show_hover(target.at);
+        e.hover().is_some()
+    }
+
     fn selection_area(
         &self,
         panes: &PaneLayout,
@@ -862,11 +1113,16 @@ impl View {
     }
 
     pub fn poll_interval(&self, background: Option<Duration>) -> Option<Duration> {
+        let now = Instant::now();
         let drag = self
             .edge_scroll
             .as_ref()
-            .map(|s| s.next.saturating_duration_since(Instant::now()));
-        background.into_iter().chain(drag).min()
+            .map(|s| s.next.saturating_duration_since(now));
+        let hover = self
+            .hover
+            .as_ref()
+            .map(|h| h.deadline.saturating_duration_since(now));
+        background.into_iter().chain(drag).chain(hover).min()
     }
 
     pub fn tick_selection(&mut self, e: &mut Editor, size: (u16, u16), now: Instant) -> bool {
@@ -958,6 +1214,25 @@ impl View {
         {
             self.edge_scroll = None;
         }
+        if let Event::Mouse(mouse) = event {
+            if mouse.kind == MouseEventKind::Moved {
+                return self.mouse_hover(e, mouse, size);
+            }
+        }
+        if !matches!(event, Event::Key(k) if k.kind == KeyEventKind::Release) {
+            self.hover = None;
+        }
+        let closed = matches!(
+            event,
+            Event::Mouse(_) | Event::Resize(..) | Event::FocusLost
+        ) && e.clear_hover();
+        match self.handle_event(e, event, size) {
+            Update::None | Update::Shell if closed => Update::Redraw,
+            update => update,
+        }
+    }
+
+    fn handle_event(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> Update {
         let toggle_mouse = matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press
             && k.code == KeyCode::Char('m') && k.modifiers == KeyModifiers::ALT);
         if self.terminal_selection {
@@ -975,6 +1250,7 @@ impl View {
             && matches!(e.panel, Panel::Editing)
         {
             self.drag = None;
+            e.clear_hover();
             self.terminal_selection = true;
             return Update::TerminalSelection(true);
         }
@@ -1161,6 +1437,7 @@ impl View {
                 && panes.variables.is_empty()
             {
                 if let Some(boundary) = panes.source.keyboard_divider() {
+                    e.clear_hover();
                     let column = panes.source.divider_column(boundary);
                     let delta = if key.code == KeyCode::Left { -1 } else { 1 };
                     panes
@@ -1186,10 +1463,9 @@ impl View {
         let source_was_hidden = matches!(e.panel, Panel::Browser(_) | Panel::Help);
         let page = if let Some(run) = e.focused_execution() {
             match run.pane {
-                DebugPane::Output => panes.execution.len(),
-                DebugPane::Variables => panes.source.rows.len(),
+                DebugPane::Output => panes.output.len(),
+                DebugPane::Variables => panes.source.rows.len().saturating_sub(1),
             }
-            .saturating_sub(1)
         } else {
             panes.source.rows.len()
         };
@@ -1539,11 +1815,10 @@ impl View {
                 mouse.modifiers,
             );
         } else if let Some(run) = e.current_execution_mut() {
-            run.scroll_rows(
-                DebugPane::Output,
-                delta,
-                panes.execution.len().saturating_sub(1),
-            );
+            if y < panes.output.start {
+                return run.scroll_progress(delta.signum(), panes.execution.len());
+            }
+            run.scroll_rows(DebugPane::Output, delta, panes.output.len());
         }
         true
     }
@@ -1678,7 +1953,7 @@ impl View {
         let b = &e.buffer;
         let row = b.row();
         let col = b.column();
-        let source_cursor = active.cursor(b, col, &panes.source.rows);
+        let source_cursor = active.position(b, b.cursor(), col, &panes.source.rows);
         let editing = matches!(e.panel, Panel::Editing) && !shell_focused;
         let matching = if source_cursor.is_some()
             && editing
@@ -1759,8 +2034,9 @@ impl View {
                 out,
                 run,
                 debug_selection.filter(|s| s.pane() == DebugPane::Output),
-                &panes.execution,
+                &panes,
                 width,
+                colors,
             )?;
         }
         if let Some(screen) = screen {
@@ -1955,12 +2231,12 @@ impl View {
                 } else {
                     let hint = if !e.message.is_empty() {
                         &e.message
+                    } else if let Some(diagnostic) = &e.services.diagnostic {
+                        diagnostic
                     } else if e.file_panes {
                         "Alt+? or F1 Help   Ctrl+L Next pane   Ctrl+P Return to tabs   Ctrl+S Save"
                     } else if b.split_side().is_some() {
                         "Alt+? or F1 Help   Ctrl+L Switch pane   Ctrl+\\ Close split   Ctrl+S Save"
-                    } else if let Some(diagnostic) = &e.services.diagnostic {
-                        diagnostic
                     } else if e.language().is_script() {
                         "Alt+? or F1 Help ^T Shell ^S Save ^K Check F7 Run F8 Debug F9 Brk ^Q Quit"
                     } else if e.propertee().is_some() {
@@ -1969,7 +2245,21 @@ impl View {
                         "Alt+? or F1 Help ^T Shell ^S Save ^O Open ^F Find ^Q Quit"
                     };
                     text(out, hint, 0, width)?;
-                    if let (Some(signature), Some((x, y))) = (
+                    if let Some((at, message)) = e.hover() {
+                        if let Some(anchor) =
+                            active.position(b, at, b.column_at(at), &panes.source.rows)
+                        {
+                            hover_popup(
+                                out,
+                                message,
+                                anchor,
+                                active,
+                                &panes.source.rows,
+                                (width, height),
+                                colors,
+                            )?;
+                        }
+                    } else if let (Some(signature), Some((x, y))) = (
                         e.signature
                             .as_ref()
                             .filter(|_| e.message.is_empty() && b.selection().is_none()),
@@ -2026,6 +2316,67 @@ mod tests {
     use alacritty_terminal::term::test::TermSize;
     use alacritty_terminal::Term;
     use vte::ansi::Processor;
+
+    #[test]
+    fn hover_wraps_words_and_wide_graphemes_without_splitting_clusters() {
+        let lines = hover_lines("one two\n한e\u{301}글\nnext", 4, 4);
+        assert_eq!(lines, ["one", "two", "한e\u{301}", "글"]);
+    }
+
+    #[test]
+    fn mouse_hover_wakes_once_only_for_source_names_and_preserves_the_caret() {
+        let file = crate::file::ScriptFile {
+            path: Some("hover.tee".into()),
+            original: Some("\"한\"\nPROGRESS(2)".into()),
+        };
+        let mut e = Editor::new(file, Mode::Standard);
+        let mut view = View::default();
+        let size = (40, 10);
+        let moved = |column, row| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        for (x, y) in [(4, 0), (0, 1), (11, 1), (22, 1), (4, 8)] {
+            view.handle(&mut e, moved(x, y), size);
+            assert!(view.poll_interval(None).is_none());
+        }
+        let now = Instant::now();
+        view.handle(&mut e, moved(4, 1), size);
+        assert!(view.poll_interval(None).is_some());
+        assert!(!view.tick_hover(&mut e, now));
+        assert!(view.tick_hover(&mut e, now + Duration::from_secs(1)));
+        assert_eq!(e.buffer.cursor(), 0);
+        assert!(view.poll_interval(None).is_none());
+        let mut frame = Vec::new();
+        view.draw(&mut frame, &mut e, size, false).unwrap();
+        assert!(String::from_utf8(frame)
+            .unwrap()
+            .contains("PROGRESS(value)"));
+        view.handle(&mut e, moved(5, 1), size);
+        assert!(e.hover().is_some());
+        assert!(matches!(
+            view.handle(&mut e, moved(0, 1), size),
+            Update::Redraw
+        ));
+        assert!(e.hover().is_none());
+        assert!(view.poll_interval(None).is_none());
+        view.handle(&mut e, moved(4, 1), size);
+        view.handle(&mut e, Event::Key(KeyCode::Right.into()), size);
+        assert!(view.poll_interval(None).is_none());
+        assert!(!view.tick_hover(&mut e, now + Duration::from_secs(2)));
+
+        e.buffer.open_split();
+        view.handle(&mut e, moved(4, 1), size);
+        assert!(view.poll_interval(None).is_none(), "inactive left pane");
+        view.handle(&mut e, moved(24, 1), size);
+        assert!(view.poll_interval(None).is_some(), "active right pane");
+        view.handle(&mut e, Event::FocusLost, size);
+        assert!(view.poll_interval(None).is_none());
+    }
 
     #[test]
     fn terminal_selection_snaps_to_wide_glyphs_and_joins_only_soft_wraps() {

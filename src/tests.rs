@@ -920,9 +920,11 @@ fn parameter_popup_highlights_the_argument_and_fits_a_narrow_split() {
     assert!(!screen.cell(1, x - 1).unwrap().inverse());
     assert_eq!(screen.cursor_position(), (0, 17));
     ctrl(&mut e, '\\');
-    typed(&mut e, "LEN(");
+    typed(&mut e, "PROGRESS(");
     let screen = rendered(&mut view, &mut e, (22, 8), false);
-    assert!(screen.contents_between(7, 0, 7, 22).contains("LEN(value)"));
+    assert!(screen
+        .contents_between(7, 0, 7, 22)
+        .contains("PROGRESS(value)"));
     assert_eq!(screen.contents_between(1, 10, 1, 11), "│");
 }
 
@@ -3565,6 +3567,54 @@ fn result_only_session(source: &str, kind: crate::execution::Kind) -> Box<Execut
             return e.execution.take().unwrap();
         }
     }
+}
+
+#[test]
+fn nested_monitor_progress_belongs_to_its_worker_and_leaves_result_json_intact() {
+    let script = r#"
+function owner() do
+    multi inner do
+        thread copy: PROGRESS(7)
+    monitor 20
+        PROGRESS("inner monitor")
+    end
+end
+PROGRESS("outer")
+multi jobs do
+    thread copy: owner()
+end
+return 12"#;
+    let run = result_only_session(script, crate::execution::Kind::Run);
+    assert!(matches!(run.state, State::Finished), "{:?}", run.output);
+    assert_eq!(run.output.iter().collect::<Vec<_>>(), ["12"]);
+    assert_eq!(run.progress.main.as_deref(), Some("outer"));
+    assert_eq!(run.progress.workers.len(), 2);
+    for worker in &run.progress.workers {
+        assert_eq!(worker.key, "copy");
+        assert!(worker.ended);
+        assert_eq!(
+            worker.message,
+            if worker.id == 2 { "inner monitor" } else { "7" }
+        );
+    }
+}
+
+#[test]
+fn cancelling_progress_leaves_the_last_values_without_an_idle_poll_timer() {
+    let mut e = editor(
+        "function worker() do PROGRESS(23) SLEEP(60000) end\nmulti jobs do thread one: worker() end",
+        Mode::Standard,
+    );
+    key(&mut e, KeyCode::F(7));
+    let run = wait_execution(&mut e, |r| !r.progress.workers.is_empty() || !r.active());
+    assert!(run.progress.main.is_none());
+    assert!(!run.progress.workers[0].ended);
+    ctrl(&mut e, 'c');
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Stopped));
+    assert!(run.progress.workers[0].ended);
+    assert_eq!(run.progress.workers[0].message, "23");
+    assert_eq!(e.poll_interval(), None);
 }
 
 #[test]

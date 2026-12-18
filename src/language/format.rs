@@ -207,7 +207,7 @@ fn token_text(piece: Piece, source: &str) -> &str {
     }
 }
 
-fn signature(source: &str) -> impl Iterator<Item = (PieceKind, &str)> {
+pub(super) fn signature(source: &str) -> impl Iterator<Item = (PieceKind, &str)> {
     pieces(source)
         .filter(|p| p.kind != PieceKind::Whitespace)
         .map(|p| (p.kind, token_text(p, source)))

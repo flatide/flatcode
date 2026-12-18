@@ -1,4 +1,4 @@
-"""Check Python and Bash diagnostics and completion on a PTY with a local stdio language server."""
+"""Exercise Flatcode on a PTY with a local stdio language server."""
 
 import json
 from pathlib import Path
@@ -26,7 +26,87 @@ def send(**fields):
     sys.stdout.buffer.flush()
 
 
+def action_server():
+    init = receive("initialize")
+    caps = init["params"]["capabilities"]["textDocument"]
+    assert caps["definition"]["linkSupport"] and "formatting" in caps and "hover" in caps
+    send(id=init["id"], result=dict(capabilities=dict(
+        definitionProvider=True, hoverProvider={}, documentFormattingProvider=True)))
+    receive("initialized")
+    doc = receive("textDocument/didOpen")["params"]["textDocument"]
+    assert doc["languageId"] == "propertee"
+    request = receive("textDocument/hover")
+    assert request["params"]["position"] == dict(line=0, character=0)
+    send(id=request["id"], result=dict(contents=dict(kind="plaintext", value="Server help for PROGRESS")))
+    request = receive("textDocument/formatting")
+    assert request["params"]["options"]["insertSpaces"]
+
+    def span(row, start, end):
+        return dict(start=dict(line=row, character=start), end=dict(line=row, character=end))
+
+    # Different from the built-in formatter so a local fallback cannot pass.
+    send(id=request["id"], result=[dict(range=span(0, i, i), newText="  ") for i in (11, 10)])
+    change = receive("textDocument/didChange")
+    assert change["params"]["contentChanges"] == [{"text": "PROGRESS(1  +  2)"}]
+    receive("textDocument/didSave")
+    request = receive("textDocument/formatting")
+    send(id=request["id"], result=[dict(range=span(0, 99, 100), newText=" ")])
+    request = receive("textDocument/formatting")
+    send(id=request["id"], result=[dict(range=span(0, 0, 8), newText="PRINT")])
+    delayed = receive("textDocument/definition")
+    send(method="textDocument/publishDiagnostics", params=dict(
+        uri=doc["uri"], version=change["params"]["textDocument"]["version"],
+        diagnostics=[dict(range=span(0, 0, 1), message="Waiting for navigation")]))
+    moved = receive("textDocument/hover")
+    assert moved["params"]["position"] == dict(line=0, character=1)
+    send(id=delayed["id"], result=dict(uri=doc["uri"], range=span(0, 5, 6)))
+    send(id=moved["id"], result=dict(contents="Still here"))
+    request = receive("textDocument/definition")
+    assert request["params"]["position"] == dict(line=0, character=0)
+    send(id=request["id"], result=[dict(
+        targetUri=Path("정의 #1.tee").resolve().as_uri(),
+        targetRange=span(1, 0, 22), targetSelectionRange=span(1, 9, 13))])
+    receive("textDocument/didOpen")
+    receive("textDocument/didClose")
+    receive("textDocument/didClose")
+    send(id=receive("shutdown")["id"], result=None)
+    receive("exit")
+
+
+def action_session(binary, root):
+    from terminal import Terminal
+    path = root / "actions.tee"
+    path.write_text("PROGRESS(1+2)")
+    (root / "정의 #1.tee").write_text("// source\nfunction work() do end", encoding="utf-8")
+    command = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), "--server", "tee"])
+    with Terminal(binary, root, "--standard", path.name, env={"FLATCODE_PROPERTEE_LSP": command}) as t:
+        t.expect("F1 Help")
+        t.send("\x1bh")
+        t.expect("Server help for PROGRESS")
+        t.send("\x1bOS")
+        t.expect("Formatted")
+        t.send("\x13")
+        t.expect("Saved " + path.name)
+        t.send("\x1bOS")
+        t.expect("Format stopped: invalid language server edits")
+        t.send("\x1bOS")
+        t.expect("Format stopped")
+        t.send("\x1bg")
+        t.expect("Waiting for navigation")
+        t.send("\x1b[C\x1bh")
+        frame = t.expect("Still here").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"Ln 1  Col 2" in frame, frame[-600:]
+        t.send("\x1b[H")
+        t.send("\x1bg")
+        t.expect("Ln 2  Col 10")
+        t.send("\x11")
+        t.exited()
+    assert path.read_text() == "PROGRESS(1  +  2)"
+
+
 def server(extension):
+    if extension == "tee":
+        return action_server()
     is_bash = extension == "sh"
     init = receive("initialize")
     send(id=init["id"], result=dict(capabilities=dict(textDocumentSync=1, completionProvider={})))
@@ -84,4 +164,5 @@ if __name__ == "__main__":
             binary = Path(sys.argv[1]).resolve()
             session(binary, Path(directory), "py", "FLATCODE_PYTHON_LSP", "print")
             session(binary, Path(directory), "sh", "FLATCODE_BASH_LSP", "printf")
-        print("Python and Bash LSP terminal sessions passed.")
+            action_session(binary, Path(directory))
+        print("Python, Bash and ProperTee LSP terminal sessions passed.")

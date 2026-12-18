@@ -229,6 +229,7 @@ struct OutputJump {
 
 pub struct Editor {
     pub runtime: Option<PathBuf>,
+    propertee_lsp: language::lsp::ProperTee,
     tabs: Vec<Document>,
     active: usize,
     output_jump: Option<OutputJump>,
@@ -349,6 +350,9 @@ impl Document {
     }
 
     fn reset_pending_input(&mut self) {
+        self.services.cancel_action();
+        self.services.cancel_completion();
+        self.services.cancel_signature();
         self.completion = None;
         self.signature = None;
         if let Some(run) = &mut self.execution {
@@ -461,6 +465,14 @@ impl Document {
     }
 
     fn format(&mut self) {
+        if self.services.action(language::lsp::Action::Format) {
+            self.message = "Formatting…".into();
+            return;
+        }
+        self.format_local();
+    }
+
+    fn format_local(&mut self) {
         let result = match self.language() {
             Language::Python | Language::Bash => return self.start_formatter(),
             Language::Json => language::format_json_buffer(&mut self.buffer),
@@ -475,6 +487,10 @@ impl Document {
                 return;
             }
         };
+        self.report_format(result);
+    }
+
+    fn report_format(&mut self, result: Result<bool, String>) {
         self.message = match result {
             Ok(true) => "Formatted".into(),
             Ok(false) => "Already formatted".into(),
@@ -574,11 +590,21 @@ impl Document {
         let source = self.buffer.text();
         let previous = self.signature.take();
         if self.mode.vi_command() || self.buffer.selection().is_some() {
+            self.services.cancel_signature();
             return;
         }
         // Trigger on the opening parenthesis and restore the outer call on ')'.
         // Merely browsing a file should not open popups.
-        if previous.is_some() || edited && source[..cursor].ends_with(['(', ')']) {
+        if previous.is_some()
+            || self.services.call.is_some()
+            || edited && source[..cursor].ends_with(['(', ')', ','])
+        {
+            if self.services.has_propertee() {
+                let context = self
+                    .propertee()
+                    .and_then(|s| s.signature_context(source, cursor));
+                self.services.request_signature(context, cursor);
+            }
             self.signature = self.propertee().and_then(|syntax| {
                 syntax.signature(source, cursor, self.file.path.as_deref(), previous)
             });
@@ -592,9 +618,16 @@ impl Document {
             }
             return;
         }
-        if self.services.complete(&self.buffer) {
+        if self
+            .services
+            .complete(&self.buffer, self.syntax.as_ref(), indent)
+        {
             return;
         }
+        self.complete_local(indent);
+    }
+
+    fn complete_local(&mut self, indent: bool) {
         if let Some(c) = self.syntax.as_ref().and_then(|syntax| {
             syntax.complete(
                 self.buffer.text(),
@@ -602,16 +635,20 @@ impl Document {
                 self.file.path.as_deref(),
             )
         }) {
-            match c.choices.len() {
-                0 => self.message = "No completions".into(),
-                1 if c.range.start != self.buffer.cursor() => self.apply_completion(c),
-                _ => self.completion = Some(c),
-            }
+            self.show_completion(c);
         } else if indent {
             self.buffer
                 .insert(&" ".repeat(TAB_STOP - self.buffer.column() % TAB_STOP));
         } else {
             self.message = "No completions here".into();
+        }
+    }
+
+    fn show_completion(&mut self, c: Completion) {
+        match c.choices.len() {
+            0 => self.message = "No completions".into(),
+            1 if c.range.start != self.buffer.cursor() => self.apply_completion(c),
+            _ => self.completion = Some(c),
         }
     }
 
@@ -771,6 +808,18 @@ impl Editor {
     fn execution_key(&mut self, key: KeyEvent, page: usize) -> bool {
         if self.focused_execution().is_some() {
             self.message.clear();
+            if matches!(key.code, KeyCode::Char('[' | ']')) && key.modifiers.is_empty() {
+                let rows = self.pane_height(ResizablePane::Output, self.size.1);
+                let delta = if key.code == KeyCode::Char('[') {
+                    -1
+                } else {
+                    1
+                };
+                if let Some(run) = self.current_execution_mut() {
+                    run.scroll_progress(delta, rows);
+                }
+                return true;
+            }
         }
         let Some(run) = self.current_execution_mut() else {
             return false;
@@ -856,6 +905,7 @@ impl Editor {
             active: 0,
             output_jump: None,
             runtime: None,
+            propertee_lsp: Default::default(),
             file_panes: false,
             first_file_pane: 0,
             show_line_numbers: true,
@@ -880,6 +930,16 @@ impl Editor {
         page: usize,
         read_clipboard: impl FnOnce() -> io::Result<String>,
     ) -> Repaint {
+        if matches!(event, Event::Key(k) if k.kind != KeyEventKind::Release)
+            || matches!(event, Event::Paste(_) | Event::Resize(..))
+        {
+            // A delayed reply must not move the caret after the next input.
+            self.services.cancel_definition();
+            let dismissed = self.clear_hover();
+            if dismissed && matches!(event, Event::Key(k) if k.code == KeyCode::Esc) {
+                return Repaint::All;
+            }
+        }
         if let Event::Resize(width, height) = event {
             self.resize((width, height));
             return Repaint::All;
@@ -1363,6 +1423,7 @@ impl Editor {
                 doc.completion = None;
                 doc.signature = None;
             }
+            doc.services.saved();
             Ok(())
         });
         match result {
@@ -1464,7 +1525,14 @@ impl Editor {
         let owner = self.execution_tab();
         for (index, doc) in self.tabs.iter_mut().enumerate() {
             redraw |= doc.poll_check() && index == self.active;
-            redraw |= doc.poll_services() && index == self.active;
+            doc.services.connect(
+                &mut self.propertee_lsp,
+                self.runtime.as_deref(),
+                &doc.file,
+                &doc.buffer,
+            );
+            redraw |= doc.poll_services()
+                && (index == self.active || self.file_panes || self.diff.is_some());
             let Some(run) = &mut doc.execution else {
                 continue;
             };
@@ -1498,6 +1566,10 @@ impl Editor {
         }
         for index in stops {
             self.follow_debug_stop(index);
+        }
+        if let Some((at, target)) = self.services.definition.take() {
+            self.finish_definition(at, target);
+            redraw = true;
         }
         redraw
     }
@@ -1883,6 +1955,19 @@ impl Editor {
                 _ => {}
             }
         }
+        if k.modifiers == KeyModifiers::ALT && self.language() == Language::ProperTee {
+            match k.code {
+                KeyCode::Char('h') => {
+                    self.show_hover(self.symbol_at_cursor());
+                    return;
+                }
+                KeyCode::Char('g') => {
+                    self.follow_definition(self.symbol_at_cursor());
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.mode != Mode::Standard && self.vi_key(k, page) {
             return;
         }
@@ -1975,6 +2060,7 @@ impl Editor {
             }
             KeyCode::Esc => {
                 doc.signature = None;
+                doc.services.cancel_signature();
                 b.go(b.cursor(), false);
             }
             _ if doc.mode == Mode::ViNormal => {}

@@ -59,81 +59,51 @@ impl Piece {
     }
 }
 
-fn quoted_length(text: &str) -> Option<usize> {
-    let mut chars = text.char_indices().skip(1);
-    while let Some((i, c)) = chars.next() {
-        match c {
-            '"' => return Some(i + 1),
-            '\\' => {
-                chars.next();
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
+// Use the bundled engine's byte spans for formatting, navigation and hover,
+// including code after an invalid character in a partially typed expression.
+// The runtime skips semicolons with whitespace. Keep each one for formatting.
 pub(super) fn pieces(source: &str) -> impl Iterator<Item = Piece> + '_ {
-    use PieceKind::*;
-    let mut at = 0;
-    let mut no_block_end = false;
-    std::iter::from_fn(move || {
-        let rest = &source[at..];
-        let first = *rest.as_bytes().first()?;
-        let (kind, len) = match first {
-            b' ' | b'\t' | b'\r' | b'\n' => (
-                Whitespace,
-                rest.bytes()
-                    .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                    .count(),
-            ),
-            b';' => (Semicolon, 1),
-            b'/' if rest.starts_with("//") => {
-                (LineComment, rest.find(['\r', '\n']).unwrap_or(rest.len()))
+    use propertee_core::parser::{pieces, PieceKind as Core};
+    let mut tokens = pieces(source).into_iter();
+    let mut spaces = 0..0;
+    std::iter::from_fn(move || loop {
+        if !spaces.is_empty() {
+            let start = spaces.start;
+            let kind = if source.as_bytes()[start] == b';' {
+                spaces.start += 1;
+                PieceKind::Semicolon
+            } else {
+                spaces.start = source[spaces.clone()]
+                    .find(';')
+                    .map_or(spaces.end, |n| start + n);
+                PieceKind::Whitespace
+            };
+            return Some(Piece {
+                kind,
+                start,
+                end: spaces.start,
+            });
+        }
+        let p = tokens.next()?;
+        let kind = match p.kind {
+            Core::Whitespace => {
+                spaces = p.start..p.end;
+                continue;
             }
-            b'/' if !no_block_end && rest.starts_with("/*") => {
-                if let Some(close) = rest[2..].find("*/") {
-                    (BlockComment, close + 4)
-                } else {
-                    // The runtime reads an unclosed /* as two operators. The
-                    // highlighter can still show the remainder as a comment.
-                    no_block_end = true;
-                    (Symbol, 1)
-                }
-            }
-            b'"' => quoted_length(rest).map_or((Invalid, rest.len()), |n| (String, n)),
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                let n = rest
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                (
-                    if KEYWORDS.contains(&&rest[..n]) {
-                        Keyword
-                    } else {
-                        Identifier
-                    },
-                    n,
-                )
-            }
-            b'0'..=b'9' => (Integer, rest.bytes().take_while(u8::is_ascii_digit).count()),
-            _ if matches!(
-                rest.as_bytes().get(..2),
-                Some(b".." | b"::" | b"==" | b">=" | b"<=" | b"!=")
-            ) =>
-            {
-                (Symbol, 2)
-            }
-            _ if b".=(),:-*/%+${}[]><".contains(&first) => (Symbol, 1),
-            _ => (Invalid, rest.len()),
+            Core::LineComment => PieceKind::LineComment,
+            Core::BlockComment => PieceKind::BlockComment,
+            Core::Keyword => PieceKind::Keyword,
+            Core::Identifier => PieceKind::Identifier,
+            Core::Integer => PieceKind::Integer,
+            Core::String => PieceKind::String,
+            Core::Symbol => PieceKind::Symbol,
+            _ => PieceKind::Invalid,
         };
-        let start = at;
-        at += len;
-        Some(Piece {
+        return Some(Piece {
             kind,
-            start,
-            end: at,
-        })
+            start: p.start,
+            end: p.end,
+        });
     })
 }
 
@@ -142,7 +112,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spans_cover_the_source_and_stop_at_the_first_unrecognized_character() {
+    fn spans_cover_the_source_and_recover_after_an_unrecognized_character() {
         use PieceKind::*;
         let source = "if iffy::f(1..2);\t\"한\\\"글\" != null\r\n//end\n@bad";
         let tokens: Vec<_> = pieces(source).collect();
@@ -174,7 +144,8 @@ mod tests {
                 (Symbol, "!="),
                 (Keyword, "null"),
                 (LineComment, "//end"),
-                (Invalid, "@bad")
+                (Invalid, "@"),
+                (Identifier, "bad")
             ],
         );
     }

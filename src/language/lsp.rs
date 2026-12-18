@@ -1,39 +1,130 @@
-//! Optional language servers. Each document owns its stdio connection.
-//! LSP uses the same byte-counted JSON frames as DAP, with a JSON-RPC body.
-use super::{Completion, Language};
-use propertee_cli::dap_wire::{as_list, as_map, encode_frame, int_or_zero, obj, FrameReader};
+//! Stdio language servers. Each document tracks requests against one revision.
+//! ProperTee uses one server per editor, with a URI for each open .tee file.
+pub(crate) mod actions;
+pub(crate) mod semantic;
+mod server;
+
+use super::{Completion, Language, Signature};
+use propertee_cli::dap_wire::{as_list, as_map, int_or_zero, obj};
 use propertee_core::value::{Obj, Value};
-use rustix::process::{kill_process_group, Pid, Signal};
-use std::io::{self, BufReader, Write};
-use std::os::unix::process::CommandExt;
+use server::{Server, Shared};
+use std::io;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::thread;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 type Diagnostic = (u32, u32, String);
 
+#[derive(Clone, Copy)]
+pub enum Action {
+    Definition(usize),
+    Hover(usize),
+    Format,
+}
+
 pub enum Event {
     Diagnostic(u64, Option<Diagnostic>),
     Completion(u64, usize, Option<Completion>),
-    Error(String),
+    RetryCompletion(u64, usize),
+    Signature(u64, usize, Option<Signature>),
+    Colors(u64, Vec<semantic::Span>),
+    Action(u64, Action, Option<Value>),
+    Offline(Option<String>),
+}
+
+fn configured(key: &str) -> io::Result<Option<Command>> {
+    let config = std::env::var(key).unwrap_or_default();
+    let args = shlex::split(&config)
+        .ok_or_else(|| io::Error::other(format!("Invalid quoting in {key}")))?;
+    Ok(args.split_first().map(|(program, args)| {
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    }))
+}
+
+#[derive(Default)]
+pub struct ProperTee {
+    server: Option<Shared>,
+}
+
+impl ProperTee {
+    pub fn open(
+        &mut self,
+        runtime: Option<&Path>,
+        path: &Path,
+        source: &str,
+        revision: u64,
+    ) -> io::Result<Option<Lsp>> {
+        let path = crate::file::path_key(path);
+        if self.server.is_none() {
+            let key = "FLATCODE_PROPERTEE_LSP";
+            let (command, probe) = if std::env::var_os(key).is_some() {
+                let Some(command) = configured(key)? else {
+                    return Ok(None);
+                };
+                (command, false)
+            } else if let Some(runtime) = runtime {
+                let mut command = Command::new(runtime);
+                command.arg("--lsp");
+                (command, true)
+            } else {
+                return Ok(None);
+            };
+            self.server = Some(Server::start(
+                command,
+                uri(path.parent().unwrap_or(&path)),
+                true,
+                probe,
+            ));
+        }
+        let server = self.server.as_ref().unwrap();
+        if server.borrow().closed {
+            return Ok(None);
+        }
+        Ok(Some(Lsp::new(
+            server.clone(),
+            "propertee",
+            &path,
+            source,
+            revision,
+        )))
+    }
+}
+
+struct Pending {
+    id: i32,
+    sent: Instant,
+}
+
+impl Pending {
+    fn cancel(slot: &mut Option<Self>, server: &Shared) {
+        if let Some(request) = slot.take() {
+            server.borrow_mut().forget(request.id);
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.sent.elapsed() >= Duration::from_secs(5)
+    }
 }
 
 pub struct Lsp {
     language_id: &'static str,
-    child: Child,
-    outgoing: SyncSender<Obj>,
-    incoming: Receiver<Obj>,
+    server: Shared,
     uri: String,
     source: String,
     revision: u64,
-    ready: bool,
+    opened: bool,
     changed: Option<Instant>,
-    deadline: Instant,
-    sequence: i32,
+    saved: bool,
     cursor: Option<usize>,
-    requested: Option<Instant>,
+    completion: Option<Pending>,
+    tokens: Option<Pending>,
+    call: Option<(usize, usize, usize)>, // cursor, opening parenthesis, argument
+    signature: Option<Pending>,
+    action: Option<Action>,
+    action_request: Option<Pending>,
 }
 
 fn uri(path: &Path) -> String {
@@ -56,90 +147,46 @@ impl Lsp {
             Language::Bash => ("FLATCODE_BASH_LSP", "shellscript"),
             _ => return Ok(None),
         };
-        let config = std::env::var(key).unwrap_or_default();
-        let args = shlex::split(&config)
-            .ok_or_else(|| io::Error::other(format!("Invalid quoting in {key}")))?;
-        let Some((program, args)) = args.split_first() else {
+        let Some(command) = configured(key)? else {
             return Ok(None);
         };
         let path = crate::file::path_key(path);
-        let mut child = Command::new(program)
-            .args(args)
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut writer = child.stdin.take().unwrap();
-        let mut reader = FrameReader::new(BufReader::new(child.stdout.take().unwrap()));
-        let (outgoing, messages) = mpsc::sync_channel(8);
-        let (frames, incoming) = mpsc::sync_channel(32);
-        // A busy server must never block an edit or accumulate unlimited snapshots.
-        thread::spawn(move || {
-            for message in messages {
-                if writer.write_all(&encode_frame(&message)).is_err() {
-                    break;
-                }
-            }
-        });
-        thread::spawn(move || {
-            while let Ok(Some(frame)) = reader.read_message() {
-                if frames.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
-        let client = Self {
+        let server = Server::start(command, uri(path.parent().unwrap_or(&path)), false, false);
+        Ok(Some(Self::new(
+            server,
             language_id,
-            child,
-            outgoing,
-            incoming,
-            uri: uri(&path),
+            &path,
+            source,
+            revision,
+        )))
+    }
+
+    fn new(
+        server: Shared,
+        language_id: &'static str,
+        path: &Path,
+        source: &str,
+        revision: u64,
+    ) -> Self {
+        let uri = uri(path);
+        server.borrow_mut().register(&uri, revision);
+        Self {
+            server,
+            language_id,
+            uri,
             source: source.into(),
             revision,
-            ready: false,
+            opened: false,
             changed: None,
-            deadline: Instant::now() + Duration::from_secs(10),
-            sequence: 1,
+            saved: false,
             cursor: None,
-            requested: None,
-        };
-        let diagnostics = obj([("versionSupport", true.into())]);
-        let document = obj([
-            ("publishDiagnostics", diagnostics.into()),
-            ("completion", Obj::new().into()),
-        ]);
-        client.send(
-            "initialize",
-            obj([
-                ("processId", Value::Int(std::process::id().into())),
-                ("rootUri", uri(path.parent().unwrap_or(&path)).into()),
-                (
-                    "capabilities",
-                    obj([("textDocument", document.into())]).into(),
-                ),
-            ]),
-            Some(1),
-        )?;
-        Ok(Some(client))
-    }
-
-    fn send(&self, method: &str, params: Obj, id: Option<i32>) -> io::Result<()> {
-        let mut frame = obj([
-            ("jsonrpc", "2.0".into()),
-            ("method", method.into()),
-            ("params", params.into()),
-        ]);
-        if let Some(id) = id {
-            frame.insert("id", id.into());
+            completion: None,
+            tokens: None,
+            call: None,
+            signature: None,
+            action: None,
+            action_request: None,
         }
-        self.queue(frame)
-    }
-
-    fn queue(&self, frame: Obj) -> io::Result<()> {
-        self.outgoing
-            .try_send(frame)
-            .map_err(|_| io::Error::other("Language server unavailable"))
     }
 
     pub fn change(&mut self, source: &str, revision: u64) {
@@ -147,92 +194,94 @@ impl Lsp {
             source.clone_into(&mut self.source);
             self.revision = revision;
             self.changed = Some(Instant::now());
-            self.cursor = None;
+            self.cancel_completion();
+            self.cancel_action();
+            self.signature_at(None);
+            Pending::cancel(&mut self.tokens, &self.server);
         }
+    }
+
+    pub fn saved(&mut self) {
+        if self.language_id == "propertee" {
+            self.saved = true;
+        }
+    }
+
+    pub fn cancel_completion(&mut self) {
+        Pending::cancel(&mut self.completion, &self.server);
+        self.cursor = None;
     }
 
     pub fn complete(&mut self, source: &str, cursor: usize, revision: u64) -> bool {
-        if !source[..cursor].ends_with(|c| c == '.' || identifier(c)) {
+        let before = &source[..cursor];
+        let separator = if self.language_id == "propertee" {
+            "::"
+        } else {
+            "."
+        };
+        if !before.ends_with(identifier) && !before.ends_with(separator) {
             return false;
         }
         self.change(source, revision);
+        self.cancel_completion();
         self.cursor = Some(cursor);
-        self.requested = None;
         true
     }
 
+    pub fn signature_at(&mut self, context: Option<(usize, usize, usize)>) {
+        if self.call != context {
+            Pending::cancel(&mut self.signature, &self.server);
+            self.call = context;
+        }
+    }
+
+    pub fn action(&mut self, action: Action) -> bool {
+        // Passive mouse movement must not replace an explicit command.
+        if matches!(action, Action::Hover(_))
+            && matches!(self.action, Some(Action::Definition(_) | Action::Format))
+        {
+            return false;
+        }
+        self.cancel_action();
+        let server = self.server.borrow();
+        if server.closed || (server.ready && !server.supports(action)) {
+            return false;
+        }
+        self.action = Some(action);
+        true
+    }
+
+    pub fn cancel_action(&mut self) -> Option<Action> {
+        Pending::cancel(&mut self.action_request, &self.server);
+        self.action.take()
+    }
+
+    pub fn cancel_hover(&mut self) -> bool {
+        matches!(self.action, Some(Action::Hover(_))) && self.cancel_action().is_some()
+    }
+
+    pub fn cancel_definition(&mut self) {
+        if matches!(self.action, Some(Action::Definition(_))) {
+            self.cancel_action();
+        }
+    }
+
     pub fn is_pending(&self) -> bool {
-        !self.ready
+        !self.opened
+            || self.action.is_some()
             || self.changed.is_some()
+            || self.saved
             || self.cursor.is_some()
-            || Instant::now() < self.deadline
+            || self.call.is_some()
+            || self.tokens.is_some()
+            || self.server.borrow().pending(&self.uri)
     }
 
     pub fn poll(&mut self) -> Option<Event> {
-        self.tick()
-            .unwrap_or_else(|e| Some(Event::Error(e.to_string())))
-    }
-
-    fn tick(&mut self) -> io::Result<Option<Event>> {
-        // Drain old replies before publishing a newer revision. Some servers
-        // don't attach a version number to publishDiagnostics notifications.
-        for _ in 0..32 {
-            match self.incoming.try_recv() {
-                Ok(frame) => {
-                    if let Some(event) = self.receive(frame)? {
-                        return Ok(Some(event));
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(_) => return Err(io::Error::other("Language server disconnected")),
-            }
-        }
-        let now = Instant::now();
-        if !self.ready {
-            if now > self.deadline {
-                return Err(io::Error::other("Language server startup timed out"));
-            }
-            return Ok(None);
-        }
-        if let Some(time) = self.changed {
-            if self.cursor.is_none() && time.elapsed() < Duration::from_millis(120) {
-                return Ok(None);
-            }
-            let text = obj([("text", self.source.as_str().into())]);
-            self.send(
-                "textDocument/didChange",
-                obj([
-                    ("textDocument", self.document().into()),
-                    ("contentChanges", vec![text.into()].into()),
-                ]),
-                None,
-            )?;
-            self.changed = None;
-            self.deadline = now + Duration::from_secs(3);
-        }
-        if let Some(cursor) = self.cursor {
-            if let Some(requested) = self.requested {
-                if requested.elapsed() >= Duration::from_secs(5) {
-                    self.cursor = None;
-                    return Ok(Some(Event::Completion(self.revision, cursor, None)));
-                }
-            } else {
-                self.sequence += 1;
-                self.send(
-                    "textDocument/completion",
-                    obj([
-                        (
-                            "textDocument",
-                            obj([("uri", self.uri.as_str().into())]).into(),
-                        ),
-                        ("position", position(&self.source[..cursor]).into()),
-                    ]),
-                    Some(self.sequence),
-                )?;
-                self.requested = Some(now);
-            }
-        }
-        Ok(None)
+        self.tick().unwrap_or_else(|e| {
+            self.server.borrow_mut().close();
+            Some(Event::Offline(Some(e.to_string())))
+        })
     }
 
     fn document(&self) -> Obj {
@@ -242,71 +291,196 @@ impl Lsp {
         ])
     }
 
-    fn receive(&mut self, frame: Obj) -> io::Result<Option<Event>> {
-        let method = frame.get("method").and_then(Value::as_str);
-        if let (Some(method), Some(id)) = (method, frame.get("id")) {
-            let mut reply = obj([("jsonrpc", "2.0".into()), ("id", id.clone())]);
-            if method == "workspace/configuration" {
-                let n = as_list(as_map(frame.get("params")).get("items")).len();
-                reply.insert("result", vec![Value::Null; n].into());
-            } else {
-                reply.insert(
-                    "error",
-                    obj([
-                        ("code", (-32601).into()),
-                        ("message", "Method not found".into()),
-                    ])
-                    .into(),
-                );
+    fn identifier(&self) -> Obj {
+        obj([("uri", self.uri.as_str().into())])
+    }
+
+    fn request(&self, method: &str, cursor: Option<usize>) -> io::Result<Pending> {
+        let mut params = obj([("textDocument", self.identifier().into())]);
+        if let Some(cursor) = cursor {
+            params.insert("position", position(&self.source[..cursor]).into());
+        } else if method == "textDocument/formatting" {
+            let options = obj([
+                ("tabSize", Value::Int(crate::buffer::TAB_STOP as i64)),
+                ("insertSpaces", true.into()),
+            ]);
+            params.insert("options", options.into());
+        }
+        let id = self
+            .server
+            .borrow_mut()
+            .request(&self.uri, method, params)?;
+        Ok(Pending {
+            id,
+            sent: Instant::now(),
+        })
+    }
+
+    fn tick(&mut self) -> io::Result<Option<Event>> {
+        if self.server.borrow().closed {
+            return Ok(Some(Event::Offline(None)));
+        }
+        // Drain old replies before publishing a newer revision. Some servers
+        // don't attach a version number to diagnostic notifications.
+        for _ in 0..32 {
+            let frame = self.server.borrow_mut().next(&self.uri)?;
+            let Some(frame) = frame else { break };
+            if let Some(event) = self.receive(frame) {
+                return Ok(Some(event));
             }
-            self.queue(reply)?;
-        } else if method == Some("textDocument/publishDiagnostics") && self.changed.is_none() {
-            let params = as_map(frame.get("params"));
-            if params.get("uri").and_then(Value::as_str) == Some(&self.uri)
-                && !matches!(params.get("version"), Some(Value::Int(v)) if *v != self.revision as i64)
-            {
-                self.deadline = Instant::now();
-                let diagnostic = first_diagnostic(&self.source, &params);
-                return Ok(Some(Event::Diagnostic(self.revision, diagnostic)));
-            }
-        } else if method.is_none() && int_or_zero(frame.get("id")) == self.sequence {
-            if !self.ready {
-                if let Some(error) = frame.get("error") {
-                    let detail = as_map(Some(error));
-                    let message = detail
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Language server initialization failed");
-                    return Err(io::Error::other(message));
-                }
-                self.send("initialized", Obj::new(), None)?;
+        }
+        if self.server.borrow().closed {
+            return Ok(Some(Event::Offline(None)));
+        }
+        if !self.server.borrow().ready || (!self.opened && !self.server.borrow().can_open()) {
+            return Ok(None);
+        }
+        if !self.opened || self.changed.is_some() {
+            if !self.opened {
                 let mut doc = self.document();
                 doc.insert("languageId", self.language_id.into());
                 doc.insert("text", self.source.as_str().into());
-                self.send(
-                    "textDocument/didOpen",
-                    obj([("textDocument", doc.into())]),
-                    None,
-                )?;
-                self.ready = true;
-                self.changed = None;
-                self.deadline = Instant::now() + Duration::from_secs(5);
-            } else if self.requested.is_some() {
-                if let Some(cursor) = self.cursor.take() {
-                    // A rejected or cancelled completion leaves diagnostics running.
-                    let choices = completions(&self.source, cursor, frame.get("result"));
-                    return Ok(Some(Event::Completion(self.revision, cursor, choices)));
+                self.server
+                    .borrow()
+                    .notify("textDocument/didOpen", obj([("textDocument", doc.into())]))?;
+                self.opened = true;
+            } else {
+                let trigger = self
+                    .call
+                    .is_some_and(|(cursor, _, _)| self.source[..cursor].ends_with(['(', ')', ',']));
+                if self.cursor.is_none()
+                    && self.action.is_none()
+                    && !self.saved
+                    && !trigger
+                    && self
+                        .changed
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+                {
+                    return Ok(None);
                 }
+                let text = obj([("text", self.source.as_str().into())]);
+                self.server.borrow().notify(
+                    "textDocument/didChange",
+                    obj([
+                        ("textDocument", self.document().into()),
+                        ("contentChanges", vec![text.into()].into()),
+                    ]),
+                )?;
+            }
+            self.changed = None;
+            self.server.borrow_mut().synced(&self.uri, self.revision);
+            if self.server.borrow().legend.is_some() {
+                self.tokens = Some(self.request("textDocument/semanticTokens/full", None)?);
             }
         }
+        if self.saved {
+            self.server.borrow_mut().saved(&self.uri)?;
+            self.saved = false;
+        }
+        if let Some(action) = self.action {
+            if !self.server.borrow().supports(action)
+                || self.action_request.as_ref().is_some_and(Pending::expired)
+            {
+                self.cancel_action();
+                return Ok(Some(Event::Action(self.revision, action, None)));
+            }
+            if self.action_request.is_none() {
+                let (method, cursor) = match action {
+                    Action::Definition(at) => ("textDocument/definition", Some(at)),
+                    Action::Hover(at) => ("textDocument/hover", Some(at)),
+                    Action::Format => ("textDocument/formatting", None),
+                };
+                self.action_request = Some(self.request(method, cursor)?);
+            }
+        }
+        if let Some(cursor) = self.cursor {
+            if !self.server.borrow().completion
+                || self.completion.as_ref().is_some_and(Pending::expired)
+            {
+                self.cancel_completion();
+                return Ok(Some(Event::RetryCompletion(self.revision, cursor)));
+            }
+            if self.completion.is_none() {
+                self.completion = Some(self.request("textDocument/completion", Some(cursor))?);
+            }
+        }
+        if let Some((cursor, _, _)) = self.call {
+            if !self.server.borrow().signature_help
+                || self.signature.as_ref().is_some_and(Pending::expired)
+            {
+                self.signature_at(None);
+            } else if self.signature.is_none() {
+                self.signature = Some(self.request("textDocument/signatureHelp", Some(cursor))?);
+            }
+        }
+        if self.tokens.as_ref().is_some_and(Pending::expired) {
+            Pending::cancel(&mut self.tokens, &self.server);
+        }
         Ok(None)
+    }
+
+    fn receive(&mut self, frame: Obj) -> Option<Event> {
+        if frame.get("method").is_some() {
+            let params = as_map(frame.get("params"));
+            if self.changed.is_none() {
+                return Some(Event::Diagnostic(
+                    self.revision,
+                    first_diagnostic(&self.source, &params),
+                ));
+            }
+            return None;
+        }
+        let id = int_or_zero(frame.get("id"));
+        let result = frame.get("result");
+        if self.action_request.as_ref().is_some_and(|r| r.id == id) {
+            self.action_request = None;
+            return Some(Event::Action(
+                self.revision,
+                self.action.take()?,
+                result.cloned(),
+            ));
+        }
+        if self.completion.as_ref().is_some_and(|r| r.id == id) {
+            self.completion = None;
+            let cursor = self.cursor.take()?;
+            if frame.get("error").is_some() {
+                return Some(Event::RetryCompletion(self.revision, cursor));
+            }
+            let choices = completions(&self.source, cursor, result);
+            return Some(Event::Completion(self.revision, cursor, choices));
+        }
+        if self.signature.as_ref().is_some_and(|r| r.id == id) {
+            self.signature = None;
+            let (cursor, open, argument) = self.call.take()?;
+            let hint = Signature::from_lsp(&as_map(result), &self.source, open, argument);
+            return Some(Event::Signature(self.revision, cursor, hint));
+        }
+        if self.tokens.as_ref().is_some_and(|r| r.id == id) {
+            self.tokens = None;
+            let server = self.server.borrow();
+            let spans = server
+                .legend
+                .as_ref()?
+                .decode(&self.source, &as_map(result))?;
+            return Some(Event::Colors(self.revision, spans));
+        }
+        None
     }
 }
 
 impl Drop for Lsp {
     fn drop(&mut self) {
-        let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-        let _ = self.child.wait();
+        let mut server = self.server.borrow_mut();
+        if self.opened && !server.closed {
+            if self.saved {
+                let _ = server.saved(&self.uri);
+            }
+            let _ = server.notify(
+                "textDocument/didClose",
+                obj([("textDocument", self.identifier().into())]),
+            );
+        }
+        server.unregister(&self.uri);
     }
 }
 

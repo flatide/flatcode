@@ -1,6 +1,7 @@
 use super::{Action, BrowserPurpose, Document, Editor, Mode, Panel};
 use crate::buffer::Buffer;
 use crate::file::{path_key, ScriptFile};
+use crate::language::lsp::{actions, Action as LspAction};
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
@@ -98,44 +99,111 @@ impl Editor {
     }
 
     pub fn follow_definition(&mut self, at: usize) {
+        if self
+            .propertee()
+            .and_then(|s| s.symbol_range(self.buffer.text(), at))
+            .is_none()
+        {
+            return;
+        }
+        if !self.services.action(LspAction::Definition(at)) {
+            self.finish_definition(at, None);
+        }
+    }
+
+    fn jump_to_definition(&mut self, target: usize, range: Range<usize>) {
+        self.select_tab(target);
+        self.buffer.view.viewport.cursor_when_scrolled = None;
+        self.select_source(range.start, range.start);
+        self.found = Some(range);
+    }
+
+    fn server_definition(&mut self, target: actions::Target) -> Option<()> {
+        let path = path_key(&target.path);
+        let index = self.tabs.iter().position(|doc| {
+            doc.file
+                .path
+                .as_deref()
+                .is_some_and(|p| path_key(p) == path)
+        });
+        let file = if index.is_none() {
+            Some(ScriptFile::open(path).ok()?)
+        } else {
+            None
+        };
+        let text = if let Some(i) = index {
+            let doc = &self.tabs[i];
+            if !matches!(doc.panel, Panel::Editing) {
+                self.message = "Finish the prompt in the target tab first".into();
+                return Some(());
+            }
+            // Another open document can be ahead of the server's on-disk module.
+            if i != self.active && doc.dirty() {
+                return None;
+            }
+            doc.buffer.text()
+        } else {
+            file.as_ref()?.original.as_deref()?
+        };
+        let start = actions::byte_index(text, target.line, target.character)?;
+        let end = actions::byte_index(text, target.end_line, target.end_character)?;
+        let index = if let Some(file) = file {
+            self.tabs.push(Document::new(file, self.new_tab_mode()));
+            self.tabs.len() - 1
+        } else {
+            index?
+        };
+        self.jump_to_definition(index, start..end);
+        Some(())
+    }
+
+    pub(super) fn finish_definition(&mut self, at: usize, target: Option<actions::Target>) {
+        if target.and_then(|t| self.server_definition(t)).is_some() {
+            return;
+        }
         let Some(syntax) = self.propertee() else {
             return;
         };
         let source = self.buffer.text();
-        let Some((name, alias)) = syntax.call_at(source, at) else {
+        if let Some(range) = syntax.local_definition(source, at) {
+            if !range.contains(&at) {
+                self.jump_to_definition(self.active, range);
+            }
+            return;
+        }
+        let Some((name, Some(alias))) = syntax.call_at(source, at) else {
             return;
         };
-        let mut target = self.active;
-        let mut unopened = None;
-        if let Some(alias) = alias {
-            let Some(module) = self
-                .file
+        let Some(module) = self
+            .file
+            .path
+            .as_deref()
+            .and_then(|path| syntax.imported_module(source, path, alias))
+        else {
+            self.message = format!("Cannot resolve module: {alias}");
+            return;
+        };
+        // The resolver returns the canonical file name. Prefer the live buffer,
+        // including any declarations added or moved since the last save.
+        let path = PathBuf::from(module.source_id);
+        let (target, unopened) = if let Some(index) = self.tabs.iter().position(|doc| {
+            doc.file
                 .path
                 .as_deref()
-                .and_then(|path| syntax.imported_module(source, path, alias))
-            else {
-                self.message = format!("Cannot resolve module: {alias}");
-                return;
+                .is_some_and(|p| path_key(p) == path)
+        }) {
+            (index, None)
+        } else {
+            let file = ScriptFile {
+                path: Some(path),
+                original: Some(module.source),
             };
-            // The resolver returns the canonical file name. Prefer the live buffer,
-            // including any declarations added or moved since the last save.
-            let path = PathBuf::from(module.source_id);
-            if let Some(index) = self.tabs.iter().position(|doc| {
-                doc.file
-                    .path
-                    .as_deref()
-                    .is_some_and(|p| path_key(p) == path)
-            }) {
-                target = index;
-            } else {
-                let file = ScriptFile {
-                    path: Some(path),
-                    original: Some(module.source),
-                };
-                unopened = Some(Document::new(file, self.new_tab_mode()));
-            }
-        }
-        let doc = unopened.as_ref().unwrap_or(&self.tabs[target]);
+            (
+                self.tabs.len(),
+                Some(Document::new(file, self.new_tab_mode())),
+            )
+        };
+        let doc = unopened.as_ref().unwrap_or_else(|| &self.tabs[target]);
         if !matches!(doc.panel, Panel::Editing) {
             self.message = "Finish the prompt in the target tab first".into();
             return;
@@ -148,13 +216,9 @@ impl Editor {
             return;
         };
         if let Some(doc) = unopened {
-            target = self.tabs.len();
             self.tabs.push(doc);
         }
-        self.select_tab(target);
-        self.buffer.view.viewport.cursor_when_scrolled = None;
-        self.select_source(range.start, range.start);
-        self.found = Some(range);
+        self.jump_to_definition(target, range);
     }
 
     pub(super) fn new_tab(&mut self) {

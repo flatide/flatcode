@@ -284,21 +284,25 @@ impl SourcePane {
         true
     }
 
-    pub fn cursor(
+    pub fn position(
         &self,
         buffer: &Buffer,
+        at: usize,
         column: usize,
         rows: &Range<usize>,
     ) -> Option<(usize, usize)> {
         let (row, x) = if let Some(lines) = &self.wrapped {
-            let row = lines.index(buffer.cursor());
+            let row = lines.index(at);
             // At an exactly full line end, keep the insertion caret inside this pane.
             (
                 row,
                 (column - lines.line(row).column).min(self.width - self.gutter - 1),
             )
         } else {
-            (buffer.row(), column.checked_sub(buffer.view.viewport.left)?)
+            (
+                buffer.row_at(at),
+                column.checked_sub(buffer.view.viewport.left)?,
+            )
         };
         let y = row.checked_sub(self.top(buffer))?;
         (y < rows.len() && x < self.width - self.gutter)

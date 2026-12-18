@@ -1,0 +1,32 @@
+// 20 - Main and worker progress (spec v0.45.0)
+// Press F7 in Flatcode to watch a simulated backup. Each worker updates
+// its own row. PRINT writes a separate line in Output.
+
+function copy_files(count, delay) do
+    loop i in [1..count] do
+        SLEEP(delay)
+        PROGRESS({"done": i, "of": count})
+    end
+    return count
+end
+
+PROGRESS("Preparing backup")
+multi jobs do
+    thread photos: copy_files(6, 700)
+    thread notes: copy_files(4, 500)
+monitor 200
+    // The main thread owns this multi block, so the monitor updates main.
+    copied = 0
+    loop key, job in jobs do
+        progress = job.value.progress
+        if HAS_KEY(progress, "done") then    // {} until the first update
+            copied = copied + progress.done
+        end
+    end
+    PROGRESS("Files copied: " + copied)
+end
+
+// After the block, each result holds the worker's return value.
+PROGRESS("Backup complete")
+PRINT("Photos:", jobs.photos.value, "Notes:", jobs.notes.value)
+return jobs.photos.value + jobs.notes.value
