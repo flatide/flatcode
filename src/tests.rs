@@ -174,6 +174,24 @@ fn lexer_colors_and_completion_follow_multiline_context() {
 }
 
 #[test]
+fn progress_has_builtin_color_only_as_a_complete_identifier() {
+    let source = r#"PROGRESS("PROGRESS") PROGRESS_TOTAL // PROGRESS"#;
+    let syntax = Syntax::new(source);
+    let color = |name: &str| {
+        syntax
+            .tokens
+            .iter()
+            .find(|token| token.piece.text(source) == name)
+            .unwrap()
+            .color
+    };
+    assert_eq!(color("PROGRESS"), Color::Cyan);
+    assert_eq!(color(r#""PROGRESS""#), Color::Green);
+    assert_eq!(color("PROGRESS_TOTAL"), Color::Reset);
+    assert_eq!(color("// PROGRESS"), Color::DarkGrey);
+}
+
+#[test]
 fn handler_keywords_and_thread_builtins_are_highlighted_and_completed() {
     let source = "onerror onstop on error stop STOP_THREAD KILL_THREAD";
     let colors: Vec<_> = Syntax::new(source)

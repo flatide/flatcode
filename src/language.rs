@@ -202,7 +202,10 @@ impl Syntax {
                         Color::Yellow
                     }
                     PieceKind::Keyword => Color::Magenta,
-                    PieceKind::Identifier if self.is_builtin(text) => Color::Cyan,
+                    // External runtimes support PROGRESS before the bundled engine does.
+                    PieceKind::Identifier if text == "PROGRESS" || self.is_builtin(text) => {
+                        Color::Cyan
+                    }
                     PieceKind::Integer => Color::Yellow,
                     PieceKind::String => Color::Green,
                     PieceKind::LineComment | PieceKind::BlockComment => Color::DarkGrey,
