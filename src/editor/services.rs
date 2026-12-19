@@ -4,7 +4,23 @@ use super::{Buffer, Document, Editor, Highlighting, Language, Panel, ScriptFile}
 use crate::language::lsp::{actions, Action};
 use crate::language::{apply_format, lsp};
 use crate::runtime::formatter;
+use propertee_core::value::Value;
 use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Give each unsaved document a distinct URI rooted at the working directory.
+// This path is only a hint for language tools. It is never a save destination.
+fn untitled_path(language: Language) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!(
+        ".flatcode-untitled-{}-{id}.{}",
+        std::process::id(),
+        language.extension()
+    );
+    std::env::current_dir().unwrap_or_default().join(name)
+}
 
 struct CompletionRequest {
     cursor: usize,
@@ -16,6 +32,7 @@ struct CompletionRequest {
 
 #[derive(Default)]
 pub struct Services {
+    pub(super) path: Option<PathBuf>,
     lsp: Option<lsp::Lsp>,
     propertee: bool,
     connect_on_poll: bool,
@@ -49,16 +66,22 @@ impl Services {
         }
     }
 
-    pub(super) fn new(file: &ScriptFile, buffer: &Buffer) -> Self {
-        let mut tools = Self::default();
-        if let Some(path) = file.path.as_deref() {
-            if Language::of(Some(path)) == Language::ProperTee {
+    pub(super) fn new(file: &ScriptFile, buffer: &Buffer, language: Language) -> Self {
+        let mut tools = Self {
+            path: file
+                .path
+                .clone()
+                .or_else(|| (language != Language::Plain).then(|| untitled_path(language))),
+            ..Self::default()
+        };
+        if let Some(path) = tools.path.as_deref() {
+            if language == Language::ProperTee {
                 // The editor selects the runtime after restoring its documents.
                 tools.propertee = true;
                 tools.connect_on_poll = true;
                 return tools;
             }
-            match lsp::Lsp::start(path, buffer.text(), buffer.revision) {
+            match lsp::Lsp::start(language, path, buffer.text(), buffer.revision) {
                 Ok(client) => tools.lsp = client,
                 Err(e) => tools.diagnostic = Some(format!("LSP: {e}")),
             }
@@ -70,13 +93,12 @@ impl Services {
         &mut self,
         server: &mut lsp::ProperTee,
         runtime: Option<&std::path::Path>,
-        file: &ScriptFile,
         buffer: &Buffer,
     ) {
         if !std::mem::take(&mut self.connect_on_poll) {
             return;
         }
-        if let Some(path) = file.path.as_deref() {
+        if let Some(path) = self.path.as_deref() {
             match server.open(runtime, path, buffer.text(), buffer.revision) {
                 Ok(client) => {
                     self.lsp = client;
@@ -93,6 +115,14 @@ impl Services {
         self.propertee && self.lsp.is_some()
     }
 
+    pub fn propertee_status(&self) -> Option<String> {
+        self.propertee.then(|| match &self.lsp {
+            Some(client) => client.action_summary(),
+            None if self.connect_on_poll => "ProperTee LSP connecting".into(),
+            None => "ProperTee | Built-in tools".into(),
+        })
+    }
+
     pub(super) fn saved(&mut self) {
         if let Some(client) = &mut self.lsp {
             client.saved();
@@ -101,14 +131,20 @@ impl Services {
         }
     }
 
-    pub(super) fn request_signature(&mut self, context: Option<(usize, usize)>, cursor: usize) {
-        if !self.signature_received || self.call != context {
-            self.signature_received = false;
-            self.call = context;
-            if let Some(client) = &mut self.lsp {
-                client.signature_at(context.map(|(open, argument)| (cursor, open, argument)));
-            }
+    pub(super) fn request_signature(
+        &mut self,
+        context: Option<(usize, usize)>,
+        cursor: usize,
+    ) -> bool {
+        if self.signature_received && self.call == context {
+            return true;
         }
+        self.signature_received = false;
+        self.call = context;
+        if let Some(client) = &mut self.lsp {
+            client.signature_at(context.map(|(open, argument)| (cursor, open, argument)));
+        }
+        false
     }
 
     pub(super) fn cancel_signature(&mut self) {
@@ -187,7 +223,7 @@ impl Editor {
         }
         doc.services.hover = None;
         if !doc.services.action(Action::Hover(at)) {
-            doc.finish_hover(at, None);
+            doc.hover_local(at);
         }
     }
 
@@ -206,28 +242,57 @@ impl Editor {
 }
 
 impl Document {
-    fn finish_hover(&mut self, at: usize, text: Option<String>) {
-        let text = text.or_else(|| {
+    // Keep a virtual language-server filename out of the one-line message area.
+    pub(super) fn tool_message(&self, message: String) -> String {
+        if let (None, Some(path)) = (&self.file.path, &self.services.path) {
+            return message.replace(path.to_string_lossy().as_ref(), "[untitled]");
+        }
+        message
+    }
+
+    fn hover_local(&mut self, at: usize) {
+        let text = self.propertee().and_then(|syntax| {
             let korean = ["LC_ALL", "LC_MESSAGES", "LANG"]
                 .into_iter()
                 .find_map(|key| std::env::var(key).ok().filter(|s| !s.is_empty()))
                 .is_some_and(|s| s.to_ascii_lowercase().starts_with("ko"));
-            self.propertee()?
-                .local_hover(self.buffer.text(), at, self.file.path.as_deref(), korean)
+            syntax.local_hover(
+                self.buffer.text(),
+                at,
+                self.services.path.as_deref(),
+                korean,
+            )
         });
         self.services.hover = text.map(|s| (at, s));
     }
 
-    fn finish_action(&mut self, action: Action, result: Option<&propertee_core::value::Value>) {
-        match action {
-            Action::Definition(at) => {
-                self.services.definition = Some((at, actions::definition(result)))
+    fn finish_action(&mut self, action: Action, result: Option<&Value>) {
+        // A successful null reply can mean a symbol was deleted in an unsaved
+        // module. Only consult disk when the service itself was unavailable.
+        match (action, result) {
+            (Action::Definition(at), None) => self.services.definition = Some((at, None)),
+            (Action::Definition(at), Some(_)) => {
+                if let Some(target) = actions::definition(result) {
+                    self.services.definition = Some((at, Some(target)));
+                } else {
+                    self.message = "No definition found".into();
+                }
             }
-            Action::Hover(at) => self.finish_hover(at, actions::hover(result)),
-            Action::Format => {
-                if matches!(result, None | Some(propertee_core::value::Value::Null)) {
-                    self.format_local();
-                } else if let Some(formatted) = actions::format(self.buffer.text(), result) {
+            (Action::Hover(at), None) => self.hover_local(at),
+            (Action::Hover(at), Some(_)) => {
+                self.services.hover = actions::hover(result).map(|text| (at, text));
+            }
+            (Action::Format, None) => self.format_local(),
+            (Action::Format, Some(Value::Null)) => {
+                // Keep a useful lexical error location without applying local edits.
+                self.message = crate::language::propertee_layout(&self.buffer)
+                    .err()
+                    .unwrap_or_else(|| {
+                        "Format stopped: language server declined formatting".into()
+                    });
+            }
+            (Action::Format, Some(_)) => {
+                if let Some(formatted) = actions::format(self.buffer.text(), result) {
                     let applied =
                         crate::language::apply_propertee_format(&mut self.buffer, &formatted);
                     self.report_format(applied);
@@ -238,13 +303,20 @@ impl Document {
         }
     }
 
+    pub(super) fn configure_language(&mut self) {
+        let language = self.language();
+        self.syntax = Highlighting::for_language(language, self.buffer.text());
+        self.services = Services::new(&self.file, &self.buffer, language);
+        self.syntax_check = None;
+        self.completion = None;
+        self.signature = None;
+    }
+
     pub(super) fn refresh_language(&mut self) {
         self.services.cancel_action();
         // An extensionless file can gain or lose a Bash shebang during editing.
         if self.syntax.is_none() != (self.language() == Language::Plain) {
-            self.syntax = Highlighting::for_file(&self.file, self.buffer.text());
-            self.services = Services::new(&self.file, &self.buffer);
-            self.completion = None;
+            self.configure_language();
         } else if let Some(syntax) = &mut self.syntax {
             syntax.refresh(self.buffer.text());
         }
@@ -258,16 +330,21 @@ impl Document {
     }
 
     pub(super) fn start_formatter(&mut self) {
-        let Some(path) = self.file.path.as_deref() else {
+        self.services.cancel_format();
+        let Some(path) = self.services.path.as_deref() else {
             return;
         };
-        self.services.cancel_format();
-        match formatter::Format::start(path, self.buffer.text(), self.buffer.revision) {
+        match formatter::Format::start(
+            self.language(),
+            path,
+            self.buffer.text(),
+            self.buffer.revision,
+        ) {
             Ok(job) => {
                 self.services.formatter = Some(job);
                 self.message = "Formatting…".into();
             }
-            Err(e) => self.message = e.to_string(),
+            Err(e) => self.message = self.tool_message(e.to_string()),
         }
     }
 
@@ -275,7 +352,7 @@ impl Document {
         let Some(job) = &mut self.services.formatter else {
             return false;
         };
-        if self.buffer.revision != job.revision || self.file.path.as_ref() != Some(&job.path) {
+        if self.buffer.revision != job.revision || self.services.path.as_ref() != Some(&job.path) {
             self.services.cancel_format();
             return false;
         }
@@ -291,7 +368,7 @@ impl Document {
                 self.refresh_language();
             }
             Ok(_) => self.message = "Already formatted".into(),
-            Err(e) => self.message = e.to_string(),
+            Err(e) => self.message = self.tool_message(e.to_string()),
         }
         true
     }
@@ -313,8 +390,9 @@ impl Document {
                 self.finish_action(action, result.as_ref());
             }
             lsp::Event::Diagnostic(rev, issue) if rev == self.buffer.revision => {
-                self.services.diagnostic =
-                    issue.map(|(line, col, message)| format!("LSP {line}:{} {message}", col + 1));
+                self.services.diagnostic = issue.map(|(line, col, message)| {
+                    self.tool_message(format!("LSP {line}:{} {message}", col + 1))
+                });
             }
             lsp::Event::RetryCompletion(rev, cursor)
                 if rev == self.buffer.revision && self.can_complete_at(cursor) =>
@@ -346,7 +424,7 @@ impl Document {
                     lsp::semantic::apply(syntax, &spans);
                 }
             }
-            lsp::Event::Signature(rev, cursor, hint)
+            lsp::Event::Signature(rev, cursor, reply)
                 if rev == self.buffer.revision
                     && self.services.call.is_some()
                     && self.buffer.cursor() == cursor
@@ -355,13 +433,24 @@ impl Document {
                     && matches!(self.panel, Panel::Editing) =>
             {
                 self.services.signature_received = true;
-                if hint.is_some() {
-                    self.signature = hint;
-                }
+                self.signature = match reply {
+                    lsp::SignatureReply::Resolved(hint) => hint,
+                    lsp::SignatureReply::UseLocal => self.propertee().and_then(|syntax| {
+                        syntax.signature(
+                            self.buffer.text(),
+                            cursor,
+                            self.services.path.as_deref(),
+                            None,
+                        )
+                    }),
+                };
             }
             lsp::Event::Offline(message) => {
                 let action = self.services.lsp.as_mut().and_then(lsp::Lsp::cancel_action);
                 self.services.lsp = None;
+                if self.services.call.is_some() && !self.services.signature_received {
+                    self.update_signature(false);
+                }
                 self.services.call = None;
                 self.services.diagnostic = message.map(|m| format!("LSP: {m}"));
                 if self.services.propertee {

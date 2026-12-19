@@ -49,7 +49,7 @@ Use --split a.tee b.tee [c.tee ...] to edit files side by side, or --split a.tee
 Use --vi to start in vi normal mode, or --standard for direct text entry.
 ProperTee runtime: --runtime PROGRAM, then FLATCODE_RUNTIME, then propertee2 in PATH.
 Use --bundled to select the built-in engine. Ctrl+K uses runtime --check when supported.
-For .tee files, Flatcode uses --lsp when available. FLATCODE_PROPERTEE_LSP overrides
+For ProperTee, Flatcode uses --lsp when available. FLATCODE_PROPERTEE_LSP overrides
 the server command. Set it to an empty string to disable the language server.
 Python (.py), Bash (.sh/.bash), tcsh (.tcsh/.tsh) and csh (.csh) use python3, bash,
 tcsh and csh on PATH. Override with FLATCODE_PYTHON, FLATCODE_BASH, FLATCODE_TCSH
@@ -80,6 +80,10 @@ Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab, Ctrl+click or Alt+click marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
 Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
+Click the file type in the status bar to choose a language for this tab before saving
+Ctrl+E or click the encoding to change how the tab will be saved (vi :encoding)
+Press r in the encoding menu to decode the original bytes again before editing
+In plain text, F4 and Ctrl+K ask for a file type first (1 ProperTee, 2 JSON)
 Alt+N toggle line numbers (default on)    Alt+W toggle editor line wrap (default off)
 Ctrl+P split files / return to tabs    Ctrl+\\ split current file    Ctrl+L next pane
 Ctrl+D compare files side by side    n/N next/previous change    Esc return"

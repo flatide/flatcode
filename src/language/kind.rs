@@ -28,6 +28,42 @@ fn bash_shebang(source: &str) -> bool {
 }
 
 impl Language {
+    // Picker order also defines the number keys. None restores detection.
+    pub const CHOICES: [Option<Self>; 8] = [
+        None,
+        Some(Self::ProperTee),
+        Some(Self::Json),
+        Some(Self::Python),
+        Some(Self::Bash),
+        Some(Self::Tcsh),
+        Some(Self::Csh),
+        Some(Self::Plain),
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ProperTee => "ProperTee",
+            Self::Json => "JSON",
+            Self::Python => "Python",
+            Self::Bash => "Bash",
+            Self::Tcsh => "tcsh",
+            Self::Csh => "csh",
+            Self::Plain => "Plain Text",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::ProperTee => "tee",
+            Self::Json => "json",
+            Self::Python => "py",
+            Self::Bash => "sh",
+            Self::Tcsh => "tcsh",
+            Self::Csh => "csh",
+            Self::Plain => "txt",
+        }
+    }
+
     pub fn of(path: Option<&Path>) -> Self {
         let Some(ext) = path.and_then(Path::extension) else {
             return match path.and_then(Path::file_name).and_then(|s| s.to_str()) {

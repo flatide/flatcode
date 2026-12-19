@@ -264,7 +264,7 @@ impl Editor {
                 }
                 continue;
             }
-            // Missing, unreadable and non-UTF-8 files must not block the other tabs.
+            // Missing, unreadable and undecodable files must not block the other tabs.
             let Ok(file) = ScriptFile::open(tab.path.to_owned()) else {
                 continue;
             };

@@ -1,9 +1,9 @@
 """Exercise Flatcode with a real propertee2 --lsp server on a Unix PTY."""
 
+import argparse
 import os
 from pathlib import Path
 import shlex
-import sys
 import tempfile
 
 from terminal import Terminal
@@ -65,6 +65,47 @@ def language_session(binary, root, runtime):
     assert second.read_text() == "import util as m\nm::hello(42)"
 
 
+def untitled_session(binary, root, runtime):
+    project = root / "unsaved"
+    project.mkdir()
+    with Terminal(binary, project, "--standard", "--runtime", runtime) as t:
+        t.expect("F1 Help")
+        t.paste("x=1\nreturn x")
+        t.send("\x1bOS")
+        t.expect("File type for formatting")
+        t.send("\r")
+        t.expect("Formatted")
+        t.send("\x0b")
+        t.expect("Syntax OK (external runtime)")
+        t.send("\x1b[F\x1b[D\x1bg")
+        t.expect("Ln 1  Col 1")
+        t.send("\x01")
+        t.paste("x=)")
+        t.send("\x0b")
+        t.expect("[untitled]: syntax error at 1:3")
+        t.send("\x01")
+        t.paste("PRNT(1)")
+        t.expect("LSP 1:1 unknown function 'PRNT'")
+
+        # Two unnamed tabs must not overwrite one another on the shared server.
+        t.send("\x0e")
+        t.expect("[Plain Text]")
+        t.left("down", 75, 23)
+        t.left("up", 75, 23)
+        t.expect("File type")
+        t.send("1")
+        t.paste("LENN(2)")
+        t.expect("LSP 1:1 unknown function 'LENN'")
+        t.send("\x1b[1;3C")
+        t.expect("LSP 1:1 unknown function 'PRNT'")
+        assert not list(project.iterdir())
+        t.send("\x11")
+        for _ in range(2):
+            t.expect("Unsaved changes")
+            t.send("d")
+        t.exited()
+
+
 def module_save_session(binary, root, runtime):
     # Log starts and exits without intercepting the server's protocol stream.
     wrapper = root / "observe.sh"
@@ -116,7 +157,7 @@ def many_tabs_session(binary, root, runtime):
 
 
 def native_actions_session(binary, root, *options):
-    # The 0.11.0 server and bundled mode both use Flatcode for these actions.
+    # The same operations work with a full server, a base server or no server.
     path = root / "native.tee"
     path.write_text("PROGRESS(1+2)\nx=42\nreturn x")
     with Terminal(binary, root, "--standard", *options, path.name, env={"LC_ALL": "C"}) as t:
@@ -137,6 +178,83 @@ def native_actions_session(binary, root, *options):
         t.send("\x11")
         t.exited()
     assert path.read_text() == "PROGRESS(1 + 2)\nx = 42\nreturn x"
+
+
+def extended_actions_session(binary, root, runtime):
+    project = root / "모듈 #1"
+    project.mkdir()
+    main = project / "main.tee"
+    module = project / "util.tee"
+    imported = "import util as m"
+    main.write_text(imported + "\nm::read(1)")
+    saved = "// Original documentation.\nfunction read(n) do return n end"
+    module.write_text(saved)
+    switch = "\x1b[1;3C"
+    with Terminal(binary, project, "--standard", "--runtime", runtime, main.name, module.name,
+                  env={"LC_ALL": "ko_KR.UTF-8"}) as t:
+        t.expect("F1 Help")
+        t.send("\x1b[B" + "\x1b[C" * 3 + "\x1bh")
+        t.expect("Original documentation.")  # Only the server supplies doc comments.
+
+        # Request hover immediately, before the ordinary didChange debounce expires.
+        t.send(switch + "\x01")
+        t.paste("\n// Live documentation.\nfunction read(input) do return input end")
+        t.send(switch + "\x1bh")
+        t.expect("m::read(input)")
+        t.expect("Live documentation.")
+        t.send("\x1bg")
+        t.expect("Ln 3  Col 10")
+
+        # A reference to m navigates to its alias, then to the open module's start.
+        t.send(switch + "\x1b[H\x1bg")
+        t.expect(f"Ln 1  Col {len(imported)}")
+        t.send("\x1bg")
+        t.expect("EDIT [+]  util.tee")
+        t.expect("Ln 1  Col 1")
+
+        # Do not flash the old parameter from disk before the server responds.
+        t.send(switch + "\x01")
+        t.paste(imported + "\nm::read")
+        t.expect("Ln 2  Col 8")
+        t.send("(")
+        before = t.expect("m::read(\x1b[7minput\x1b[27m)")
+        assert b"m::read(\x1b[7mn\x1b[27m)" not in before
+
+        # A new unsaved name must also be visible to completion and signature help.
+        t.send(switch + "\x01")
+        t.paste("function added(live) do return live end\nfunction _hidden() do end")
+        t.send(switch + "\x01")
+        t.paste(imported + "\nm::")
+        t.send("\t")
+        t.expect("1/1  added")
+        t.send("\r(")
+        t.expect("m::added(\x1b[7mlive\x1b[27m)")
+
+        # read() is still on disk but missing from the open module. A successful
+        # null hover must not fall back to the old signature from disk.
+        t.send("\x01")
+        t.paste(imported + "\nm::read(1)")
+        t.send("\x1b[H" + "\x1b[C" * 3 + "\x1bg")
+        t.expect("No definition found")
+        t.expect("\x1b[?25h")
+        t.send("\x1bh")
+        t.expect("\x1b[?25h")  # Keypress redraw.
+        assert b"m::read(n)" not in t.expect("\x1b[?25h")  # Server reply.
+
+        t.send("\x01")
+        t.paste('s="😀한"+"x"\nPRINT(s)')
+        t.send("\x1bOS")
+        t.expect("Formatted")
+        t.send("\x1b[A\x1b[H\x1bh")
+        t.expect("전역 변수 s · 1행")
+        t.send("\x13")
+        t.expect("Saved " + main.name)
+        t.send("\x11")
+        t.expect("Unsaved changes")
+        t.send("d")
+        t.exited()
+    assert module.read_text() == saved
+    assert main.read_text(encoding="utf-8") == 's = "😀한" + "x"\nPRINT(s)'
 
 
 def legacy_session(binary, root):
@@ -174,13 +292,22 @@ def disconnected_session(binary, root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("editor", type=Path)
+    parser.add_argument("runtime", type=Path)
+    parser.add_argument("--extended", action="store_true",
+                        help="Require server-side hover, go to definition and formatting")
+    args = parser.parse_args()
     os.environ.pop("FLATCODE_PROPERTEE_LSP", None)
     with tempfile.TemporaryDirectory() as directory:
-        editor = Path(sys.argv[1]).resolve()
-        engine = str(Path(sys.argv[2]).resolve())
+        editor = args.editor.resolve()
+        engine = str(args.runtime.resolve())
         native_actions_session(editor, Path(directory))
         native_actions_session(editor, Path(directory), "--runtime", engine)
+        if args.extended:
+            extended_actions_session(editor, Path(directory), engine)
         language_session(editor, Path(directory), engine)
+        untitled_session(editor, Path(directory), engine)
         module_save_session(editor, Path(directory), engine)
         many_tabs_session(editor, Path(directory), engine)
         legacy_session(editor, Path(directory))

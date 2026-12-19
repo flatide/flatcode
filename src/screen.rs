@@ -11,7 +11,7 @@ use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
 use alacritty_terminal::Grid;
 use crossterm::cursor::{Hide, MoveTo, RestorePosition, SavePosition, SetCursorStyle, Show};
 use crossterm::event::{
-    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::queue;
 use crossterm::style::{
@@ -28,6 +28,7 @@ use unicode_width::UnicodeWidthStr;
 use vte::ansi::Color as AnsiColor;
 
 mod diff;
+mod file_menu;
 mod output;
 mod source;
 use output::DebugSelection;
@@ -41,7 +42,9 @@ const HELP: &[&str] = &[
     ),
     "Ctrl+O Browse files (Tab marks files)   Ctrl+S Save   F6 Save as   Ctrl+Q Quit",
     "Alt+Left/Right Tabs   Ctrl+N New   Ctrl+W Close   F2 Standard / vi   F4 Format",
-    "Alt+N Show/hide line numbers   Alt+W Wrap/unwrap editor lines",
+    "Click file type or encoding in the status bar   Ctrl+E Encoding   Vi :encoding",
+    "Alt+N Line numbers   Alt+W Wrap lines",
+    "Plain text   F4 or Ctrl+K asks for a type first   1 ProperTee   2 JSON   0 Auto",
     "Ctrl+F Find   F3/Shift+F3 Next/prev   F5 Replace all   Ctrl+K Check syntax",
     "Ctrl+P Split files   Ctrl+\\ Split current   Ctrl+L Next pane   Ctrl+D Diff",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
@@ -1269,7 +1272,30 @@ impl View {
             return Update::Redraw;
         }
         let panes = PaneLayout::new(e, size);
+        // Use the keyboard edit path so a click that formats text also refreshes
+        // the lexer, cursor and language server for the new buffer revision.
+        let event = match (&e.panel, event) {
+            (Panel::FileMenu(prompt), Event::Mouse(mouse)) => {
+                let menu = file_menu::Menu::new(*prompt, size.0.into(), &panes.source.rows);
+                let Some(key) = menu.mouse_key(mouse) else {
+                    return Update::None;
+                };
+                Event::Key(KeyEvent::new(key, KeyModifiers::NONE))
+            }
+            (_, event) => event,
+        };
         if let Event::Mouse(mouse) = event {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && matches!(e.panel, Panel::Editing)
+                && size.1.checked_sub(2) == Some(mouse.row)
+            {
+                let tail = file_menu::status_tail(e, size.0.into(), e.buffer.column());
+                if let Some(action) = tail.action_at(mouse.column.into()) {
+                    self.drag = None;
+                    e.request_file_action(action);
+                    return Update::Redraw;
+                }
+            }
             // A file-pane divider also runs through the aligned file tabs.
             if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                 && matches!(e.panel, Panel::Editing)
@@ -2111,12 +2137,8 @@ impl View {
                 " {}{dirty}{split}  {name}",
                 focused_run.map_or(e.mode.label(), |r| r.kind.name())
             );
-            let position = format!("  Ln {}  Col {} ", row + 1, col + 1);
-            let room = if width >= 32 {
-                width.saturating_sub(position.len())
-            } else {
-                width
-            };
+            let position = file_menu::status_tail(e, width, col).text;
+            let room = width.saturating_sub(position.len());
             let used = text(out, &status, 0, room)?;
             write!(out, "{:pad$}", "", pad = room - used)?;
             if room < width {
@@ -2173,8 +2195,17 @@ impl View {
                 )?;
                 caret = source_cursor;
             }
+            (None, Panel::FileMenu(prompt), None) => {
+                let menu = file_menu::Menu::new(*prompt, width, &panes.source.rows);
+                menu.draw(out, width)?;
+            }
             (None, Panel::Help, None) => {
-                text(out, "Press any key to return", 0, width)?;
+                let mut footer = String::from("Press any key to return");
+                if let Some(status) = e.services.propertee_status() {
+                    footer.push_str("   ");
+                    footer.push_str(&status);
+                }
+                text(out, &footer, 0, width)?;
             }
             (None, Panel::Confirm(_), None) => {
                 text(
@@ -2328,6 +2359,7 @@ mod tests {
         let file = crate::file::ScriptFile {
             path: Some("hover.tee".into()),
             original: Some("\"한\"\nPROGRESS(2)".into()),
+            ..Default::default()
         };
         let mut e = Editor::new(file, Mode::Standard);
         let mut view = View::default();

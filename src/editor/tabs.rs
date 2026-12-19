@@ -118,10 +118,10 @@ impl Editor {
         self.found = Some(range);
     }
 
-    fn server_definition(&mut self, target: actions::Target) -> Option<()> {
+    fn server_definition(&mut self, at: usize, target: actions::Target) -> Option<()> {
         let path = path_key(&target.path);
         let index = self.tabs.iter().position(|doc| {
-            doc.file
+            doc.services
                 .path
                 .as_deref()
                 .is_some_and(|p| path_key(p) == path)
@@ -137,16 +137,22 @@ impl Editor {
                 self.message = "Finish the prompt in the target tab first".into();
                 return Some(());
             }
-            // Another open document can be ahead of the server's on-disk module.
-            if i != self.active && doc.dirty() {
-                return None;
-            }
             doc.buffer.text()
         } else {
             file.as_ref()?.original.as_deref()?
         };
         let start = actions::byte_index(text, target.line, target.character)?;
         let end = actions::byte_index(text, target.end_line, target.end_character)?;
+        // The extended server resolves unsaved modules. A disk-only server can
+        // still return stale offsets, so verify the name against the live text.
+        // A link to the module itself selects the empty range at the file start.
+        if end != 0 && index.is_some_and(|i| i != self.active && self.tabs[i].dirty()) {
+            let source = self.buffer.text();
+            let origin = self.propertee()?.symbol_range(source, at)?;
+            if text[start..end] != source[origin] {
+                return None;
+            }
+        }
         let index = if let Some(file) = file {
             self.tabs.push(Document::new(file, self.new_tab_mode()));
             self.tabs.len() - 1
@@ -158,7 +164,7 @@ impl Editor {
     }
 
     pub(super) fn finish_definition(&mut self, at: usize, target: Option<actions::Target>) {
-        if target.and_then(|t| self.server_definition(t)).is_some() {
+        if target.and_then(|t| self.server_definition(at, t)).is_some() {
             return;
         }
         let Some(syntax) = self.propertee() else {
@@ -175,7 +181,7 @@ impl Editor {
             return;
         };
         let Some(module) = self
-            .file
+            .services
             .path
             .as_deref()
             .and_then(|path| syntax.imported_module(source, path, alias))
@@ -194,9 +200,12 @@ impl Editor {
         }) {
             (index, None)
         } else {
-            let file = ScriptFile {
-                path: Some(path),
-                original: Some(module.source),
+            let file = match ScriptFile::from_bytes(path, module.source.as_bytes()) {
+                Ok(file) => file,
+                Err(err) => {
+                    self.message = err.to_string();
+                    return;
+                }
             };
             (
                 self.tabs.len(),
@@ -239,6 +248,8 @@ impl Editor {
         let message = format!("Opened {}", first_path.display());
         let replace_start = self.tabs.len() == 1
             && self.file.path.is_none()
+            && self.language_override.is_none()
+            && !self.dirty()
             && self.buffer.revision == 0
             && self.buffer.text().is_empty()
             && self.buffer.split_side().is_none()

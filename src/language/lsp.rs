@@ -22,11 +22,16 @@ pub enum Action {
     Format,
 }
 
+pub enum SignatureReply {
+    Resolved(Option<Signature>),
+    UseLocal,
+}
+
 pub enum Event {
     Diagnostic(u64, Option<Diagnostic>),
     Completion(u64, usize, Option<Completion>),
     RetryCompletion(u64, usize),
-    Signature(u64, usize, Option<Signature>),
+    Signature(u64, usize, SignatureReply),
     Colors(u64, Vec<semantic::Span>),
     Action(u64, Action, Option<Value>),
     Offline(Option<String>),
@@ -141,8 +146,13 @@ fn uri(path: &Path) -> String {
 }
 
 impl Lsp {
-    pub fn start(path: &Path, source: &str, revision: u64) -> io::Result<Option<Self>> {
-        let (key, language_id) = match Language::detect(Some(path), source) {
+    pub fn start(
+        language: Language,
+        path: &Path,
+        source: &str,
+        revision: u64,
+    ) -> io::Result<Option<Self>> {
+        let (key, language_id) = match language {
             Language::Python => ("FLATCODE_PYTHON_LSP", "python"),
             Language::Bash => ("FLATCODE_BASH_LSP", "shellscript"),
             _ => return Ok(None),
@@ -194,6 +204,7 @@ impl Lsp {
             source.clone_into(&mut self.source);
             self.revision = revision;
             self.changed = Some(Instant::now());
+            self.server.borrow_mut().edited(&self.uri);
             self.cancel_completion();
             self.cancel_action();
             self.signature_at(None);
@@ -249,6 +260,27 @@ impl Lsp {
         }
         self.action = Some(action);
         true
+    }
+
+    pub fn action_summary(&self) -> String {
+        let server = self.server.borrow();
+        if !server.ready {
+            return "ProperTee LSP connecting".into();
+        }
+        let actions = [
+            (Action::Hover(0), "Hover"),
+            (Action::Definition(0), "Definition"),
+            (Action::Format, "Format"),
+        ];
+        let names: Vec<_> = actions
+            .into_iter()
+            .filter_map(|(action, name)| server.supports(action).then_some(name))
+            .collect();
+        if names.is_empty() {
+            "ProperTee LSP basic | Built-in Hover, Definition, Format".into()
+        } else {
+            format!("ProperTee LSP | {}", names.join(", "))
+        }
     }
 
     pub fn cancel_action(&mut self) -> Option<Action> {
@@ -352,6 +384,7 @@ impl Lsp {
                     && self.action.is_none()
                     && !self.saved
                     && !trigger
+                    && !self.server.borrow().flush_requested(&self.uri)
                     && self
                         .changed
                         .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
@@ -376,6 +409,17 @@ impl Lsp {
         if self.saved {
             self.server.borrow_mut().saved(&self.uri)?;
             self.saved = false;
+        }
+        if self.tokens.as_ref().is_some_and(Pending::expired) {
+            Pending::cancel(&mut self.tokens, &self.server);
+        }
+        let lookup = matches!(self.action, Some(Action::Definition(_) | Action::Hover(_)))
+            && self.action_request.is_none()
+            || self.cursor.is_some() && self.completion.is_none()
+            || self.call.is_some() && self.signature.is_none();
+        if lookup && self.language_id == "propertee" && !self.server.borrow_mut().modules_current()
+        {
+            return Ok(None);
         }
         if let Some(action) = self.action {
             if !self.server.borrow().supports(action)
@@ -409,12 +453,14 @@ impl Lsp {
                 || self.signature.as_ref().is_some_and(Pending::expired)
             {
                 self.signature_at(None);
+                return Ok(Some(Event::Signature(
+                    self.revision,
+                    cursor,
+                    SignatureReply::UseLocal,
+                )));
             } else if self.signature.is_none() {
                 self.signature = Some(self.request("textDocument/signatureHelp", Some(cursor))?);
             }
-        }
-        if self.tokens.as_ref().is_some_and(Pending::expired) {
-            Pending::cancel(&mut self.tokens, &self.server);
         }
         Ok(None)
     }
@@ -453,7 +499,12 @@ impl Lsp {
             self.signature = None;
             let (cursor, open, argument) = self.call.take()?;
             let hint = Signature::from_lsp(&as_map(result), &self.source, open, argument);
-            return Some(Event::Signature(self.revision, cursor, hint));
+            let reply = if hint.is_some() || matches!(result, Some(Value::Null)) {
+                SignatureReply::Resolved(hint)
+            } else {
+                SignatureReply::UseLocal
+            };
+            return Some(Event::Signature(self.revision, cursor, reply));
         }
         if self.tokens.as_ref().is_some_and(|r| r.id == id) {
             self.tokens = None;

@@ -262,7 +262,9 @@ def file_syntax_session(binary, directory):
         t.paste(source)
         t.expect("\x1b[38;5;15m" + source)  # the whole unnamed line is white
         t.send("\x0b")
-        t.expect("Syntax checking is off for plain text")
+        t.expect("File type for syntax check")
+        t.send("\x1b")
+        t.expect("F1 Help")
         t.send("\x13")
         save_as("colored.TEE")
         t.expect("\x1b[38;5;14mPRINT")
@@ -278,6 +280,8 @@ def file_syntax_session(binary, directory):
         t.expect("\x1b[38;5;15m" + source)
         t.expect("Saved plain.log")
         t.send("\x0b")
+        t.expect("File type for syntax check")
+        t.send("7")  # explicitly retain Plain Text
         t.expect("Syntax checking is off for plain text")
         t.send("\x01")
         t.paste('setenv NAME "한글 $USER" # note')

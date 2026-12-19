@@ -25,8 +25,8 @@ pub struct Format {
 }
 
 impl Format {
-    pub fn start(path: &Path, source: &str, revision: u64) -> io::Result<Self> {
-        let (key, fallback) = match Language::detect(Some(path), source) {
+    pub fn start(language: Language, path: &Path, source: &str, revision: u64) -> io::Result<Self> {
+        let (key, fallback) = match language {
             Language::Python => ("FLATCODE_RUFF", "ruff"),
             Language::Bash => ("FLATCODE_SHFMT", "shfmt"),
             _ => return Err(io::Error::other("No external formatter for this file")),
@@ -34,17 +34,23 @@ impl Format {
         let program = env::var_os(key)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| fallback.into());
-        Self::spawn(Command::new(program), path, source, revision)
+        Self::spawn(Command::new(program), language, path, source, revision)
     }
 
-    fn spawn(mut command: Command, path: &Path, source: &str, revision: u64) -> io::Result<Self> {
+    fn spawn(
+        mut command: Command,
+        language: Language,
+        path: &Path,
+        source: &str,
+        revision: u64,
+    ) -> io::Result<Self> {
         // Private, file-backed streams avoid blocking on a full pipe in either
         // direction. The child keeps its input descriptor after we unlink it.
         let input = Temporary::snapshot(source)?;
         let (output, stdout) = Temporary::create()?;
         let (errors, stderr) = Temporary::create()?;
         let program = PathBuf::from(command.get_program());
-        if Language::detect(Some(path), source) == Language::Bash {
+        if language == Language::Bash {
             command.args(["-ln", "bash", "-filename"]);
         } else {
             command.args(["format", "-", "--stdin-filename"]);
@@ -144,7 +150,14 @@ mod tests {
               *) exit 4 ;;
             esac
         "#, "ruff"]);
-        Format::spawn(command, Path::new("my project/demo.py"), source, 42).unwrap()
+        Format::spawn(
+            command,
+            Language::Python,
+            Path::new("my project/demo.py"),
+            source,
+            42,
+        )
+        .unwrap()
     }
 
     fn finish(source: &str) -> io::Result<String> {
@@ -166,15 +179,21 @@ mod tests {
             "-c",
             r#"
             [ "$#" = 4 ] && [ "$1" = -ln ] && [ "$2" = bash ] && [ "$3" = -filename ] || exit 2
-            case "$4" in /*"/my project/demo.sh") ;; *) exit 3 ;; esac
+            case "$4" in /*"/my project/demo.txt") ;; *) exit 3 ;; esac
             IFS= read -r first
             [ "$first" = "echo   한글" ] || exit 4
             printf 'echo 한글\n'
         "#,
             "shfmt",
         ]);
-        let mut job =
-            Format::spawn(command, Path::new("my project/demo.sh"), "echo   한글", 1).unwrap();
+        let mut job = Format::spawn(
+            command,
+            Language::Bash,
+            Path::new("my project/demo.txt"),
+            "echo   한글",
+            1,
+        )
+        .unwrap();
         loop {
             if let Some(text) = job.poll().unwrap() {
                 assert_eq!(text, "echo 한글");

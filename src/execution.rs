@@ -26,6 +26,7 @@ const OUTPUT_LINES: usize = 1000;
 const LINE_BYTES: usize = 8192;
 const EVAL_HISTORY: usize = 50;
 const DEBUG_RESULT_TAIL: &str = "<flatcode-result>";
+pub(crate) const MEMORY_ENTRY: &str = "<memory>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -556,6 +557,7 @@ pub struct Execution {
 
 impl Execution {
     pub fn start(
+        language: Language,
         kind: Kind,
         source: &str,
         path: Option<&Path>,
@@ -564,15 +566,14 @@ impl Execution {
         runtime: Option<&Path>,
     ) -> io::Result<Self> {
         let path = path.map(java::absolute_normalized);
-        let root = path
-            .as_deref()
-            .and_then(Path::parent)
-            .unwrap_or(Path::new("."))
-            .to_owned();
+        let root = match path.as_deref().and_then(Path::parent) {
+            Some(parent) => parent.to_owned(),
+            None if language.is_script() => std::env::current_dir()?,
+            None => PathBuf::from("."),
+        };
         let entry = path
             .as_deref()
-            .map_or_else(|| "<memory>".into(), |p| p.to_string_lossy().into_owned());
-        let language = Language::detect(path.as_deref(), source);
+            .map_or_else(|| MEMORY_ENTRY.into(), |p| p.to_string_lossy().into_owned());
         let reports = Arc::new(progress::Progress::default());
         let request = Request {
             progress: reports.clone(),

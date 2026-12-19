@@ -1,8 +1,8 @@
 use crate::buffer::{Buffer, Side};
 use crate::editor::{Editor, Mode, Panel};
 use crate::execution::{DebugPane, Execution, State};
-use crate::file::ScriptFile;
-use crate::language::{format_buffer, matching_bracket, Syntax};
+use crate::file::{Encoding, ScriptFile};
+use crate::language::{format_buffer, matching_bracket, Language, Syntax};
 use crate::screen::{Update, View};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -50,6 +50,7 @@ fn editor_for(name: Option<&str>, text: &str, mode: Mode) -> Editor {
         ScriptFile {
             path: name.map(PathBuf::from),
             original: Some(text.into()),
+            ..ScriptFile::default()
         },
         mode,
     )
@@ -962,6 +963,22 @@ fn formatting_is_an_undoable_edit_and_partial_tokens_are_preserved() {
 }
 
 #[test]
+fn propertee_server_edits_preserve_statement_boundaries() {
+    use crate::language::apply_propertee_format;
+    for (original, edit) in [("return\n42", "return 42"), ("return 42", "return\r\n42")] {
+        let mut b = Buffer::new(original.into());
+        assert!(apply_propertee_format(&mut b, edit).is_err());
+        assert_eq!(b.text(), original);
+        assert_eq!(b.revision, 0);
+    }
+    let mut b = Buffer::new("\r\nx=1\r\n\r\n\r\nreturn x\r\n".into());
+    assert_eq!(
+        apply_propertee_format(&mut b, "x = 1\r\n\r\nreturn x\r\n"),
+        Ok(true)
+    );
+}
+
+#[test]
 fn json_formatting_puts_each_entry_on_its_own_line_without_rewriting_values() {
     let source = r#"{"z":[1.20e-03,{"a":"한, \":{}[]\u0020","a":null},true],"b": [ ],"c":{ }}"#;
     let expected = r#"{
@@ -1112,7 +1129,7 @@ fn syntax_check_uses_unsaved_text_without_running_or_saving_it() {
 }
 
 #[test]
-fn plain_text_skips_the_syntax_checker_formatter_and_completions() {
+fn cancelling_plain_text_tool_prompts_preserves_selection_and_plain_editing() {
     for name in [
         None,
         Some("README"),
@@ -1128,9 +1145,15 @@ fn plain_text_skips_the_syntax_checker_formatter_and_completions() {
         ctrl(&mut e, 'a');
         let selection = e.buffer.selection();
         ctrl(&mut e, 'k');
-        assert_eq!(e.message, "Syntax checking is off for plain text");
-        assert_eq!(e.buffer.selection(), selection);
+        assert!(matches!(e.panel, Panel::FileMenu(_)));
+        assert!(e.message.is_empty());
+        key(&mut e, KeyCode::Esc);
         key(&mut e, KeyCode::F(4));
+        assert!(matches!(e.panel, Panel::FileMenu(_)));
+        paste(&mut e, "ignored");
+        key(&mut e, KeyCode::Esc);
+        assert_eq!(e.buffer.selection(), selection);
+        assert_eq!(e.language(), Language::Plain);
         assert_eq!(e.buffer.revision, 0);
         assert_eq!(e.buffer.text(), "if true then\r\nPRI");
 
@@ -1143,6 +1166,107 @@ fn plain_text_skips_the_syntax_checker_formatter_and_completions() {
         key(&mut e, KeyCode::Enter);
         assert_eq!(e.buffer.text(), "if true then\r\n\r\nPRI ");
     }
+}
+
+#[test]
+fn selecting_a_type_resumes_only_the_requested_tool_and_leaves_the_tab_untitled() {
+    let mut e = editor("x=)", Mode::Standard);
+    ctrl(&mut e, 'k');
+    key(&mut e, KeyCode::Enter);
+    assert_eq!(e.language(), Language::ProperTee);
+    assert!(
+        e.message.starts_with("syntax error at 1:3"),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.buffer.cursor(), 2);
+    assert!(!e.dirty());
+    assert!(e.file.path.is_none());
+
+    ctrl(&mut e, 'n');
+    assert_eq!(e.language(), Language::Plain);
+    paste(&mut e, "[1,2]");
+    key(&mut e, KeyCode::F(4));
+    typed(&mut e, "2");
+    assert_eq!(e.language(), Language::Json);
+    assert_eq!(e.buffer.text(), "[\n    1,\n    2\n]");
+    assert_eq!(e.message, "Formatted");
+    assert!(e.file.path.is_none());
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), "[1,2]");
+    assert_eq!(e.language(), Language::Json);
+    key(&mut e, KeyCode::F(4));
+    assert_eq!(e.message, "Formatted");
+    e.select_tab(0);
+    assert_eq!(e.language(), Language::ProperTee);
+    assert_eq!(e.buffer.text(), "x=)");
+}
+
+#[test]
+fn alt_l_does_not_open_the_file_type_menu_or_edit_text() {
+    for mode in [Mode::Standard, Mode::ViNormal, Mode::ViInsert] {
+        let mut e = editor("sample", mode);
+        modified(&mut e, KeyCode::Char('l'), KeyModifiers::ALT);
+        assert!(matches!(e.panel, Panel::Editing));
+        assert_eq!(e.buffer.text(), "sample");
+        assert_eq!(e.buffer.cursor(), 0);
+    }
+}
+
+#[test]
+fn manual_type_survives_cancel_and_failed_save_then_follows_the_first_saved_name() {
+    let dir = Scratch::new();
+    let mut e = editor("[1,2]", Mode::Standard);
+    e.request_file_action(crate::editor::FileAction::FileType);
+    typed(&mut e, "2");
+    assert!(!e.dirty());
+    assert_eq!(e.buffer.revision, 0);
+    ctrl(&mut e, 's');
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.language(), Language::Json);
+    let taken = dir.path("existing.tee");
+    fs::write(&taken, "original").unwrap();
+    ctrl(&mut e, 's');
+    prompt_value(&mut e, &taken);
+    assert_eq!(fs::read_to_string(taken).unwrap(), "original");
+    assert!(e.file.path.is_none());
+    assert_eq!(e.language(), Language::Json);
+    ctrl(&mut e, 's');
+    prompt_value(&mut e, &dir.path("notes.txt"));
+    assert_eq!(e.language(), Language::Plain);
+    assert!(e.syntax.is_none());
+    key(&mut e, KeyCode::F(4));
+    typed(&mut e, "1");
+    assert_eq!(e.buffer.text(), "[1, 2]");
+    ctrl(&mut e, 's');
+    assert_eq!(e.language(), Language::ProperTee);
+    e.request_file_action(crate::editor::FileAction::FileType);
+    typed(&mut e, "0");
+    assert_eq!(e.language(), Language::Plain);
+}
+
+#[test]
+fn clicking_a_file_type_after_format_refreshes_highlighting_even_on_a_small_screen() {
+    let mut e = editor("[1,2]", Mode::Standard);
+    let mut view = View::default();
+    let size = (36, 6);
+    key(&mut e, KeyCode::F(4));
+    let menu = rendered(&mut view, &mut e, size, false);
+    let row = (0..size.1)
+        .find(|&y| menu.contents_between(y, 0, y, size.0).contains("2  JSON"))
+        .unwrap();
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), 24, row),
+        size,
+    );
+    assert!(matches!(e.panel, Panel::Editing));
+    assert_eq!(e.language(), Language::Json);
+    assert_eq!(e.buffer.text(), "[\n    1,\n    2\n]");
+    assert_eq!(
+        e.propertee().unwrap().tokens.last().unwrap().piece.end,
+        e.buffer.text().len()
+    );
 }
 
 #[test]
@@ -1634,6 +1758,8 @@ fn vi_counts_reset_on_cancel_shortcuts_paste_and_mode_changes() {
     assert_eq!(e.buffer.text(), "second\nthird");
     typed(&mut e, "u5");
     ctrl(&mut e, 'k');
+    assert!(matches!(e.panel, Panel::FileMenu(_)));
+    key(&mut e, KeyCode::Esc);
     typed(&mut e, "j");
     assert_eq!(e.buffer.row(), 1);
     typed(&mut e, "10");
@@ -1733,6 +1859,8 @@ fn interrupting_a_reedline_operator_drops_its_argument_and_preserves_editor_shor
     let mut e = editor("one two\r\nthree four", Mode::ViNormal);
     typed(&mut e, "d2f");
     ctrl(&mut e, 'k');
+    assert!(matches!(e.panel, Panel::FileMenu(_)));
+    typed(&mut e, "7");
     typed(&mut e, "w");
     assert_eq!(e.buffer.cursor(), 4);
     typed(&mut e, "vld");
@@ -2879,6 +3007,103 @@ fn opening_aliases_of_a_new_or_existing_file_preserves_the_same_tab() {
 }
 
 #[test]
+fn encoding_only_changes_are_pending_per_tab_until_a_successful_save() {
+    let dir = Scratch::new();
+    let source = dir.path("legacy.tee");
+    let destination = dir.path("new.tee");
+    let raw = b"// \xc7\xd1\xb1\xdb\r\nreturn 1";
+    fs::write(&source, raw).unwrap();
+    let mut e = Editor::new(ScriptFile::open(source.clone()).unwrap(), Mode::Standard);
+    assert_eq!(e.file.encoding, Encoding::EucKr);
+    assert_eq!(e.buffer.text(), "// 한글\r\nreturn 1");
+    assert!(!e.dirty());
+    ctrl(&mut e, 'a');
+    let selection = e.buffer.selection();
+    ctrl(&mut e, 'e');
+    typed(&mut e, "3");
+    assert_eq!(e.file.encoding, Encoding::Utf16Le);
+    assert_eq!(e.buffer.selection(), selection);
+    assert_eq!(e.buffer.revision, 0);
+    assert!(e.dirty());
+    ctrl(&mut e, 'n');
+    assert_eq!(e.file.encoding, Encoding::Utf8);
+    assert!(!e.dirty());
+    e.select_tab(0);
+    ctrl(&mut e, 'e');
+    typed(&mut e, "5");
+    assert!(!e.dirty());
+    ctrl(&mut e, 'e');
+    typed(&mut e, "1");
+    // The same text in a different on-disk encoding is still an external edit.
+    let other = Encoding::Utf8Bom
+        .encode(e.buffer.text())
+        .unwrap()
+        .into_owned();
+    fs::write(&source, &other).unwrap();
+    ctrl(&mut e, 's');
+    assert!(e.message.contains("changed on disk"), "{}", e.message);
+    assert!(e.dirty());
+    key(&mut e, KeyCode::F(6));
+    prompt_value(&mut e, &destination);
+    assert!(!e.dirty());
+    assert_eq!(fs::read(source).unwrap(), other);
+    assert_eq!(fs::read(destination).unwrap(), e.buffer.text().as_bytes());
+}
+
+#[test]
+fn unencodable_edits_never_replace_the_saved_file_or_close_the_tab() {
+    let dir = Scratch::new();
+    let path = dir.path("legacy.txt");
+    let bytes = b"\xc7\xd1\xb1\xdb";
+    fs::write(&path, bytes).unwrap();
+    let mut e = Editor::new(ScriptFile::open(path.clone()).unwrap(), Mode::ViNormal);
+    typed(&mut e, "i");
+    paste(&mut e, "😀");
+    key(&mut e, KeyCode::Esc);
+    typed(&mut e, ":wq");
+    key(&mut e, KeyCode::Enter);
+    assert!(e.message.contains("Cannot encode"), "{}", e.message);
+    assert!(e.dirty() && !e.quit);
+    assert!(e.buffer.text().contains("😀"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    typed(&mut e, ":set fenc=utf-8");
+    key(&mut e, KeyCode::Enter);
+    ctrl(&mut e, 's');
+    assert_eq!(fs::read_to_string(&path).unwrap(), e.buffer.text());
+    assert!(!e.dirty());
+}
+
+#[test]
+fn reinterpreting_ambiguous_bytes_changes_the_display_and_protects_edits() {
+    let dir = Scratch::new();
+    let path = dir.path("text.txt");
+    let bytes = b"\xc2\xa1";
+    fs::write(&path, bytes).unwrap();
+    let mut e = Editor::new(ScriptFile::open(path.clone()).unwrap(), Mode::Standard);
+    assert_eq!(e.buffer.text(), "¡");
+    ctrl(&mut e, 'e');
+    typed(&mut e, "r5");
+    assert_eq!(e.buffer.text(), "징");
+    assert_eq!(e.file.encoding, Encoding::EucKr);
+    assert!(!e.dirty());
+    ctrl(&mut e, 'e');
+    typed(&mut e, "r4");
+    assert!(e.message.contains("Cannot decode"));
+    assert_eq!(e.file.encoding, Encoding::EucKr);
+    key(&mut e, KeyCode::End);
+    typed(&mut e, "!");
+    ctrl(&mut e, 'e');
+    typed(&mut e, "r1");
+    assert!(e.dirty());
+    assert_eq!(e.buffer.text(), "징!");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    ctrl(&mut e, 's');
+    assert_eq!(fs::read(&path).unwrap(), b"\xc2\xa1!");
+    assert!(!e.dirty());
+}
+
+#[test]
 fn save_does_not_overwrite_a_newly_occupied_path() {
     let dir = Scratch::new();
     let path = dir.path("new.tee");
@@ -3525,6 +3750,7 @@ esac
         let mut e = editor(source, Mode::Standard);
         e.execution = Some(Box::new(
             Execution::start(
+                Language::ProperTee,
                 Kind::Run,
                 source,
                 Some(&script),
@@ -3551,7 +3777,16 @@ fn result_only_session(source: &str, kind: crate::execution::Kind) -> Box<Execut
         ..Options::default()
     };
     e.execution = Some(Box::new(
-        Execution::start(kind, source, None, Default::default(), options, None).unwrap(),
+        Execution::start(
+            Language::ProperTee,
+            kind,
+            source,
+            None,
+            Default::default(),
+            options,
+            None,
+        )
+        .unwrap(),
     ));
     loop {
         let run = wait_execution(&mut e, |r| {

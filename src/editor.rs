@@ -20,6 +20,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod arguments;
 mod browser;
 mod compare;
+mod file_menu;
 mod services;
 mod session;
 mod tabs;
@@ -27,6 +28,7 @@ mod vi;
 use arguments::ArgumentHistory;
 pub use arguments::{ArgumentField, ArgumentPrompt, ArgumentRow};
 pub use browser::{BrowserPurpose, FileBrowser};
+pub use file_menu::{FileAction, FileMenu};
 use services::Services;
 use vi::{Operator, ViInput};
 
@@ -163,6 +165,7 @@ impl Input {
 pub enum Panel {
     Editing,
     Help,
+    FileMenu(FileMenu),
     Browser(FileBrowser),
     Arguments(ArgumentPrompt),
     Prompt(PromptKind, Input),
@@ -188,6 +191,7 @@ pub struct Document {
     mirror_divider: Option<(usize, usize)>,
     pub buffer: Buffer,
     pub file: ScriptFile,
+    language_override: Option<Language>,
     pub syntax: Option<Highlighting>,
     pub mode: Mode,
     pub panel: Panel,
@@ -303,10 +307,12 @@ impl Document {
         if mode == Mode::ViVisual {
             buffer.begin_inclusive_selection();
         }
+        let language = Language::detect(file.path.as_deref(), buffer.text());
         Self {
             mirror_divider: None,
-            syntax: Highlighting::for_file(&file, buffer.text()),
-            services: Services::new(&file, &buffer),
+            language_override: None,
+            syntax: Highlighting::for_language(language, buffer.text()),
+            services: Services::new(&file, &buffer, language),
             buffer,
             file,
             mode,
@@ -339,7 +345,7 @@ impl Document {
     fn shows_execution(&self, run: &Execution) -> bool {
         matches!(
             self.panel,
-            Panel::Editing | Panel::Prompt(PromptKind::Evaluate(_), _)
+            Panel::Editing | Panel::FileMenu(_) | Panel::Prompt(PromptKind::Evaluate(_), _)
         ) || !run.active() && matches!(self.panel, Panel::Prompt(..) | Panel::Confirm(_))
     }
 
@@ -452,7 +458,8 @@ impl Document {
     }
 
     pub fn language(&self) -> Language {
-        Language::detect(self.file.path.as_deref(), self.buffer.text())
+        self.language_override
+            .unwrap_or_else(|| Language::detect(self.file.path.as_deref(), self.buffer.text()))
     }
 
     fn comment_lines(&mut self, action: LineComment) {
@@ -478,10 +485,10 @@ impl Document {
             Language::Json => language::format_json_buffer(&mut self.buffer),
             Language::ProperTee => language::format_buffer(&mut self.buffer),
             other => {
-                let name = match other {
-                    Language::Csh => "csh",
-                    Language::Tcsh => "tcsh",
-                    _ => "plain text",
+                let name = if other == Language::Plain {
+                    "plain text"
+                } else {
+                    other.name()
                 };
                 self.message = format!("Formatting is off for {name}");
                 return;
@@ -502,7 +509,7 @@ impl Document {
         self.syntax_check = None;
         let language = self.language();
         let Some(path) = self
-            .file
+            .services
             .path
             .as_deref()
             .filter(|_| language != Language::Plain)
@@ -530,7 +537,9 @@ impl Document {
         let Some(check) = &mut self.syntax_check else {
             return false;
         };
-        if check.revision != self.buffer.revision || self.file.path.as_ref() != Some(&check.path) {
+        if check.revision != self.buffer.revision
+            || self.services.path.as_ref() != Some(&check.path)
+        {
             self.syntax_check = None;
             if self.message == "Checking syntax…" {
                 self.message.clear();
@@ -544,20 +553,19 @@ impl Document {
                 self.message.push_str(" (bundled parser)");
             }
             Ok(Some(CheckResult::Passed)) => {
-                self.message = match self.language() {
-                    Language::Python => "Syntax OK (Python)",
-                    Language::Bash => "Syntax OK (Bash)",
-                    Language::Tcsh => "Syntax OK (tcsh)",
-                    Language::Csh => "Syntax OK (csh)",
-                    _ => "Syntax OK (external runtime)",
-                }
-                .into()
+                let language = self.language();
+                let name = if language.is_script() {
+                    language.name()
+                } else {
+                    "external runtime"
+                };
+                self.message = format!("Syntax OK ({name})");
             }
             Ok(Some(CheckResult::Diagnostic(message, at))) => {
                 if let Some((line, column)) = at {
                     self.buffer.go_to_source(line, column);
                 }
-                self.message = message;
+                self.message = self.tool_message(message);
             }
             Err(e) => self.message = format!("Syntax check: {e}"),
         }
@@ -603,11 +611,21 @@ impl Document {
                 let context = self
                     .propertee()
                     .and_then(|s| s.signature_context(source, cursor));
-                self.services.request_signature(context, cursor);
+                if self.services.request_signature(context, cursor) {
+                    self.signature = previous;
+                    return;
+                }
             }
-            self.signature = self.propertee().and_then(|syntax| {
-                syntax.signature(source, cursor, self.file.path.as_deref(), previous)
-            });
+            // A module may have unsaved changes in another tab. While its
+            // signature is in flight, don't flash the older one from disk.
+            let path = self
+                .services
+                .path
+                .as_deref()
+                .filter(|_| !self.services.has_propertee());
+            self.signature = self
+                .propertee()
+                .and_then(|syntax| syntax.signature(source, cursor, path, previous));
         }
     }
 
@@ -632,7 +650,7 @@ impl Document {
             syntax.complete(
                 self.buffer.text(),
                 self.buffer.cursor(),
-                self.file.path.as_deref(),
+                self.services.path.as_deref(),
             )
         }) {
             self.show_completion(c);
@@ -703,7 +721,7 @@ impl Editor {
                 matches!(prompt.field, ArgumentField::Args | ArgumentField::Props)
             }
             Panel::Browser(_) | Panel::Prompt(..) => true,
-            Panel::Help | Panel::Confirm(_) => false,
+            Panel::Help | Panel::FileMenu(_) | Panel::Confirm(_) => false,
         }
     }
 
@@ -723,10 +741,6 @@ impl Editor {
         }
         let run = doc.execution_for_source()?;
         Some((run.entry_location()?, matches!(run.state, State::Failed(_))))
-    }
-
-    fn check_syntax(&mut self) {
-        self.tabs[self.active].check_syntax_with(self.runtime.as_deref());
     }
 
     fn launch(&mut self, kind: Kind, options: Options) {
@@ -759,6 +773,7 @@ impl Editor {
         self.services.cancel_format();
         self.execution.take_if(|r| r.active() || r.can_evaluate());
         match Execution::start(
+            self.language(),
             kind,
             self.buffer.text(),
             self.file.path.as_deref(),
@@ -1165,7 +1180,7 @@ impl Editor {
         let tab_count = self.tabs.len();
         let target = if diagnostic
             .as_ref()
-            .is_some_and(|at| at.source == run.entry || at.source == "<memory>")
+            .is_some_and(|at| at.source == run.entry || at.source == crate::execution::MEMORY_ENTRY)
         {
             owner
         } else {
@@ -1417,11 +1432,8 @@ impl Editor {
             let doc = &mut self.tabs[self.active];
             doc.file.save(path.clone(), doc.buffer.text())?;
             if previous_path.as_ref() != Some(&path) {
-                doc.services = Services::new(&doc.file, &doc.buffer);
-                doc.syntax = Highlighting::for_file(&doc.file, doc.buffer.text());
-                doc.syntax_check = None;
-                doc.completion = None;
-                doc.signature = None;
+                doc.language_override = None;
+                doc.configure_language();
             }
             doc.services.saved();
             Ok(())
@@ -1439,6 +1451,7 @@ impl Editor {
                     self.finish(action)
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => self.message = format!("Save: {e}"),
             Err(e) => self.message = format!("Save {}: {e}", path.display()),
         }
     }
@@ -1528,7 +1541,6 @@ impl Editor {
             doc.services.connect(
                 &mut self.propertee_lsp,
                 self.runtime.as_deref(),
-                &doc.file,
                 &doc.buffer,
             );
             redraw |= doc.poll_services()
@@ -1644,6 +1656,16 @@ impl Editor {
             ("set", "number" | "nu") => self.set_line_numbers(true),
             ("set", "nonumber" | "nonu") => self.set_line_numbers(false),
             ("set", "number!" | "nu!") => self.set_line_numbers(!self.show_line_numbers),
+            ("filetype", "") => self.request_file_action(FileAction::FileType),
+            ("encoding", "") => self.request_file_action(FileAction::Encoding),
+            ("set", option)
+                if option.starts_with("fenc=") || option.starts_with("fileencoding=") =>
+            {
+                self.set_encoding_name(option.split_once('=').unwrap().1);
+            }
+            ("set", option) if option.starts_with("ft=") || option.starts_with("filetype=") => {
+                self.set_file_type_name(option.split_once('=').unwrap().1);
+            }
             ("w", "") => self.save(None, None),
             ("w", path) => self.save(Some(path.into()), None),
             ("q", "") => self.close_tab(),
@@ -1671,8 +1693,8 @@ impl Editor {
                     self.message = error.to_string();
                 }
             }
-            ("format", "") => self.format(),
-            ("check", "") => self.check_syntax(),
+            ("format", "") => self.request_file_action(FileAction::Format),
+            ("check", "") => self.request_file_action(FileAction::Check),
             ("comment", "") => self.comment_lines(LineComment::Add),
             ("uncomment", "") => self.comment_lines(LineComment::Remove),
             ("terminal", "") => self.toggle_shell(),
@@ -1854,6 +1876,7 @@ impl Editor {
         }
         match mem::replace(&mut self.panel, Panel::Editing) {
             Panel::Help => return,
+            Panel::FileMenu(prompt) => return self.file_menu_key(prompt, k.code),
             Panel::Browser(mut browser) => {
                 self.message.clear();
                 match k.code {
@@ -1994,7 +2017,8 @@ impl Editor {
                 KeyCode::Char('f') => {
                     self.prompt(PromptKind::Find { forward: true }, String::new())
                 }
-                KeyCode::Char('k') => self.check_syntax(),
+                KeyCode::Char('k') => self.request_file_action(FileAction::Check),
+                KeyCode::Char('e') => self.request_file_action(FileAction::Encoding),
                 // Legacy terminals send Ctrl+/ as 0x1f, which crossterm decodes as Ctrl+7.
                 KeyCode::Char('/' | '_' | '7') => doc.comment_lines(LineComment::Toggle),
                 KeyCode::Char('h') => self.prompt(PromptKind::ReplaceFind, String::new()),
@@ -2037,7 +2061,7 @@ impl Editor {
                 b.go(b.cursor(), false);
             }
             KeyCode::F(3) => self.search(!shift, false, 1),
-            KeyCode::F(4) => self.format(),
+            KeyCode::F(4) => self.request_file_action(FileAction::Format),
             KeyCode::F(5) => self.prompt(PromptKind::ReplaceFind, String::new()),
             KeyCode::F(6) => self.prompt(PromptKind::SaveAs(None), String::new()),
             KeyCode::F(7) => self.launch(Kind::Run, Options::default()),
@@ -2047,7 +2071,7 @@ impl Editor {
                 if k.modifiers.contains(KeyModifiers::ALT)
                     && (shift || k.code == KeyCode::Char('F')) =>
             {
-                self.format()
+                self.request_file_action(FileAction::Format)
             }
             KeyCode::Up => b.vertical_screen(-1, shift),
             KeyCode::Down => b.vertical_screen(1, shift),

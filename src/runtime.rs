@@ -3,7 +3,7 @@ pub mod formatter;
 
 pub use checks::{CheckResult, SyntaxCheck};
 
-use crate::execution::Location;
+use crate::execution::{Location, MEMORY_ENTRY};
 use crate::file::temporary_file;
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::env;
@@ -154,8 +154,11 @@ pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
     }
 
     let message = message.strip_prefix("[stderr] ").unwrap_or(message);
+    // Output replaces snapshot paths with the entry name before a click is handled.
+    let script_source =
+        |path: &str| Path::new(path).is_absolute() || (entry == MEMORY_ENTRY && path == entry);
     if let Some((path, line, _)) =
-        bash_diagnostic(message).filter(|(path, _, _)| Path::new(path).is_absolute())
+        bash_diagnostic(message).filter(|(path, _, _)| script_source(path))
     {
         return Some(Location {
             source: path.into(),
@@ -170,7 +173,7 @@ pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
             .map_or(tail, |(n, _)| n)
             .parse()
             .ok()?;
-        return (line > 0 && Path::new(path).is_absolute()).then(|| Location {
+        return (line > 0 && script_source(path)).then(|| Location {
             source: path.into(),
             line,
             column: 0,
@@ -210,7 +213,20 @@ pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeOptions;
+    use super::{diagnostic_location, RuntimeOptions, MEMORY_ENTRY};
+
+    #[test]
+    fn untitled_python_and_bash_diagnostics_still_link_to_the_buffer() {
+        for message in [
+            r#"[stderr]   File "<memory>", line 4, in <module>"#,
+            "[stderr] <memory>: line 4: command not found",
+        ] {
+            let at = diagnostic_location(message, MEMORY_ENTRY).unwrap();
+            assert_eq!(at.source, MEMORY_ENTRY);
+            assert_eq!((at.line, at.column), (4, 0));
+            assert!(diagnostic_location(message, "/project/saved.py").is_none());
+        }
+    }
 
     #[test]
     fn only_an_advertised_lsp_option_starts_the_server() {

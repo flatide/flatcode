@@ -132,9 +132,18 @@ fn initialize(root: &str, propertee: bool) -> Obj {
 #[derive(Default)]
 struct Inbox {
     revision: u64,
+    sync: Sync,
     replies: VecDeque<Obj>,
     diagnostic: Option<Obj>,
     expecting: Option<Instant>,
+}
+
+#[derive(Default, PartialEq)]
+enum Sync {
+    #[default]
+    Current,
+    Editing,
+    Flush,
 }
 
 pub(super) struct Server {
@@ -212,9 +221,33 @@ impl Server {
             })
     }
 
+    pub fn edited(&mut self, uri: &str) {
+        if let Some(q) = self.inboxes.get_mut(uri) {
+            q.sync = Sync::Editing;
+        }
+    }
+
+    pub fn flush_requested(&self, uri: &str) -> bool {
+        self.inboxes.get(uri).is_some_and(|q| q.sync == Sync::Flush)
+    }
+
+    // An import lookup must see changes in other tabs even if the user
+    // switched tabs before the normal didChange debounce elapsed.
+    pub fn modules_current(&mut self) -> bool {
+        let mut current = true;
+        for q in self.inboxes.values_mut() {
+            if q.sync != Sync::Current {
+                q.sync = Sync::Flush;
+                current = false;
+            }
+        }
+        current
+    }
+
     pub fn synced(&mut self, uri: &str, revision: u64) {
         if let Some(q) = self.inboxes.get_mut(uri) {
             q.revision = revision;
+            q.sync = Sync::Current;
             q.diagnostic = None;
             q.expecting = Some(Instant::now() + Duration::from_secs(3));
         }

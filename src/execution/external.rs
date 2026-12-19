@@ -1,6 +1,8 @@
 //! Run the current buffer in an isolated runtime process; only stdin/stdout carry DAP.
 use super::final_frame::FinalFrame;
-use super::{dap, AbortHandle, Control, Kind, Location, Notice, Request, State, LINE_BYTES};
+use super::{
+    dap, AbortHandle, Control, Kind, Location, Notice, Request, State, LINE_BYTES, MEMORY_ENTRY,
+};
 use crate::language::Language;
 use crate::runtime::{diagnostic_location, runtime_options, Temporary};
 use propertee_core::value::{format, Value};
@@ -195,6 +197,28 @@ impl ScriptDirectory {
             }
         }
     }
+
+    fn program(&self, request: &Request) -> io::Result<PathBuf> {
+        // An untitled buffer has no backing file, even if its display name exists on disk.
+        let path = if request.entry == MEMORY_ENTRY {
+            self.0
+                .join("untitled")
+                .with_extension(request.language.extension())
+        } else {
+            let entry = Path::new(&request.entry);
+            // Preserve __file__ / $0 only if the on-disk contents still match.
+            if fs::read(entry).is_ok_and(|s| s == request.text.as_bytes()) {
+                return Ok(entry.to_owned());
+            }
+            self.0.join(
+                entry
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("missing filename"))?,
+            )
+        };
+        fs::write(&path, &request.text)?;
+        Ok(path)
+    }
 }
 
 impl Drop for ScriptDirectory {
@@ -210,22 +234,8 @@ fn script(
     cancel: &AbortHandle,
     commands: Receiver<Control>,
 ) -> io::Result<(i32, Option<Location>)> {
-    // Preserve the normal __file__ / $0 for an unmodified script. Never overwrite
-    // the user's file to run edits, including when another process changed it.
     let directory = ScriptDirectory::create()?;
-    let entry = Path::new(&request.entry);
-    let snapshot = !fs::read(entry).is_ok_and(|s| s == request.text.as_bytes());
-    let path = if snapshot {
-        let path = directory.0.join(
-            entry
-                .file_name()
-                .ok_or_else(|| io::Error::other("missing filename"))?,
-        );
-        fs::write(&path, &request.text)?;
-        path
-    } else {
-        entry.to_owned()
-    };
+    let path = directory.program(request)?;
     let program = path
         .to_str()
         .ok_or_else(|| io::Error::other("non-UTF-8 script path"))?;
@@ -246,7 +256,7 @@ fn script(
         interpreter.current_dir(&request.root).stdin(Stdio::null());
         if request.language == Language::Python {
             interpreter.arg("-u");
-            if snapshot {
+            if program != request.entry {
                 // An unsaved program lives outside its import root.
                 interpreter.env("PYTHONPATH", python_path(&request.root)?);
             }
@@ -335,4 +345,36 @@ fn drive(
     };
     let code = result?.unwrap_or_else(|| status.code().unwrap_or(1));
     Ok((code, output.diagnostic.into_inner().unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untitled_scripts_use_private_snapshots_with_the_selected_extension() {
+        for (language, name) in [
+            (Language::Python, "untitled.py"),
+            (Language::Bash, "untitled.sh"),
+            (Language::Tcsh, "untitled.tcsh"),
+            (Language::Csh, "untitled.csh"),
+        ] {
+            let request = Request {
+                language,
+                kind: Kind::Debug,
+                text: "# unsaved\n".into(),
+                entry: MEMORY_ENTRY.into(),
+                root: std::env::current_dir().unwrap(),
+                progress: Default::default(),
+                options: Default::default(),
+                breaks: Default::default(),
+            };
+            let directory = ScriptDirectory::create().unwrap();
+            let path = directory.program(&request).unwrap();
+            assert_eq!(path, directory.0.join(name));
+            assert_eq!(fs::read_to_string(&path).unwrap(), request.text);
+            drop(directory);
+            assert!(!path.exists());
+        }
+    }
 }

@@ -207,10 +207,18 @@ fn token_text(piece: Piece, source: &str) -> &str {
     }
 }
 
-pub(super) fn signature(source: &str) -> impl Iterator<Item = (PieceKind, &str)> {
-    pieces(source)
-        .filter(|p| p.kind != PieceKind::Whitespace)
-        .map(|p| (p.kind, token_text(p, source)))
+pub(super) fn signature(source: &str) -> impl Iterator<Item = (bool, PieceKind, &str)> {
+    // Joining or splitting a line can change the meaning of a return. Blank
+    // lines at the edges or between statements may still be normalized.
+    let mut previous_end = None;
+    pieces(source).filter_map(move |p| {
+        if p.kind == PieceKind::Whitespace {
+            return None;
+        }
+        let new_line = previous_end.is_some_and(|end| source[end..p.start].contains(['\r', '\n']));
+        previous_end = Some(p.end);
+        Some((new_line, p.kind, token_text(p, source)))
+    })
 }
 
 pub(crate) fn line_ending(source: &str) -> &str {
@@ -231,7 +239,7 @@ pub(super) fn json(source: &str) -> Result<String, String> {
     let mut out = String::with_capacity(source.len());
     let mut depth = 0;
     let mut previous = "";
-    for (_, text) in signature(source) {
+    for (_, _, text) in signature(source) {
         let closing = matches!(text, "}" | "]");
         if closing {
             depth -= 1;

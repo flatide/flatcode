@@ -14,7 +14,6 @@ pub(crate) use lexer::PieceKind;
 pub use signature::Signature;
 
 use crate::buffer::Buffer;
-use crate::file::ScriptFile;
 use crossterm::style::Color;
 use lexer::{pieces, Piece, KEYWORDS};
 use propertee_cli::file_module_resolver::FileModuleResolver;
@@ -115,8 +114,8 @@ pub enum Highlighting {
 }
 
 impl Highlighting {
-    pub fn for_file(file: &ScriptFile, source: &str) -> Option<Self> {
-        match Language::detect(file.path.as_deref(), source) {
+    pub fn for_language(language: Language, source: &str) -> Option<Self> {
+        match language {
             Language::ProperTee | Language::Json => Some(Self::ProperTee(Syntax::new(source))),
             Language::Bash => Some(Self::Bash(bash::tokens(source))),
             Language::Tcsh | Language::Csh => Some(Self::Tcsh(tcsh::tokens(source))),
@@ -498,9 +497,9 @@ pub fn insert_newline(buffer: &mut Buffer) {
     buffer.replace(range, &value, cursor);
 }
 
-pub fn format_buffer(buffer: &mut Buffer) -> Result<bool, String> {
+pub(crate) fn propertee_layout(buffer: &Buffer) -> Result<String, String> {
     let source = buffer.text();
-    let formatted = format::format(source).map_err(|e| match e {
+    format::format(source).map_err(|e| match e {
         format::FormatError::Lex { at } => {
             let row = buffer.row_at(at);
             let col = crate::buffer::display_width(&source[buffer.start(row)..at]);
@@ -513,7 +512,11 @@ pub fn format_buffer(buffer: &mut Buffer) -> Result<bool, String> {
         format::FormatError::Changed => {
             "Format stopped because it would change the script’s tokens.".into()
         }
-    })?;
+    })
+}
+
+pub fn format_buffer(buffer: &mut Buffer) -> Result<bool, String> {
+    let formatted = propertee_layout(buffer)?;
     Ok(apply_format(buffer, &formatted))
 }
 

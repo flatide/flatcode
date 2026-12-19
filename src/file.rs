@@ -3,10 +3,15 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod encoding;
+pub use encoding::Encoding;
+
 #[derive(Default)]
 pub struct ScriptFile {
     pub path: Option<PathBuf>,
     pub original: Option<String>,
+    pub encoding: Encoding,
+    pub(crate) saved_encoding: Encoding,
 }
 
 // Resolve the existing parent as well, so two spellings of a not-yet-saved file share a tab.
@@ -34,24 +39,51 @@ pub fn path_key(path: &Path) -> PathBuf {
 }
 
 impl ScriptFile {
-    pub fn open(path: PathBuf) -> io::Result<Self> {
-        let original = match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => Some(fs::read_to_string(&path)?),
-            Ok(_) => return Err(io::Error::other("expected a regular file")),
-            Err(e) if e.kind() == ErrorKind::NotFound => match path.symlink_metadata() {
-                Err(missing) if missing.kind() == ErrorKind::NotFound => None,
-                _ => return Err(e),
-            },
-            Err(e) => return Err(e),
-        };
+    pub fn from_bytes(path: PathBuf, bytes: &[u8]) -> io::Result<Self> {
+        let (encoding, text) = Encoding::decode(bytes)?;
         Ok(Self {
             path: Some(path),
-            original,
+            original: Some(text),
+            encoding,
+            saved_encoding: encoding,
         })
     }
 
+    pub fn open(path: PathBuf) -> io::Result<Self> {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let bytes = fs::read(&path)?;
+                Self::from_bytes(path, &bytes)
+            }
+            Ok(_) => Err(io::Error::other("expected a regular file")),
+            Err(e) if e.kind() == ErrorKind::NotFound => match path.symlink_metadata() {
+                Err(missing) if missing.kind() == ErrorKind::NotFound => Ok(Self {
+                    path: Some(path),
+                    ..Self::default()
+                }),
+                _ => Err(e),
+            },
+            Err(e) => Err(e),
+        }
+    }
+
+    // Reinterpret the loaded bytes only. A concurrent disk edit must still
+    // be detected on the next save.
+    pub fn redecode(&mut self, text: &str, encoding: Encoding) -> io::Result<&str> {
+        if self.path.is_none() || self.original.is_none() || self.dirty(text) {
+            return Err(io::Error::other(
+                "Decoding requires a saved file without pending changes",
+            ));
+        }
+        let bytes = self.saved_encoding.encode(text)?;
+        let decoded = encoding.decode_as(&bytes)?;
+        self.saved_encoding = encoding;
+        self.encoding = encoding;
+        Ok(self.original.insert(decoded))
+    }
+
     pub fn dirty(&self, text: &str) -> bool {
-        text != self.original.as_deref().unwrap_or("")
+        self.encoding != self.saved_encoding || text != self.original.as_deref().unwrap_or("")
     }
 
     pub fn save(&mut self, path: PathBuf, text: &str) -> io::Result<()> {
@@ -59,13 +91,19 @@ impl ScriptFile {
             .path
             .as_ref()
             .is_some_and(|p| p == &path || path_key(p) == path_key(&path));
+        // Compare with the original bytes, even if the requested encoding has changed.
         let expected = if same_path {
-            self.original.as_deref()
+            self.original
+                .as_deref()
+                .map(|s| self.saved_encoding.encode(s))
+                .transpose()?
         } else {
             None
         };
-        write_script(&path, text, expected)?;
+        let bytes = self.encoding.encode(text)?;
+        write_script(&path, &bytes, expected.as_deref())?;
         self.original = Some(text.to_owned());
+        self.saved_encoding = self.encoding;
         self.path = Some(path);
         Ok(())
     }
@@ -122,7 +160,7 @@ pub(crate) fn write_state(
     result
 }
 
-fn write_script(path: &Path, text: &str, expected: Option<&str>) -> io::Result<()> {
+fn write_script(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
     // Replace the target of an existing symlink, keeping the user's link intact.
     let target = if expected.is_some() {
         fs::canonicalize(path)?
@@ -132,7 +170,7 @@ fn write_script(path: &Path, text: &str, expected: Option<&str>) -> io::Result<(
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     let (temp, mut file) = temporary_file(dir, expected.is_some())?;
     let result = (|| {
-        file.write_all(text.as_bytes())?;
+        file.write_all(bytes)?;
         if let Some(original) = expected {
             let meta = fs::metadata(&target)?;
             if !meta.is_file() {
@@ -142,7 +180,7 @@ fn write_script(path: &Path, text: &str, expected: Option<&str>) -> io::Result<(
             // (a previous writer may already have replaced the inode we opened).
             let destination = OpenOptions::new().write(true).open(&target)?;
             destination.try_lock()?;
-            if fs::read(&target)? != original.as_bytes() {
+            if fs::read(&target)? != original {
                 return Err(io::Error::other(
                     "file changed on disk. Use Save As to keep your edits.",
                 ));
