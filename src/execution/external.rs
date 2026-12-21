@@ -4,18 +4,18 @@ use super::{
     dap, AbortHandle, Control, Kind, Location, Notice, Request, State, LINE_BYTES, MEMORY_ENTRY,
 };
 use crate::language::Language;
+use crate::process::Process;
 use crate::runtime::{diagnostic_location, runtime_options, Temporary};
 use propertee_core::value::{format, Value};
-use rustix::process::{kill_process_group, Pid, Signal};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -29,13 +29,26 @@ pub(super) struct Output<'a> {
 }
 
 impl Output<'_> {
+    pub(super) fn is_program(&self, path: &str) -> bool {
+        #[cfg(windows)]
+        {
+            // debugpy and the shell can change the drive case or separator.
+            let normalize = |s: &str| s.strip_prefix(r"\\?\").unwrap_or(s).replace('/', r"\");
+            normalize(path).eq_ignore_ascii_case(&normalize(self.program))
+        }
+        #[cfg(unix)]
+        {
+            path == self.program
+        }
+    }
+
     pub fn line(&self, line: &str, stderr: bool) -> io::Result<()> {
         let prefix = if stderr { "[stderr] " } else { "" };
         let mut line = format!("{prefix}{}", line.trim_end_matches('\r'));
         if let Some(mut at) = diagnostic_location(&line, self.entry) {
             // A snapshot is temporary. Its diagnostic always refers to the entry buffer.
-            if at.source == self.program {
-                line = line.replacen(self.program, self.entry, 1);
+            if self.is_program(&at.source) {
+                line = line.replacen(&at.source, self.entry, 1);
                 self.entry.clone_into(&mut at.source);
             }
             *self.diagnostic.lock().unwrap() = Some(at);
@@ -186,11 +199,15 @@ struct ScriptDirectory(PathBuf);
 impl ScriptDirectory {
     fn create() -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().canonicalize()?;
+        let root = crate::file::path_key(&std::env::temp_dir());
         loop {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = root.join(format!("flatcode-script-{}-{seq}", std::process::id()));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
+            #[cfg(unix)]
+            let result = fs::DirBuilder::new().mode(0o700).create(&path);
+            #[cfg(windows)]
+            let result = fs::create_dir(&path);
+            match result {
                 Ok(()) => return Ok(Self(path)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -268,6 +285,12 @@ fn script(
         } else {
             interpreter.arg("-f");
         }
+        #[cfg(windows)]
+        let program = if request.language == Language::Python {
+            program.to_owned()
+        } else {
+            program.replace('\\', "/")
+        };
         interpreter.arg(program).args(&request.options.script_args);
         interpreter
     };
@@ -290,27 +313,21 @@ fn drive(
     if cancel.is_aborted() {
         return Err(io::Error::other("cancelled"));
     }
-    let mut child = cmd
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
+    #[cfg(windows)]
+    if request.language == Language::Python {
+        // Redirected Python output otherwise uses the Windows ANSI code page.
+        cmd.env("PYTHONIOENCODING", "utf-8");
+    }
+    let mut process =
+        Process::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::piped())).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("{}: {error}", cmd.get_program().to_string_lossy()),
             )
         })?;
+    let kill = process.killer();
+    let child = &mut process.child;
     let use_dap = child.stdin.is_some();
-    let group = Arc::new(Mutex::new(Some(Pid::from_child(&child))));
-    let kill = {
-        let group = group.clone();
-        move || {
-            if let Some(pid) = *group.lock().unwrap() {
-                let _ = kill_process_group(pid, Signal::KILL);
-            }
-        }
-    };
     let _abort = cancel.on_abort(kill.clone());
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
@@ -332,14 +349,9 @@ fn drive(
         stderr?;
         result
     });
-    // Serialize reaping with cancellation so a finished run can never signal a reused PID.
     let status = loop {
-        {
-            let mut group = group.lock().unwrap();
-            if let Some(status) = child.try_wait()? {
-                *group = None;
-                break status;
-            }
+        if let Some(status) = process.try_wait()? {
+            break status;
         }
         thread::sleep(Duration::from_millis(10));
     };

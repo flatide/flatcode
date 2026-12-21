@@ -1,16 +1,24 @@
 use crossterm::{clipboard::CopyToClipboard, queue};
+#[cfg(unix)]
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::env;
 use std::io::{self, Write};
 use std::ops::Range;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::{net::UnixStream, process::CommandExt};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use vte::{Parser, Perform};
 
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
 pub mod x11;
 
+#[cfg(unix)]
 pub const READ_ARG: &str = "--read-system-clipboard";
 
 struct PlainText(String);
@@ -60,6 +68,7 @@ pub fn source_text(source: &str, range: Range<usize>) -> String {
     text.0
 }
 
+#[cfg(unix)]
 fn clipboard_command(program: &str, args: &[&str]) -> Command {
     let mut command = Command::new(program);
     command.args(args);
@@ -68,6 +77,7 @@ fn clipboard_command(program: &str, args: &[&str]) -> Command {
     command
 }
 
+#[cfg(unix)]
 fn copy_with(program: &str, args: &[&str], text: &str) -> bool {
     let Ok(mut child) = clipboard_command(program, args)
         .stdin(Stdio::piped())
@@ -103,8 +113,12 @@ fn use_wayland() -> bool {
 }
 
 pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
-    let x11 = has_env("DISPLAY");
+    let x11 = cfg!(unix) && has_env("DISPLAY");
     if local_session() {
+        #[cfg(windows)]
+        if windows::copy(text).is_ok() {
+            return Ok(" (Windows clipboard)");
+        }
         #[cfg(target_os = "macos")]
         if copy_with("pbcopy", &[], text) {
             return Ok(" (macOS clipboard)");
@@ -115,6 +129,7 @@ pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
         }
     }
     // ETX and SSH can supply a working X display even when SSH_TTY is set.
+    #[cfg(unix)]
     if x11
         && (x11::copy(text).is_ok()
             || copy_with("xclip", &["-selection", "clipboard", "-in"], text)
@@ -122,7 +137,12 @@ pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
     {
         return Ok(" (X11 clipboard)");
     }
-    queue!(out, CopyToClipboard::to_clipboard_from(text))?;
+    if let Err(err) = queue!(out, CopyToClipboard::to_clipboard_from(text)) {
+        if err.kind() == io::ErrorKind::Unsupported {
+            return Ok(" in Flatcode (system clipboard unavailable)");
+        }
+        return Err(err);
+    }
     Ok(if x11 {
         " in Flatcode (OSC 52 requested, check DISPLAY and XAUTHORITY)"
     } else {
@@ -130,6 +150,7 @@ pub fn copy(out: &mut impl Write, text: &str) -> io::Result<&'static str> {
     })
 }
 
+#[cfg(unix)]
 fn read_with(program: &str, args: &[&str]) -> io::Result<String> {
     let output = clipboard_command(program, args)
         .stdin(Stdio::null())
@@ -149,6 +170,7 @@ fn read_with(program: &str, args: &[&str]) -> io::Result<String> {
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
 
+#[cfg(unix)]
 pub fn read_desktop() -> io::Result<String> {
     if local_session() {
         #[cfg(target_os = "macos")]
@@ -174,6 +196,7 @@ pub fn read_desktop() -> io::Result<String> {
 
 // An X11 owner or desktop helper may stop responding. Keep the whole request
 // in a process group so even a stalled display connection can be cancelled.
+#[cfg(unix)]
 pub fn read() -> io::Result<String> {
     if !local_session() && !has_env("DISPLAY") {
         return Err(io::ErrorKind::NotConnected.into());
@@ -199,6 +222,21 @@ pub fn read() -> io::Result<String> {
     } else {
         Err(io::ErrorKind::NotConnected.into())
     }
+}
+
+#[cfg(windows)]
+pub fn read() -> io::Result<String> {
+    if !local_session() {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    // Another application may have deferred rendering its clipboard data.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = sender.send(windows::read());
+    })?;
+    receiver
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 #[cfg(test)]

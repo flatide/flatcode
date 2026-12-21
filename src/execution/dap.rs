@@ -25,19 +25,19 @@ pub(super) fn adapter(
         Language::Tcsh => "FLATCODE_TCSH_DAP",
         _ => unreachable!(),
     };
-    if let Ok(value) = std::env::var(key) {
-        let args = shlex::split(&value)
-            .ok_or_else(|| io::Error::other(format!("Invalid quoting in {key}")))?;
-        if let Some((program, args)) = args.split_first() {
-            let mut cmd = Command::new(program);
-            cmd.args(args);
-            return Ok(cmd);
-        }
+    if let Some(cmd) = crate::process::configured(key)? {
+        return Ok(cmd);
     }
     if language == Language::Python {
         let mut cmd = Command::new(interpreter);
         cmd.args(["-m", "debugpy.adapter"]);
         return Ok(cmd);
+    }
+    if cfg!(windows) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("Set {key} to a Windows debug adapter. The bundled shell debugger requires POSIX signals."),
+        ));
     }
     let mut cmd = Command::new(Language::Python.interpreter());
     cmd.args(["-I", "-S", "-B", "-c", include_str!("shell_dap.py")])
@@ -238,7 +238,7 @@ impl Client<'_> {
         let location = |frame: &Obj| -> io::Result<Location> {
             let source = as_map(frame.get("source"));
             let path = string(&source, "path");
-            let path = if path == self.output.program {
+            let path = if self.output.is_program(path) {
                 self.output.entry
             } else {
                 path

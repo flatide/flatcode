@@ -1,10 +1,12 @@
 use crate::buffer::display_width;
 use crate::image_viewer::OutputImages;
 use crate::language::{resolve_import, script_source, Language};
-use propertee_cli::{args::Options, file_module_resolver::FileModuleResolver, java, stack, wiring};
+use crate::resolver::FileModuleResolver;
+use propertee_cli::{args::Options, stack};
 use propertee_core::ast::StmtKind;
 use propertee_core::coop::AbortHandle;
 use propertee_core::interp::{BreakReason, Breakpoints, DebugCommand, DebugFrame, EvalError, Sink};
+#[cfg(unix)]
 use propertee_core::task::SimpleTaskRunner;
 use propertee_core::value::format;
 use propertee_core::{Engine, EngineError, HandlerOutcome, Outcome, Session, TeeError, Value};
@@ -20,6 +22,8 @@ mod external;
 mod final_frame;
 mod output;
 mod progress;
+#[cfg(any(windows, test))]
+mod windows_shell;
 pub use output::OutputHistory;
 
 const OUTPUT_LINES: usize = 1000;
@@ -432,6 +436,7 @@ impl Request {
         let result = FileModuleResolver::new(&self.root)
             .map_err(|msg| EngineError::Runtime(TeeError::new(msg)))
             .and_then(|resolver| {
+                #[cfg(unix)]
                 let runner = if self.options.show_shell {
                     SimpleTaskRunner::with_live(ShellOutput {
                         sink: sink(&events, &cancel, "[stderr] "),
@@ -441,12 +446,31 @@ impl Request {
                     SimpleTaskRunner::new()
                 };
                 let resolver = Arc::new(resolver);
-                let mut engine = wiring::engine(
+                let args = std::mem::take(&mut self.options.script_args);
+                #[cfg(unix)]
+                let mut engine = propertee_cli::wiring::engine(
                     Arc::new(runner),
-                    std::mem::take(&mut self.options.script_args),
+                    args,
                     &self.entry,
                     resolver.clone(),
                 );
+                // The CLI's wiring accepts only its Unix module resolver and /bin/sh runner.
+                #[cfg(windows)]
+                let mut engine = {
+                    let mut engine = Engine::new();
+                    let live = self
+                        .options
+                        .show_shell
+                        .then(|| (events.clone(), cancel.clone()));
+                    engine
+                        .set_platform(Arc::new(propertee_core::host::DefaultPlatform::new()))
+                        .set_task_runner(Arc::new(windows_shell::Runner::new(live)))
+                        .set_args(args)
+                        .set_source_id(&self.entry)
+                        .set_module_resolver(Some(resolver.clone()))
+                        .set_stack_size(stack::stack_size());
+                    engine
+                };
                 engine.set_thread_observer(Some(self.progress.clone()));
                 self.execute(&engine, &resolver, &events, &cancel, commands)
             });
@@ -565,7 +589,10 @@ impl Execution {
         options: Options,
         runtime: Option<&Path>,
     ) -> io::Result<Self> {
-        let path = path.map(java::absolute_normalized);
+        #[cfg(unix)]
+        let path = path.map(propertee_cli::java::absolute_normalized);
+        #[cfg(windows)]
+        let path = path.map(crate::file::path_key);
         let root = match path.as_deref().and_then(Path::parent) {
             Some(parent) => parent.to_owned(),
             None if language.is_script() => std::env::current_dir()?,

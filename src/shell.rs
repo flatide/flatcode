@@ -7,16 +7,21 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::Path;
-use std::process::{Child, ExitStatus};
+use std::process::ExitStatus;
 use std::rc::Rc;
 use std::time::Instant;
 use vte::ansi::Processor;
 
 #[cfg(unix)]
-use rustix::{fs, process, termios};
+mod unix;
+#[cfg(unix)]
+use unix::Pty;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Pty;
 
 const SCROLLBACK_ROWS: usize = 1000;
 const IO_CHUNK: usize = 8192;
@@ -65,16 +70,6 @@ impl ShellSize {
         Self {
             rows: content_rows.max(1),
             cols: width.max(2),
-        }
-    }
-
-    #[cfg(unix)]
-    fn winsize(self) -> termios::Winsize {
-        termios::Winsize {
-            ws_row: self.rows,
-            ws_col: self.cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
         }
     }
 }
@@ -164,8 +159,7 @@ pub enum ShellPane {
 }
 
 pub struct Shell {
-    child: Child,
-    master: File,
+    pty: Pty,
     term: Term<TerminalInput>,
     parser: Processor,
     queries: vte::Parser,
@@ -174,38 +168,9 @@ pub struct Shell {
 }
 
 impl Shell {
-    #[cfg(unix)]
     pub fn open(directory: &Path, content_size: (u16, u16)) -> io::Result<Self> {
-        use std::os::unix::process::CommandExt;
-        use std::process::Command;
-
         let size = ShellSize::new(content_size);
-        let pty = rustix_openpty::openpty(None, Some(&size.winsize()))?;
-        let master = File::from(pty.controller);
-        fs::fcntl_setfl(&master, fs::fcntl_getfl(&master)? | fs::OFlags::NONBLOCK)?;
-        let tty = File::from(pty.user);
-        let program = std::env::var_os("SHELL")
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "/bin/sh".into());
-        let mut command = Command::new(program);
-        command
-            .arg("-i")
-            .current_dir(directory)
-            .env("TERM", "xterm-256color")
-            .env_remove("COLUMNS")
-            .env_remove("LINES")
-            .stdin(tty.try_clone()?)
-            .stdout(tty.try_clone()?)
-            .stderr(tty);
-        // SAFETY: stdio is already connected to the slave. Only the setsid and
-        // ioctl syscalls run between fork and exec, with no allocations or locks.
-        unsafe {
-            command.pre_exec(|| {
-                process::setsid()?;
-                process::ioctl_tiocsctty(rustix::stdio::stdin())?;
-                Ok(())
-            });
-        }
+        let pty = Pty::open(directory, size)?;
         let config = Config {
             scrolling_history: SCROLLBACK_ROWS,
             osc52: Osc52::Disabled,
@@ -213,22 +178,13 @@ impl Shell {
         };
         let input = TerminalInput::default();
         Ok(Self {
-            child: command.spawn()?,
-            master,
+            pty,
             term: Term::new(config, &size, input.clone()),
             parser: Processor::new(),
             queries: vte::Parser::new(),
             input,
             pane: ShellPane::Focused,
         })
-    }
-
-    #[cfg(not(unix))]
-    pub fn open(_: &Path, _: (u16, u16)) -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the embedded shell requires a Unix terminal",
-        ))
     }
 
     pub fn damaged_rows(&mut self) -> Vec<usize> {
@@ -258,8 +214,7 @@ impl Shell {
         let size = ShellSize::new(content_size);
         if self.term.columns() != size.columns() || self.term.screen_lines() != size.screen_lines()
         {
-            #[cfg(unix)]
-            termios::tcsetwinsize(&self.master, size.winsize())?;
+            self.pty.resize(size)?;
             self.term.resize(size);
         }
         Ok(())
@@ -363,7 +318,7 @@ impl Shell {
         let mut buf = [0; IO_CHUNK];
         // Bound work per frame, including when a hidden command floods its PTY.
         for _ in 0..IO_CHUNKS_PER_POLL {
-            match self.master.read(&mut buf) {
+            match self.pty.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     self.process_output(&buf[..n]);
@@ -371,8 +326,6 @@ impl Shell {
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                #[cfg(unix)]
-                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => break,
                 Err(e) => return Err(e),
             }
         }
@@ -385,7 +338,7 @@ impl Shell {
             self.parser.stop_sync(&mut self.term);
             changed = true;
         }
-        let status = self.child.try_wait()?;
+        let status = self.pty.try_wait()?;
         if status.is_none() {
             let mut pending = self.input.pending.borrow_mut();
             for _ in 0..IO_CHUNKS_PER_POLL {
@@ -393,7 +346,7 @@ impl Shell {
                 if bytes.is_empty() {
                     break;
                 }
-                match self.master.write(&bytes[..bytes.len().min(IO_CHUNK)]) {
+                match self.pty.write(&bytes[..bytes.len().min(IO_CHUNK)]) {
                     Ok(0) => break,
                     Ok(n) => {
                         pending.drain(..n);
@@ -405,31 +358,6 @@ impl Shell {
             }
         }
         Ok((changed, status))
-    }
-}
-
-impl Drop for Shell {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(None)) {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            // Hang up the foreground job and let the shell notify its other jobs.
-            if let Ok(group) = termios::tcgetpgrp(&self.master) {
-                let _ = process::kill_process_group(group, process::Signal::HUP);
-            }
-            let _ =
-                process::kill_process(process::Pid::from_child(&self.child), process::Signal::HUP);
-            for _ in 0..10 {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

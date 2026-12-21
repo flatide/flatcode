@@ -168,7 +168,7 @@ impl FileBrowser {
         let (name, is_dir) = if typed {
             (
                 Path::new(&self.input.value),
-                self.input.value.ends_with(std::path::MAIN_SEPARATOR),
+                self.input.value.ends_with(std::path::is_separator),
             )
         } else {
             let entry = self.entries.get(self.selected)?;

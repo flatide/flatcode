@@ -2,9 +2,11 @@ use super::{Document, Editor, Mode};
 use crate::buffer::{Buffer, BufferView, Side};
 use crate::file::{path_key, write_state, ScriptFile};
 use std::collections::{BTreeSet, HashMap};
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -99,7 +101,7 @@ impl Document {
     }
 }
 
-// Paths are native Unix bytes. Only NUL is unavailable in a file name.
+// NUL-delimited paths use native bytes on Unix and UTF-8 on Windows.
 struct SavedTab<'a> {
     active: bool,
     row: usize,
@@ -117,7 +119,10 @@ impl<'a> SavedTab<'a> {
         };
         let row = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
         let column = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+        #[cfg(unix)]
         let path = Path::new(OsStr::from_bytes(fields.next()?));
+        #[cfg(windows)]
+        let path = Path::new(std::str::from_utf8(fields.next()?).ok()?);
         path.is_absolute().then_some(Self {
             active,
             row,
@@ -201,7 +206,7 @@ impl Editor {
                     doc.buffer.row(),
                     doc.buffer.column()
                 )?;
-                file.write_all(path.as_os_str().as_bytes())?;
+                file.write_all(path.as_os_str().as_encoded_bytes())?;
                 file.write_all(b"\0")?;
                 doc.save_layout(file)?;
                 if index == self.first_file_pane {

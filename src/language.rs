@@ -14,9 +14,9 @@ pub(crate) use lexer::PieceKind;
 pub use signature::Signature;
 
 use crate::buffer::Buffer;
+use crate::resolver::FileModuleResolver;
 use crossterm::style::Color;
 use lexer::{pieces, Piece, KEYWORDS};
-use propertee_cli::file_module_resolver::FileModuleResolver;
 use propertee_core::ast::{FunctionDef, Import, StmtKind};
 use propertee_core::builtin::Builtins;
 use propertee_core::interp::INTERPRETER_DISPATCHED_NAMES;

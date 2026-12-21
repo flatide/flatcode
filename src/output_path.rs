@@ -15,13 +15,37 @@ pub fn is_image(path: &Path) -> bool {
         .is_some_and(image_extension)
 }
 
+// A drive prefix includes its separator. This distinguishes C:\file from
+// drive-relative C:file, and covers verbatim disk paths from canonicalize().
+fn drive_root(text: &str) -> Option<usize> {
+    let path = text.strip_prefix(r"\\?\").unwrap_or(text);
+    match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
+            Some(text.len() - path.len() + 3)
+        }
+        _ => None,
+    }
+}
+
+fn local_path(text: &str) -> Option<&Path> {
+    if text.chars().any(char::is_control) || text.contains("://") || text.starts_with('~') {
+        return None;
+    }
+    let drive = drive_root(text).is_some();
+    // Keep network shares and device names out of clickable output.
+    if !drive && matches!(text.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
+        return None;
+    }
+    let path = Path::new(text);
+    (drive || text.starts_with('/') || !is_image(path)).then_some(path)
+}
+
 pub fn selected_image(text: &str) -> Option<&Path> {
     let mut text = text.trim();
     if let Some(quote @ ('"' | '\'' | '`')) = text.chars().next() {
         text = text.strip_prefix(quote)?.strip_suffix(quote)?;
     }
-    let path = Path::new(text);
-    (path.is_absolute() && !text.chars().any(char::is_control) && is_image(path)).then_some(path)
+    local_path(text).filter(|path| is_image(path))
 }
 
 fn starts_path(c: char) -> bool {
@@ -48,7 +72,10 @@ fn unquoted_path(text: &str) -> Option<&str> {
             return Some(&text[..dot + 1 + len]);
         }
     }
-    None
+    // An extensionless drive path would otherwise be split at the colon.
+    let root = drive_root(text)?;
+    let name = text[root..].split(ends_path).next()?;
+    (!name.is_empty()).then_some(&text[..root + name.len()])
 }
 
 fn candidate_at(line: &str, byte: usize) -> Option<&str> {
@@ -60,11 +87,24 @@ fn candidate_at(line: &str, byte: usize) -> Option<&str> {
         }
     }
 
+    let mut root_end = 0;
     let mut starts = line
-        .match_indices('/')
-        .filter_map(|(start, _)| {
+        .char_indices()
+        .filter_map(|(start, ch)| {
+            if start < root_end {
+                return None;
+            }
             let prev = line[..start].chars().next_back();
-            (prev.is_none_or(starts_path) && !line[start..].starts_with("//")).then_some(start)
+            if !prev.is_none_or(starts_path) {
+                return None;
+            }
+            let text = &line[start..];
+            if let Some(len) = drive_root(text) {
+                // Do not count the slash in C:/ as a second path.
+                root_end = start + len;
+                return Some(start);
+            }
+            (ch == '/' && !text.starts_with("//")).then_some(start)
         })
         .peekable();
     while let Some(start) = starts.next_if(|&start| start <= byte) {
@@ -81,22 +121,65 @@ fn candidate_at(line: &str, byte: usize) -> Option<&str> {
 }
 
 pub fn path_at(line: &str, byte: usize) -> Option<&Path> {
-    let text = candidate_at(line, byte)?;
-    let path = Path::new(text);
-    if text.chars().any(char::is_control)
-        || text.contains("://")
-        || text.starts_with("//")
-        || text.starts_with('~')
-        || (path.is_relative() && is_image(path))
-    {
+    // A drive embedded in a file:///C:/... URI is not a separate link.
+    let prefix = line
+        .get(..byte)?
+        .rsplit(|c| c != ':' && starts_path(c))
+        .next()?;
+    if prefix.contains("://") {
         return None;
     }
-    (path.extension().is_some() || text.contains('/')).then_some(path)
+    let text = candidate_at(line, byte)?;
+    let path = local_path(text)?;
+    (path.extension().is_some() || text.contains(['/', '\\'])).then_some(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_paths_keep_the_drive_letter_when_clicked_or_selected() {
+        let line = r#"완료=[C:\프로젝트 폴더\결과 1.PNG,d:/logs/build 2.txt] "D:\a,b\test.json" 'C:/my pics/한 글.jpg' \\?\E:\local\plot.webp, F:\src\README"#;
+        for text in [
+            r"C:\프로젝트 폴더\결과 1.PNG",
+            "d:/logs/build 2.txt",
+            r"D:\a,b\test.json",
+            "C:/my pics/한 글.jpg",
+            r"\\?\E:\local\plot.webp",
+            r"F:\src\README",
+        ] {
+            let start = line.find(text).unwrap();
+            for (offset, _) in text.char_indices() {
+                let found = path_at(line, start + offset).unwrap();
+                assert_eq!(found.as_os_str(), text, "{text} at byte {offset}");
+            }
+            assert_eq!(path_at(line, start + text.len()), None);
+        }
+        let image = r"C:\한국어 폴더\plot.png";
+        assert_eq!(selected_image(image), Some(Path::new(image)));
+        assert_eq!(
+            selected_image(&format!(r#""{image}""#)),
+            Some(Path::new(image))
+        );
+        assert_eq!(selected_image(r"C:relative.png"), None);
+    }
+
+    #[test]
+    fn drive_links_do_not_match_urls_or_network_paths() {
+        for text in [
+            "file:///C:/work/log.txt",
+            "https://host/C:/job.png",
+            r"\\server\share\test.json",
+            r"\\.\volume\file.png",
+            r"\\?\UNC\server\share\file.png",
+        ] {
+            assert_eq!(selected_image(text), None);
+            for (byte, _) in text.char_indices() {
+                assert_eq!(path_at(text, byte), None, "{text} at byte {byte}");
+            }
+        }
+    }
 
     #[test]
     fn exact_selection_preserves_literal_names_and_rejects_non_images() {

@@ -32,6 +32,17 @@ pub fn path_key(path: &Path) -> PathBuf {
                     _ => {}
                 }
             }
+            // Keep drive paths usable as process arguments, source IDs and file URIs.
+            // Preserve extended paths when dropping the prefix could change the file.
+            #[cfg(windows)]
+            if let Some(drive) = key.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+                if drive.as_bytes().get(1..3) == Some(br":\")
+                    && drive.encode_utf16().count() < 260
+                    && !drive.split('\\').any(|p| p.ends_with([' ', '.']))
+                {
+                    return PathBuf::from(drive);
+                }
+            }
             return key;
         }
     }
@@ -109,7 +120,7 @@ impl ScriptFile {
     }
 }
 
-pub(crate) fn temporary_file(dir: &Path, private: bool) -> io::Result<(PathBuf, File)> {
+pub(crate) fn temporary_file(dir: &Path, _private: bool) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -119,7 +130,7 @@ pub(crate) fn temporary_file(dir: &Path, private: bool) -> io::Result<(PathBuf, 
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(if private { 0o600 } else { 0o666 });
+            options.mode(if _private { 0o600 } else { 0o666 });
         }
         match options.open(&path) {
             Ok(file) => return Ok((path, file)),
@@ -135,7 +146,10 @@ pub(crate) fn state_directory() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
     };
-    directory("XDG_STATE_HOME")
+    let state = directory("XDG_STATE_HOME");
+    #[cfg(windows)]
+    let state = state.or_else(|| directory("LOCALAPPDATA"));
+    state
         .or_else(|| directory("HOME").map(|home| home.join(".local/state")))
         .map(|dir| dir.join("flatcode"))
 }
@@ -152,6 +166,7 @@ pub(crate) fn write_state(
     let result = (|| {
         write(&mut file)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)
     })();
     if result.is_err() {
@@ -159,6 +174,34 @@ pub(crate) fn write_state(
     }
     result
 }
+
+#[cfg(windows)]
+pub(crate) fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut value: Vec<_> = path.as_os_str().encode_wide().collect();
+    if value.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+    }
+    value.push(0);
+    Ok(value)
+}
+
+// MoveFileW fails if the target already exists and also works on exFAT,
+// where publishing a new file through a hard link is unavailable.
+#[cfg(windows)]
+fn publish_new(temp: &Path, target: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let from = wide(temp)?;
+    let to = wide(target)?;
+    // SAFETY: Both buffers are live, NUL-terminated Windows paths.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+use fs::hard_link as publish_new;
 
 fn write_script(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
     // Replace the target of an existing symlink, keeping the user's link intact.
@@ -178,20 +221,44 @@ fn write_script(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Resul
             }
             // Serialize competing editor saves and compare the live path under the lock
             // (a previous writer may already have replaced the inode we opened).
-            let destination = OpenOptions::new().write(true).open(&target)?;
+            let mut options = OpenOptions::new();
+            options.write(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Deny writes and replacement until the contents have been verified.
+                options
+                    .read(true)
+                    .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+            }
+            let destination = options.open(&target)?;
             destination.try_lock()?;
-            if fs::read(&target)? != original {
+            #[cfg(unix)]
+            let current = fs::read(&target)?;
+            #[cfg(windows)]
+            let current = {
+                use std::io::Read;
+                // Windows byte-range locks also block reads on a second handle.
+                let mut bytes = Vec::new();
+                (&destination).read_to_end(&mut bytes)?;
+                bytes
+            };
+            if current != original {
                 return Err(io::Error::other(
                     "file changed on disk. Use Save As to keep your edits.",
                 ));
             }
             file.set_permissions(meta.permissions())?;
             file.sync_all()?;
+            drop(file);
+            #[cfg(windows)]
+            drop(destination);
             fs::rename(&temp, &target)
         } else {
             file.sync_all()?;
+            drop(file);
             // Publish a complete new file only if the name is still free.
-            fs::hard_link(&temp, &target).map_err(|e| {
+            publish_new(&temp, &target).map_err(|e| {
                 if e.kind() == ErrorKind::AlreadyExists {
                     io::Error::new(
                         e.kind(),
@@ -203,7 +270,6 @@ fn write_script(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Resul
             })
         }
     })();
-    drop(file);
     let _ = fs::remove_file(temp);
     result
 }

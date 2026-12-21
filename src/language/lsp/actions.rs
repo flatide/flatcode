@@ -58,7 +58,7 @@ pub(crate) struct Target {
     pub end_character: usize,
 }
 
-fn local_path(uri: &str) -> Option<PathBuf> {
+pub(super) fn local_path(uri: &str) -> Option<PathBuf> {
     let (scheme, path) = uri.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") || path.contains(['?', '#']) {
         return None;
@@ -89,6 +89,18 @@ fn local_path(uri: &str) -> Option<PathBuf> {
     let path = String::from_utf8(decoded).ok()?;
     if path.starts_with("//") || path.chars().any(char::is_control) {
         return None;
+    }
+    #[cfg(windows)]
+    {
+        // Never let an encoded backslash turn a local URI into a network path.
+        if path.starts_with("/\\") {
+            return None;
+        }
+        if let [b'/', drive, b':', b'/' | b'\\', ..] = path.as_bytes() {
+            return drive
+                .is_ascii_alphabetic()
+                .then(|| PathBuf::from(path[1..].replace('/', r"\")));
+        }
     }
     Some(PathBuf::from(path))
 }
@@ -218,6 +230,21 @@ mod tests {
         let links = Value::array(vec![link, Value::Null]);
         assert_eq!(definition(Some(&links)), definition(Some(&location)));
         assert_eq!(definition(Some(&Value::Null)), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_file_uris_preserve_drive_and_non_ascii_paths() {
+        let path = PathBuf::from(r"C:\My Docs\한 #.tee");
+        let uri = super::super::uri(&path);
+        assert_eq!(uri, "file:///C:/My%20Docs/%ED%95%9C%20%23.tee");
+        assert_eq!(
+            super::super::uri(std::path::Path::new(r"\\?\c:\My Docs\한 #.tee")),
+            uri
+        );
+        assert_eq!(local_path(&uri).as_ref(), Some(&path));
+        assert_eq!(local_path(&uri.replace("C:", "C%3A")), Some(path));
+        assert_eq!(local_path("file:///%5Cserver%5Cshare"), None);
     }
 
     #[test]

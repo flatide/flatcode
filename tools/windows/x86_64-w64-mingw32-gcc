@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Link Rust's Windows GNU target using the MinGW runtime supplied by Zig."""
+
+import os
+from pathlib import Path
+import sys
+
+# Zig supplies its own CRT, compiler builtins and LLVM unwinder. GCC-specific
+# switches and a second set of startup objects would conflict with these.
+skip = {
+    "-nostartfiles", "-nodefaultlibs", "-lgcc", "-lgcc_eh", "-lmingwex",
+    "-lmingw32", "-lmsvcrt", "-l:libpthread.a", "-l:libunwind.a",
+    "-l:libgcc_eh.a", "-l:libgcc.a", "-Wl,--enable-long-section-names",
+    "-Wl,--disable-auto-image-base", "-Wl,-O1",
+}
+args = sys.argv[1:]
+dirs = [Path(args[i + 1] if arg == "-L" else arg[2:])
+        for i, arg in enumerate(args) if arg.startswith("-L")]
+command = ["zig", "cc", "-target", "x86_64-windows-gnu", "-Wno-unused-command-line-argument"]
+for arg in args:
+    if arg in skip or arg.endswith(("/crt2.o", "/rsbegin.o", "/rsend.o")):
+        continue
+    # These crates ship import archives. Zig would look for DLLs by default.
+    if arg.startswith(("-lwinapi_", "-lwindows.")):
+        archive = f"lib{arg[2:]}.a"
+        arg = next((str(d / archive) for d in dirs if (d / archive).is_file()), arg)
+    command.append(arg)
+os.execvp("zig", command + ["-lunwind"])

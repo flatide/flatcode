@@ -5,11 +5,10 @@ pub use checks::{CheckResult, SyntaxCheck};
 
 use crate::execution::{Location, MEMORY_ENTRY};
 use crate::file::temporary_file;
-use rustix::process::{kill_process_group, Pid, Signal};
+use crate::process::Process;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,11 +28,15 @@ impl Selection {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| {
+                    let filename = format!("propertee2{}", env::consts::EXE_SUFFIX);
                     env::split_paths(&env::var_os("PATH")?)
-                        .map(|dir| dir.join("propertee2"))
+                        .map(|dir| dir.join(&filename))
                         .find(|path| {
+                            #[cfg(unix)]
+                            if rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_err() {
+                                return false;
+                            }
                             path.is_file()
-                                && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
                         })
                         .and_then(|path| std::path::absolute(path).ok())
                 }),
@@ -45,7 +48,7 @@ pub struct Temporary(pub PathBuf);
 
 impl Temporary {
     fn create() -> io::Result<(Self, File)> {
-        let (path, file) = temporary_file(&env::temp_dir().canonicalize()?, true)?;
+        let (path, file) = temporary_file(&crate::file::path_key(&env::temp_dir()), true)?;
         Ok((Self(path), file))
     }
 
@@ -104,13 +107,13 @@ impl RuntimeOptions {
 // repeat file writes or shell commands.
 pub fn runtime_options(runtime: &Path, cancelled: impl Fn() -> bool) -> io::Result<RuntimeOptions> {
     let (capture, file) = Temporary::create()?;
-    let mut child = Command::new(runtime)
-        .process_group(0)
-        .arg("--help")
-        .stdin(Stdio::null())
-        .stdout(file)
-        .stderr(Stdio::null())
-        .spawn()?;
+    let mut child = Process::spawn(
+        Command::new(runtime)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(file)
+            .stderr(Stdio::null()),
+    )?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if let Some(status) = child.try_wait()? {
@@ -124,8 +127,6 @@ pub fn runtime_options(runtime: &Path, cancelled: impl Fn() -> bool) -> io::Resu
             return Ok(RuntimeOptions::from_help(&String::from_utf8_lossy(&bytes)));
         }
         if cancelled() || Instant::now() >= deadline {
-            let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-            child.wait()?;
             return Ok(RuntimeOptions::default());
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -155,8 +156,9 @@ pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
 
     let message = message.strip_prefix("[stderr] ").unwrap_or(message);
     // Output replaces snapshot paths with the entry name before a click is handled.
+    // MSYS tools can report a rooted path without a Windows drive prefix.
     let script_source =
-        |path: &str| Path::new(path).is_absolute() || (entry == MEMORY_ENTRY && path == entry);
+        |path: &str| Path::new(path).has_root() || (entry == MEMORY_ENTRY && path == entry);
     if let Some((path, line, _)) =
         bash_diagnostic(message).filter(|(path, _, _)| script_source(path))
     {

@@ -1175,6 +1175,25 @@ impl View {
     }
 
     pub fn handle(&mut self, e: &mut Editor, event: Event, size: (u16, u16)) -> Update {
+        if matches!(event, Event::Key(k) if k.kind == KeyEventKind::Release) {
+            return Update::None;
+        }
+        // Win32 reports AltGr as Ctrl+Alt, including for printable braces
+        // and other symbols on international keyboard layouts.
+        #[cfg(windows)]
+        let event = match event {
+            Event::Key(mut key)
+                if key
+                    .modifiers
+                    .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && matches!(key.code, KeyCode::Char(c) if !c.is_control() && !c.is_ascii_alphanumeric()) =>
+            {
+                key.modifiers
+                    .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                Event::Key(key)
+            }
+            other => other,
+        };
         self.clicks.observe(&event);
         if !matches!(event, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Drag(MouseButton::Left))
         {
@@ -1185,9 +1204,7 @@ impl View {
                 return self.mouse_hover(e, mouse, size);
             }
         }
-        if !matches!(event, Event::Key(k) if k.kind == KeyEventKind::Release) {
-            self.hover = None;
-        }
+        self.hover = None;
         let closed = matches!(
             event,
             Event::Mouse(_) | Event::Resize(..) | Event::FocusLost

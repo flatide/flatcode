@@ -1,13 +1,12 @@
 //! One stdio JSON-RPC connection. ProperTee shares it across all open .tee
 //! documents. Requests are routed by id, diagnostics by document URI.
 use super::{semantic, Action, Obj, Value};
+use crate::process::Process;
 use propertee_cli::dap_wire::{as_list, as_map, encode_frame, int_or_zero, obj, FrameReader};
-use rustix::process::{kill_process_group, Pid, Signal};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufReader, Write};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
@@ -16,21 +15,21 @@ use std::time::{Duration, Instant};
 pub(super) type Shared = Rc<RefCell<Server>>;
 
 struct Transport {
-    child: Child,
+    process: Process,
     outgoing: SyncSender<Obj>,
     incoming: Receiver<Obj>,
 }
 
 impl Transport {
     fn new(mut command: Command) -> io::Result<Self> {
-        let mut child = command
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut writer = child.stdin.take().unwrap();
-        let mut reader = FrameReader::new(BufReader::new(child.stdout.take().unwrap()));
+        let mut process = Process::spawn(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        )?;
+        let mut writer = process.child.stdin.take().unwrap();
+        let mut reader = FrameReader::new(BufReader::new(process.child.stdout.take().unwrap()));
         let (outgoing, messages) = mpsc::sync_channel(32);
         let (frames, incoming) = mpsc::sync_channel(32);
         thread::spawn(move || {
@@ -48,7 +47,7 @@ impl Transport {
             }
         });
         Ok(Self {
-            child,
+            process,
             outgoing,
             incoming,
         })
@@ -58,15 +57,6 @@ impl Transport {
         self.outgoing
             .try_send(frame)
             .map_err(|_| io::Error::other("Language server unavailable"))
-    }
-}
-
-impl Drop for Transport {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -325,11 +315,14 @@ impl Server {
         }
         if method == Some("textDocument/publishDiagnostics") {
             let params = as_map(frame.get("params"));
-            let Some(q) = params
-                .get("uri")
-                .and_then(Value::as_str)
-                .and_then(|uri| self.inboxes.get_mut(uri))
-            else {
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                return Ok(());
+            };
+            #[cfg(windows)]
+            let canonical = super::actions::local_path(uri).map(|path| super::uri(&path));
+            #[cfg(windows)]
+            let uri = canonical.as_deref().unwrap_or(uri);
+            let Some(q) = self.inboxes.get_mut(uri) else {
                 return Ok(());
             };
             if !matches!(params.get("version"), Some(Value::Int(v)) if *v != q.revision as i64) {
@@ -439,7 +432,7 @@ impl Drop for Server {
             };
             if int_or_zero(frame.get("id")) == id {
                 let _ = wire.queue(rpc("exit", Obj::new(), None));
-                while Instant::now() < limit && matches!(wire.child.try_wait(), Ok(None)) {
+                while Instant::now() < limit && matches!(wire.process.try_wait(), Ok(None)) {
                     thread::sleep(Duration::from_millis(2));
                 }
                 return;

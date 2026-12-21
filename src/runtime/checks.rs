@@ -1,12 +1,11 @@
 use super::{diagnostic_location, lists_option, Temporary};
 use crate::language::{script_source, tcsh, Language, PieceKind};
-use rustix::process::{kill_process_group, Pid, Signal};
+use crate::process::Process;
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 pub enum CheckResult {
     Builtin,
@@ -35,9 +34,9 @@ enum Stage {
 
 pub struct SyntaxCheck {
     stage: Stage,
+    child: Process,
     snapshot: Temporary,
     capture: Temporary,
-    child: Child,
     pub revision: u64,
     pub path: PathBuf,
 }
@@ -66,6 +65,8 @@ impl SyntaxCheck {
             }
             Language::Python => {
                 let mut command = Command::new(language.interpreter());
+                #[cfg(windows)]
+                command.args(["-X", "utf8"]);
                 command.args(["-I", "-S", "-Wignore", "-c", PYTHON_CHECK]);
                 (command, Temporary::snapshot(text)?, Stage::Check)
             }
@@ -104,7 +105,7 @@ impl SyntaxCheck {
                 .stdout(Stdio::null())
                 .stderr(file);
         }
-        let child = command.process_group(0).spawn().map_err(|err| {
+        let child = Process::spawn(&mut command).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("{}: {err}", command.get_program().to_string_lossy()),
@@ -140,16 +141,16 @@ impl SyntaxCheck {
             }
             let file = File::create(&self.capture.0)?;
             let path = std::path::absolute(&self.path)?;
-            self.child = Command::new(runtime)
-                .process_group(0)
-                .arg("--check")
-                .arg("--module-root")
-                .arg(path.parent().unwrap_or(Path::new(".")))
-                .arg(&self.snapshot.0)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(file)
-                .spawn()?;
+            self.child = Process::spawn(
+                Command::new(runtime)
+                    .arg("--check")
+                    .arg("--module-root")
+                    .arg(path.parent().unwrap_or(Path::new(".")))
+                    .arg(&self.snapshot.0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(file),
+            )?;
             self.stage = Stage::Check;
             return Ok(None);
         }
@@ -187,16 +188,6 @@ impl SyntaxCheck {
             message
         };
         Ok(Some(CheckResult::Diagnostic(message, at)))
-    }
-}
-
-impl Drop for SyntaxCheck {
-    fn drop(&mut self) {
-        // Repeated checks, closing a tab and quitting all release the checker and its files.
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-            let _ = self.child.wait();
-        }
     }
 }
 

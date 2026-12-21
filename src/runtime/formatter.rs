@@ -2,19 +2,18 @@
 //! filename is only a hint for settings discovery and diagnostics.
 use super::Temporary;
 use crate::language::{line_ending, Language};
-use rustix::process::{kill_process_group, Pid, Signal};
+use crate::process::Process;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub struct Format {
     pub path: PathBuf,
     pub revision: u64,
-    child: Child,
+    child: Process,
     deadline: Instant,
     program: PathBuf,
     output: Temporary,
@@ -55,14 +54,14 @@ impl Format {
         } else {
             command.args(["format", "-", "--stdin-filename"]);
         }
-        let child = command
-            .arg(std::path::absolute(path)?)
-            .process_group(0)
-            .stdin(File::open(&input.0)?)
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn()
-            .map_err(|e| io::Error::new(e.kind(), format!("{} format: {e}", program.display())))?;
+        let child = Process::spawn(
+            command
+                .arg(std::path::absolute(path)?)
+                .stdin(File::open(&input.0)?)
+                .stdout(stdout)
+                .stderr(stderr),
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("{} format: {e}", program.display())))?;
         Ok(Self {
             path: path.to_owned(),
             revision,
@@ -121,16 +120,7 @@ impl Format {
     }
 }
 
-impl Drop for Format {
-    fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-            let _ = self.child.wait();
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

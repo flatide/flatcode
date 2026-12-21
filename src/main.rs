@@ -7,6 +7,8 @@ mod file;
 mod image_viewer;
 mod language;
 mod output_path;
+mod process;
+mod resolver;
 mod runtime;
 mod screen;
 mod shell;
@@ -14,9 +16,9 @@ mod shell;
 mod tests;
 
 use crossterm::cursor::{SetCursorStyle, Show};
-use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+#[cfg(unix)]
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::style::{Attribute, SetAttribute};
 use crossterm::terminal::{
@@ -51,9 +53,11 @@ ProperTee runtime: --runtime PROGRAM, then FLATCODE_RUNTIME, then propertee2 in 
 Use --bundled to select the built-in engine. Ctrl+K uses runtime --check when supported.
 For ProperTee, Flatcode uses --lsp when available. FLATCODE_PROPERTEE_LSP overrides
 the server command. Set it to an empty string to disable the language server.
-Python (.py), Bash (.sh/.bash), tcsh (.tcsh/.tsh) and csh (.csh) use python3, bash,
-tcsh and csh on PATH. Override with FLATCODE_PYTHON, FLATCODE_BASH, FLATCODE_TCSH
-and FLATCODE_CSH. F8 needs debugpy for Python or Python 3 for the shell adapter.
+Python (.py) uses python on Windows and python3 on Unix. Bash (.sh/.bash), tcsh
+(.tcsh/.tsh) and csh (.csh) use bash, tcsh and csh on PATH. Override with
+FLATCODE_PYTHON, FLATCODE_BASH, FLATCODE_TCSH and FLATCODE_CSH.
+F8 uses debugpy for Python. Shell debugging uses Python 3 on Unix and an external
+DAP adapter on Windows (FLATCODE_BASH_DAP, FLATCODE_TCSH_DAP or FLATCODE_CSH_DAP).
 F4 uses Ruff for Python and shfmt for Bash.
 The default follows PROPERTEE2_EDIT_MODE (vi or vim selects vi).
 
@@ -207,22 +211,25 @@ impl Terminal {
             io::stdout(),
             EnterAlternateScreen,
             DisableLineWrap,
-            EnableBracketedPaste,
             EnableMouseCapture
         )?;
+        // Crossterm reads Win32 input records, not bracketed-paste sequences.
+        #[cfg(unix)]
+        execute!(io::stdout(), EnableBracketedPaste)?;
         Ok(guard)
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = execute!(
             io::stdout(),
             SetAttribute(Attribute::Reset),
             SetCursorStyle::DefaultUserShape,
             Show,
             DisableMouseCapture,
-            DisableBracketedPaste,
             EnableLineWrap,
             LeaveAlternateScreen
         );
@@ -327,6 +334,7 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>, session: bool) -> io:
 }
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
     if std::env::args_os().skip(1).eq([clipboard::READ_ARG]) {
         return if clipboard::read_desktop()
             .and_then(|s| io::stdout().lock().write_all(s.as_bytes()))
@@ -337,6 +345,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
+    #[cfg(unix)]
     if std::env::args_os().skip(1).eq([clipboard::x11::OWNER_ARG]) {
         return if clipboard::x11::serve().is_ok() {
             ExitCode::SUCCESS

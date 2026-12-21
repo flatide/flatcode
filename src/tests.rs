@@ -1,7 +1,7 @@
 use crate::buffer::{Buffer, Side};
 use crate::editor::{Editor, Mode, Panel};
 use crate::execution::{DebugPane, Execution, State};
-use crate::file::{Encoding, ScriptFile};
+use crate::file::{path_key, Encoding, ScriptFile};
 use crate::language::{format_buffer, matching_bracket, Language, Syntax};
 use crate::screen::{Update, View};
 use crossterm::event::{
@@ -553,12 +553,12 @@ fn ctrl_click_resolves_import_versions_and_uses_unsaved_module_definitions() {
     let mut view = View::default();
     let size = (80, 15);
     ctrl_click(&mut view, &mut e, size, 9, 2);
-    assert_eq!(e.file.path, Some(old.canonicalize().unwrap()));
+    assert_eq!(e.file.path, Some(path_key(&old)));
     assert_eq!((e.buffer.row(), e.buffer.column()), (0, 9));
     e.select_tab(0);
     // The new tab bar shifts all text down by one row.
     ctrl_click(&mut view, &mut e, size, 7, 4);
-    assert_eq!(e.file.path, Some(latest.canonicalize().unwrap()));
+    assert_eq!(e.file.path, Some(path_key(&latest)));
     assert_eq!((e.buffer.row(), e.buffer.column()), (1, 9));
     key(&mut e, KeyCode::Home);
     paste(&mut e, "// moved locally\n");
@@ -1108,7 +1108,7 @@ fn syntax_check_uses_unsaved_text_without_running_or_saving_it() {
         &mut e,
         &format!(
             "WRITE_FILE(\"{}\", \"ran\")\nFAIL(\"runtime\")",
-            marker.display()
+            marker.to_string_lossy().replace('\\', "\\\\")
         ),
     );
     ctrl(&mut e, 'a');
@@ -2035,7 +2035,7 @@ fn file_browser_finds_the_parent_after_opening_an_empty_directory_via_dot_dot() 
     );
     key(&mut e, KeyCode::Enter);
     assert!(
-        matches!(&e.panel, Panel::Browser(b) if b.directory == dir.0.canonicalize().unwrap()
+        matches!(&e.panel, Panel::Browser(b) if path_key(&b.directory) == path_key(&dir.0)
         && b.entries[b.selected].name == "empty")
     );
 }
@@ -2077,7 +2077,10 @@ fn session_restores_saved_paths_and_carets_while_skipping_unavailable_files() {
     let first = dir.path("first.tee");
     let missing = dir.path("gone.tee");
     let invalid = dir.path("binary");
+    #[cfg(unix)]
     let last = dir.path("작업\t문서\n이름.txt");
+    #[cfg(windows)]
+    let last = dir.path("작업 문서 이름.txt");
     let draft = dir.path("never-saved.tee");
     let paths = vec![
         first.clone(),
@@ -3120,6 +3123,50 @@ fn reinterpreting_ambiguous_bytes_changes_the_display_and_protects_edits() {
 }
 
 #[test]
+#[cfg(windows)]
+fn windows_altgr_symbols_are_inserted_as_text() {
+    let mut e = editor("", Mode::Standard);
+    let mut view = View::default();
+    for c in "{}@".chars() {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        view.handle(&mut e, Event::Key(key), (80, 24));
+    }
+    assert_eq!(e.buffer.text(), "{}@");
+}
+
+#[test]
+fn key_release_does_not_insert_or_request_a_second_redraw() {
+    let mut e = editor("", Mode::Standard);
+    let mut view = View::default();
+    let key = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+    view.handle(&mut e, Event::Key(key), (80, 24));
+    let release = KeyEvent {
+        kind: crossterm::event::KeyEventKind::Release,
+        ..key
+    };
+    assert!(matches!(
+        view.handle(&mut e, Event::Key(release), (80, 24)),
+        Update::None
+    ));
+    assert_eq!(e.buffer.text(), "a");
+}
+
+#[test]
+fn save_unicode_path_twice_and_reject_an_external_change() {
+    let dir = Scratch::new();
+    let path = dir.path("내 작업.tee");
+    let mut file = ScriptFile::open(path.clone()).unwrap();
+    let key = path_key(&path);
+    file.save(path.clone(), "첫 줄\r\n").unwrap();
+    assert_eq!(path_key(&path), key);
+    file.save(path.clone(), "다음 줄\r\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), "다음 줄\r\n".as_bytes());
+    fs::write(&path, "외부 변경").unwrap();
+    assert!(file.save(path.clone(), "다른 내용").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "외부 변경");
+}
+
+#[test]
 fn save_does_not_overwrite_a_newly_occupied_path() {
     let dir = Scratch::new();
     let path = dir.path("new.tee");
@@ -3467,7 +3514,7 @@ fn output_ctrl_click_opens_wrapped_text_and_reuses_the_dirty_tab() {
         &entry,
         format!(
             "PRINT(\"결과='{}'\")\nPRINT(\"notes.txt\")\nreturn 0",
-            report.display()
+            report.to_string_lossy().replace('\\', "\\\\")
         ),
     )
     .unwrap();
@@ -3577,10 +3624,7 @@ fn output_error_click_uses_the_wrapped_logical_line_and_keeps_drag_copy() {
     view.handle(&mut e, mouse(down, 5, 13), size);
     assert_eq!(e.tabs().len(), 1);
     view.handle(&mut e, mouse(up, 5, 13), size);
-    assert_eq!(
-        e.file.path.as_deref(),
-        Some(module.canonicalize().unwrap().as_path())
-    );
+    assert_eq!(e.file.path.as_deref(), Some(path_key(&module).as_path()));
     assert_eq!((e.buffer.row(), e.buffer.column()), (1, 2));
     assert!(e.visible_execution().is_some() && e.focused_execution().is_none());
     let screen = rendered(&mut view, &mut e, size, false);
@@ -3717,6 +3761,7 @@ fn editing_after_an_error_keeps_the_diagnostic_without_marking_changed_source() 
     assert!(e.execution.is_none());
 }
 
+#[cfg(unix)]
 #[test]
 fn external_run_requests_logs_and_result_only_when_supported() {
     use crate::execution::Kind;
@@ -4860,10 +4905,7 @@ fn step_into_opens_the_module_and_keeps_the_entry_session_until_step_out() {
     key(&mut e, KeyCode::F(11));
     pause(&mut e);
     assert_eq!(e.active_tab(), 1);
-    assert_eq!(
-        e.file.path.as_ref().unwrap(),
-        &module.canonicalize().unwrap()
-    );
+    assert_eq!(e.file.path.as_ref().unwrap(), &path_key(&module));
     assert_eq!((e.buffer.row(), e.buffer.column()), (1, 4));
     let screen = rendered(&mut View::default(), &mut e, (140, 24), true).contents();
     for text in ["2 >    next = n + 1", "Variables", "n = 4", "Debug paused"] {
@@ -4989,7 +5031,7 @@ fn imported_module_breakpoints_follow_the_resolved_file_and_update_while_paused(
         let run = wait_execution(e, |r| !r.active() || matches!(r.state, State::Paused(_)));
         assert!(
             matches!(&run.state, State::Paused(p) if p.reason == "breakpoint"
-            && p.at.line == line && Path::new(&p.at.source) == module.canonicalize().unwrap())
+            && p.at.line == line && Path::new(&p.at.source) == path_key(&module))
         );
         assert_eq!((e.active_tab(), e.tabs().len()), (2, 3));
         assert_eq!((e.buffer.row() + 1, e.buffer.column()), (line as usize, 4));
@@ -5040,10 +5082,7 @@ fn source_relative_imports_report_module_pauses_without_marking_the_entry() {
     let State::Paused(p) = &run.state else {
         unreachable!()
     };
-    assert_eq!(
-        p.at.source,
-        module.canonicalize().unwrap().to_string_lossy()
-    );
+    assert_eq!(p.at.source, path_key(&module).to_string_lossy());
     assert_eq!((p.at.line, p.reason), (2, "debug"));
     assert!(run.entry_location().is_none());
     assert_eq!(
@@ -5241,7 +5280,7 @@ fn inspecting_a_nested_file_lines_value_keeps_it_lazy() {
     fs::write(&path, "before\n").unwrap();
     let source = format!(
         "pending={{\"rows\": FILE_LINES(\"{}\")}}\ndebug\nPRINT(pending.rows.1)",
-        path.display()
+        path.to_string_lossy().replace('\\', "\\\\")
     );
     let mut e = editor(&source, Mode::Standard);
     key(&mut e, KeyCode::F(8));

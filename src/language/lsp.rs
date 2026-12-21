@@ -5,6 +5,7 @@ pub(crate) mod semantic;
 mod server;
 
 use super::{Completion, Language, Signature};
+use crate::process::configured;
 use propertee_cli::dap_wire::{as_list, as_map, int_or_zero, obj};
 use propertee_core::value::{Obj, Value};
 use server::{Server, Shared};
@@ -35,17 +36,6 @@ pub enum Event {
     Colors(u64, Vec<semantic::Span>),
     Action(u64, Action, Option<Value>),
     Offline(Option<String>),
-}
-
-fn configured(key: &str) -> io::Result<Option<Command>> {
-    let config = std::env::var(key).unwrap_or_default();
-    let args = shlex::split(&config)
-        .ok_or_else(|| io::Error::other(format!("Invalid quoting in {key}")))?;
-    Ok(args.split_first().map(|(program, args)| {
-        let mut command = Command::new(program);
-        command.args(args);
-        command
-    }))
 }
 
 #[derive(Default)]
@@ -135,7 +125,25 @@ pub struct Lsp {
 fn uri(path: &Path) -> String {
     use std::fmt::Write;
     let mut s = String::from("file://");
-    for &b in path.as_os_str().as_encoded_bytes() {
+    #[cfg(windows)]
+    let name = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let name = name.strip_prefix("//?/").unwrap_or(&name);
+    #[cfg(windows)]
+    let bytes = if let Some(unc) = name
+        .strip_prefix("//")
+        .or_else(|| name.strip_prefix("UNC/"))
+    {
+        unc.as_bytes()
+    } else if let [drive, b':', b'/', ..] = name.as_bytes() {
+        write!(&mut s, "/{}:", char::from(drive.to_ascii_uppercase())).unwrap();
+        &name.as_bytes()[2..]
+    } else {
+        name.as_bytes()
+    };
+    #[cfg(unix)]
+    let bytes = path.as_os_str().as_encoded_bytes();
+    for &b in bytes {
         if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
             s.push(char::from(b));
         } else {

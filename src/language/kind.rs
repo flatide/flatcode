@@ -107,7 +107,10 @@ impl Language {
 
     pub fn interpreter(self) -> OsString {
         let (key, fallback) = match self {
-            Self::Python => ("FLATCODE_PYTHON", "python3"),
+            Self::Python => (
+                "FLATCODE_PYTHON",
+                if cfg!(windows) { "python" } else { "python3" },
+            ),
             Self::Bash => ("FLATCODE_BASH", "bash"),
             Self::Tcsh => ("FLATCODE_TCSH", "tcsh"),
             Self::Csh => ("FLATCODE_CSH", "csh"),

@@ -283,7 +283,7 @@ impl Editor {
             self.panel = Panel::Arguments(prompt);
             return;
         }
-        let Some(args) = shlex::split(saved.args) else {
+        let Some(args) = crate::process::split_args(saved.args) else {
             self.message =
                 "Unclosed quote or trailing backslash. Edit the arguments and press Enter.".into();
             prompt.field = ArgumentField::Args;

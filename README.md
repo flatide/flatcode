@@ -1,16 +1,21 @@
 # Flatcode
 
-Linux와 macOS 터미널에서 ProperTee, Python, Bash, tcsh/csh 스크립트를 편집·실행·디버깅하는 풀스크린 에디터입니다. UTF-8, UTF-16, EUC-KR, CP949 파일을 열고 저장하며, 일반 입력 모드와 vi 방식의 명령·입력·비주얼 모드를 제공합니다.
+Windows, Linux, macOS 터미널에서 ProperTee, Python, Bash, tcsh/csh 스크립트를 편집·실행·디버깅하는 풀스크린 에디터입니다. UTF-8, UTF-16, EUC-KR, CP949 파일을 열고 저장하며, 일반 입력 모드와 vi 방식의 명령·입력·비주얼 모드를 제공합니다.
 
 ## 빌드와 실행
 
-`uname -m`으로 CPU 종류를 확인하고 운영체제에 맞는 실행 파일을 선택하세요.
+운영체제와 CPU에 맞는 실행 파일을 선택하세요. Linux와 macOS에서는 `uname -m`으로 CPU 종류를 확인할 수 있습니다.
 
 | 실행 환경 | 실행 예시 |
 | --- | --- |
-| Linux x86-64 (`x86_64`, musl 정적 링크) | `./dist/flatcode example.tee` |
+| Linux x86-64 (`x86_64`, musl 정적 링크) | `./dist/flatcode-linux-x86_64-musl example.tee` |
 | GNU/Linux ARM64 (`aarch64`, glibc 2.17 이상) | `./dist/flatcode-linux-aarch64-gnu example.tee` |
 | macOS Apple Silicon (`arm64`) | `./dist/flatcode-macos-arm64 example.tee` |
+| Windows x86-64 (PowerShell, 명령 프롬프트) | `.\dist\flatcode-windows-x86_64.exe example.tee` |
+
+Windows에서는 [ConPTY를 지원하는 Windows 10 버전 1809 이상](https://learn.microsoft.com/en-us/windows/console/createpseudoconsole) 또는 Windows 11이 필요합니다. Windows Terminal에서 실행하는 것을 권장합니다. `Ctrl+V`, `F11` 등이 Flatcode에 전달되지 않으면 [Windows Terminal의 설정 → 작업](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/key-bindings)에서 충돌하는 키 할당을 변경하세요.
+
+Windows에서 `Ctrl+T`와 내장 ProperTee의 `SHELL`은 기본적으로 `cmd.exe`를 사용합니다. `dir`, `cd`, `exit` 등 명령 프롬프트 문법을 사용하세요. 실행 인자나 외부 DAP·LSP 명령에 공백이 있는 경로를 넣을 때는 `"C:\My Files\data.json"`처럼 큰따옴표로 묶으세요. `Output`에서 `C:\작업\결과.json` 같은 경로를 더블클릭하면 편집기로 엽니다.
 
 GNU/Linux ARM64에서는 `getconf GNU_LIBC_VERSION`으로 glibc 버전을 확인하세요. 다운로드한 파일에 실행 권한이 없으면 `chmod +x dist/flatcode-linux-aarch64-gnu`를 실행하세요.
 
@@ -45,7 +50,7 @@ x86-64 Linux용 배포 파일을 갱신하려면 다음 명령을 사용하세�
 ```sh
 rustup target add x86_64-unknown-linux-musl
 CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --locked --target x86_64-unknown-linux-musl
-install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode
+install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode-linux-x86_64-musl
 ```
 
 GNU/Linux ARM64용 배포 파일은 Zig와 `cargo-zigbuild`로 크로스 컴파일합니다. 배포 빌드에는 Zig 0.17.0과 `cargo-zigbuild` 0.23.4를 사용합니다. 타깃 끝의 `.2.17`은 glibc 최소 버전을 지정합니다.
@@ -58,13 +63,21 @@ install -m 755 target/aarch64-unknown-linux-gnu/release/flatcode dist/flatcode-l
 
 Apple Silicon Mac에서 `cargo build --release --locked`로 빌드한 실행 파일은 `install -m 755 target/release/flatcode dist/flatcode-macos-arm64`로 갱신하세요.
 
+Windows에서 직접 빌드하려면 Rust와 해당 도구 체인의 링커를 설치한 뒤 PowerShell에서 `cargo build --release --locked`를 실행하세요. 결과는 `.\target\release\flatcode.exe`입니다. macOS나 Linux에서 Windows 배포 파일을 만들 때는 Zig 0.17.0과 Python 3을 사용합니다.
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+PATH="$PWD/tools/windows:$PATH" cargo build --release --locked --target x86_64-pc-windows-gnu
+install -m 755 target/x86_64-pc-windows-gnu/release/flatcode.exe dist/flatcode-windows-x86_64.exe
+```
+
 ## 라이선스와 오픈소스 고지
 
 Flatcode는 ProperTee Rust와 같은 BSD-3-Clause 라이선스로 배포합니다. 저작권자는 FLATIDE Inc.입니다. 소스나 실행 파일을 재배포할 때는 저작권 표시, 세 가지 조건, 보증 면책 조항과 함께 해당 제3자 고지도 제공하세요. [제품 라이선스](LICENSE) · [제3자 고지 전문](dist/THIRD-PARTY-NOTICES)
 
 각 실행 파일에 `--licenses`를 붙이면 터미널에서 고지를 읽을 수 있습니다. 예를 들어 GNU/Linux ARM64에서는 `./dist/flatcode-linux-aarch64-gnu --licenses | less`를 실행하세요. OUTPUT에서 이미지를 열 때 호출하는 flateyes는 별도로 설치하는 프로그램입니다.
 
-배포 빌드와 같은 Rust 도구 체인(현재 1.97.1)에서 `rustup target add aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-gnu`로 세 대상을 준비하세요. 의존성을 갱신하면 빌드 전에 `python3 tools/third_party_notices.py`로 고지를 다시 생성하고, `--check`로 일치 여부를 확인하세요. Rust나 Zig 버전을 바꿀 때는 생성기에 기록된 런타임 버전과 `tools/licenses/`의 원문도 해당 릴리스와 대조하세요.
+배포 빌드와 같은 Rust 도구 체인(현재 1.97.1)에서 `rustup target add aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-gnu x86_64-pc-windows-gnu`로 네 대상을 준비하세요. 의존성을 갱신하면 빌드 전에 `python3 tools/third_party_notices.py`로 고지를 다시 생성하고, `--check`로 일치 여부를 확인하세요. Rust나 Zig 버전을 바꿀 때는 생성기에 기록된 런타임 버전과 `tools/licenses/`의 원문도 해당 릴리스와 대조하세요.
 
 ## 편집 키
 
@@ -125,7 +138,7 @@ ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Al
 
 **탭과 화면 복원** — `Ctrl+Q`로 종료한 뒤 파일 경로 없이 `flatcode`를 실행하면 탭 순서와 활성 탭, 여러 파일의 나란히 보기, 한 파일의 좌우 분할, 두 파일의 비교 화면을 복원합니다. 분할 비율과 입력 포커스, 각 창의 커서·스크롤 위치, 줄 번호와 자동 줄바꿈 설정도 기억합니다. 터미널이 좁아지면 활성 탭을 포함해 표시할 수 있는 만큼만 나란히 엽니다.
 
-세션 파일 `$XDG_STATE_HOME/flatcode/session`(기본값 `~/.local/state/flatcode/session`)에 파일의 절대 경로와 화면 설정을 저장합니다. 파일은 디스크에서 다시 읽으므로 저장하지 않은 편집 내용은 복구되지 않습니다. 저장한 적 없는 문서와 읽을 수 없는 파일은 건너뜁니다. 하단 패널 높이, `Variables`의 위치와 오른쪽에 둘 때의 폭은 다음에 해당 창을 열 때 적용합니다. 셸이나 스크립트, 디버거를 자동으로 실행하지 않습니다. `--no-session`을 붙이면 해당 실행에서는 세션을 읽거나 갱신하지 않습니다.
+`session` 파일에 절대 경로와 화면 설정을 저장합니다. 상태 폴더의 기본 위치는 Windows에서 `%LOCALAPPDATA%\flatcode`, Linux와 macOS에서 `~/.local/state/flatcode`입니다. `XDG_STATE_HOME`이 절대 경로로 지정되면 그 아래의 `flatcode` 폴더를 우선합니다. 파일은 디스크에서 다시 읽으므로 저장하지 않은 편집 내용은 복구되지 않습니다. 저장한 적 없는 문서와 읽을 수 없는 파일은 건너뜁니다. 하단 패널 높이, `Variables`의 위치와 오른쪽에 둘 때의 폭은 다음에 해당 창을 열 때 적용합니다. 셸이나 스크립트, 디버거를 자동으로 실행하지 않습니다. `--no-session`을 붙이면 해당 실행에서는 세션을 읽거나 갱신하지 않습니다.
 
 **편집기에서 선택과 복사** — 드래그하거나 더블클릭하면 기존 클립보드 내용이 유지됩니다. `Ctrl+C`를 누르면 선택한 코드가 시스템 클립보드와 편집기 클립보드에 일반 텍스트로 복사됩니다. 탭과 줄바꿈은 보존하고 색상·커서 이동 등의 터미널 제어 코드는 제거합니다. 드래그 중 `Esc`를 누르면 선택을 취소합니다.
 
@@ -177,13 +190,13 @@ ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Al
 
 **높이 조절** — 하단 탭 줄을 위아래로 드래그하거나 `Alt+↑/↓`로 한 줄씩 조절하세요. 드래그 중 `Esc`를 누르면 원래 높이로 돌아갑니다. 모든 하단 탭에 같은 높이가 적용됩니다.
 
-편집하거나 디버깅하는 중에 `Ctrl+T`를 누르면 소스 아래에 터미널이 열립니다. vi 명령 모드에서는 `:terminal`도 사용할 수 있습니다. 처음 열 때는 현재 파일이 있는 디렉터리에서 시작합니다. 이름 없는 문서이거나 상위 디렉터리가 아직 없으면 Flatcode를 실행한 디렉터리에서 시작합니다. 셸은 `$SHELL`을 사용하며, 값이 비어 있으면 `/bin/sh`를 실행합니다.
+편집하거나 디버깅하는 중에 `Ctrl+T`를 누르면 소스 아래에 터미널이 열립니다. vi 명령 모드에서는 `:terminal`도 사용할 수 있습니다. 처음 열 때는 현재 파일이 있는 디렉터리에서 시작합니다. 이름 없는 문서이거나 상위 디렉터리가 아직 없으면 Flatcode를 실행한 디렉터리에서 시작합니다. Windows에서는 `%COMSPEC%`(기본 `cmd.exe`), Linux와 macOS에서는 `$SHELL`(기본 `/bin/sh`)을 실행합니다.
 
 **터미널을 보면서 편집하기** — 위쪽 소스를 클릭하면 그 위치에서 편집을 이어갑니다. 기존 커서 위치로 돌아가려면 `Ctrl+G`를 누르세요. 셸 명령은 계속 실행되고 새 출력도 하단에 표시됩니다. 다시 `Ctrl+G`를 누르거나 터미널을 클릭하면 셸에 입력할 수 있습니다. 터미널 제목의 `Editor focused`와 `Shell focused`가 현재 입력 위치를 알려줍니다.
 
 셸에 입력하는 도중 중단점에 도달해도 `Terminal` 탭과 입력 포커스를 유지합니다. 하단 탭을 클릭하거나 `Ctrl+T`로 셸을 숨기면 중단 위치의 변수를 확인할 수 있습니다. `Ctrl+G`로 디버거에 돌아가 `F10`으로 한 단계 진행할 수도 있습니다.
 
-셸에서 `pwd`, `ls`, `cd`로 파일을 탐색하세요. 셸에 포커스가 있으면 방향키와 `Tab`은 셸에 전달되고, `Ctrl+C`는 셸에서 실행 중인 명령을 중단합니다. 터미널 위에서 마우스 휠이나 트랙패드로 최근 출력 1,000줄을 스크롤할 수 있습니다. 키보드에서는 `Shift+PgUp`과 `Shift+PgDn`을 사용하세요. `less`로 파일을 보는 중에는 같은 제스처로 파일 내용을 스크롤합니다.
+셸에서 `pwd`, `ls`, `cd`(Windows 명령 프롬프트에서는 `cd`, `dir`)로 파일을 탐색하세요. 셸에 포커스가 있으면 방향키와 `Tab`은 셸에 전달되고, `Ctrl+C`는 셸에서 실행 중인 명령을 중단합니다. 터미널 위에서 마우스 휠이나 트랙패드로 최근 출력 1,000줄을 스크롤할 수 있습니다. 키보드에서는 `Shift+PgUp`과 `Shift+PgDn`을 사용하세요. `less`로 파일을 보는 중에는 같은 제스처로 파일 내용을 스크롤합니다.
 
 긴 셸 명령과 출력은 오른쪽 끝에서 다음 줄로 이어집니다. 창 너비를 바꾸면 이전 출력도 새 너비에 맞춰 다시 줄바꿈됩니다.
 
@@ -193,11 +206,11 @@ ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Al
 
 셸이 붙여넣기 구분 모드(bracketed paste)를 사용하면 줄바꿈도 그대로 전달합니다. 이 모드를 사용하지 않으면 마지막 줄바꿈을 제거합니다. 여러 줄을 붙여넣을 때는 중간 줄바꿈이 `Enter`로 처리되어 명령이 즉시 실행될 수 있습니다.
 
-편집기와 하단 터미널의 `Ctrl+V`는 ETX의 X11 클립보드, 로컬 Mac의 클립보드 또는 Wayland 클립보드(`wl-paste`, 복사는 `wl-copy`)를 읽습니다. 클립보드가 비었거나 응답 시간이 초과되면 붙여넣지 않습니다. 디스플레이 전달이 없는 SSH 등에서 클립보드에 연결할 수 없으면 마지막 Flatcode 복사본을 사용합니다. 이때 외부 텍스트는 터미널 앱의 **붙여넣기**(MATE에서 `Ctrl+Shift+V`)로 입력하세요.
+편집기와 하단 터미널의 `Ctrl+V`는 Windows 클립보드, ETX의 X11 클립보드, 로컬 Mac의 클립보드 또는 Wayland 클립보드(`wl-paste`, 복사는 `wl-copy`)를 읽습니다. 클립보드가 비었거나 응답 시간이 초과되면 붙여넣지 않습니다. 디스플레이 전달이 없는 SSH 등에서 클립보드에 연결할 수 없으면 마지막 Flatcode 복사본을 사용합니다. 이때 외부 텍스트는 터미널 앱의 **붙여넣기**(MATE에서 `Ctrl+Shift+V`)로 입력하세요.
 
 Mac 기본 터미널에서 SSH 화면을 직접 복사하려면 `⌘R`로 마우스 리포팅을 잠시 끄고 드래그한 뒤 `⌘C`를 누르세요. 다시 `⌘R`을 누르면 Flatcode가 휠과 드래그 입력을 받습니다. [Apple 터미널 키보드 단축키](https://support.apple.com/guide/terminal/trmlshtcts/mac)
 
-`Ctrl+T`를 다시 누르면 편집 화면이나 디버거로 돌아갑니다. 터미널을 숨겨도 셸의 작업 디렉터리와 실행 중인 명령은 유지됩니다. 셸을 끝내려면 프롬프트에서 `exit`를 입력하거나 빈 프롬프트에서 `Ctrl+D`를 누르세요.
+`Ctrl+T`를 다시 누르면 편집 화면이나 디버거로 돌아갑니다. 터미널을 숨겨도 셸의 작업 디렉터리와 실행 중인 명령은 유지됩니다. 셸을 끝내려면 프롬프트에서 `exit`를 입력하세요. Linux와 macOS에서는 빈 프롬프트에서 `Ctrl+D`도 사용할 수 있습니다.
 
 ## 파일 인코딩
 
@@ -246,12 +259,14 @@ Mac 기본 터미널에서 SSH 화면을 직접 복사하려면 `⌘R`로 마우
 
 | 파일 | 기본 실행 파일 | 실행 파일 지정 | 문법 검사 |
 | --- | --- | --- | --- |
-| `.py` | `python3` | `FLATCODE_PYTHON` | Python `compile()` |
+| `.py` | `python3` (Windows는 `python`) | `FLATCODE_PYTHON` | Python `compile()` |
 | `.sh`, `.bash` | `bash` | `FLATCODE_BASH` | `bash -n` |
 | `.tcsh`, `.tsh` | `tcsh` | `FLATCODE_TCSH` | `tcsh -f -n` 및 블록 검사 |
 | `.csh` | `csh` | `FLATCODE_CSH` | `csh -f -n` 및 블록 검사 |
 
 저장된 내용과 다르면 임시 복사본을 사용합니다. 이때 `__file__`이나 `$0`은 임시 경로일 수 있습니다. 표준 입력이 필요한 프로그램은 `Ctrl+T`로 하단 터미널을 열어 실행하세요. 디버깅 중에는 `F9`로 중단점을 설정하고 `F10`으로 한 줄씩 실행하며 `F12`로 중지합니다. `e`로 여는 Evaluate는 일시정지 중에 사용할 수 있습니다.
+
+Windows에서 Bash·tcsh·csh를 실행하거나 검사하려면 Windows용 인터프리터를 설치하고 위 환경 변수로 경로를 지정하세요. 내장 셸 디버거는 Unix 신호를 사용합니다. Windows에서 셸 스크립트를 디버깅하려면 [외부 DAP 서버](#외부-디버거-설정)를 지정하세요. Python 디버깅에는 Windows에서도 `debugpy`를 사용합니다.
 
 ### Python
 
@@ -272,7 +287,7 @@ flatcode main.py
 
 `Ctrl+K`로 현재 버퍼를 검사하면 Bash가 보고한 오류 줄로 이동합니다. 일반 실행과 검사 시 사용자 시작 파일과 `BASH_ENV`를 읽지 않습니다. `Tab`은 내장 명령, 키워드와 현재 문서에서 선언한 변수를 완성합니다. 예를 들어 `APP_NAME=demo`를 선언한 뒤 `$APP_N`에서 `Tab`을 누르면 `$APP_NAME`으로 완성됩니다.
 
-`F8`은 Python 3.9 이상과 Bash를 사용합니다. `F11`은 함수 진입, `F10`은 한 단계 실행, `Shift+F11`은 함수 복귀입니다. 일시정지 중 `e`를 눌러 `$name`, `$1`, `$#`, `$?` 같은 변수 값을 조회할 수 있습니다. 셸 명령이나 임의의 식은 평가하지 않습니다.
+Linux와 macOS에서 `F8`은 Python 3.9 이상과 Bash를 사용합니다. `F11`은 함수 진입, `F10`은 한 단계 실행, `Shift+F11`은 함수 복귀입니다. 일시정지 중 `e`를 눌러 `$name`, `$1`, `$#`, `$?` 같은 변수 값을 조회할 수 있습니다. 셸 명령이나 임의의 식은 평가하지 않습니다.
 
 내장 디버거는 Bash의 `DEBUG` 트랩을 사용합니다. 서브셸과 `source`로 읽은 파일 내부에서는 멈추지 않습니다. 디버그 실행은 `PIPESTATUS`에 영향을 주거나 스크립트 자체 트랩과 충돌할 수 있습니다. 이 동작에 의존하는 스크립트는 `F7`로 확인하세요.
 
@@ -287,7 +302,7 @@ flatcode deploy.sh
 
 `Tab`으로 내장 명령과 제어문, 현재 파일에서 선언한 변수 이름을 완성합니다. 셸이 위치를 보고하지 않는 오류는 메시지만 표시합니다. 일반적인 `if`, `foreach`, `while`, `switch`의 닫는 명령 누락도 검사합니다. 여기 문서(`<<`)가 있으면 추가 블록 검사는 생략합니다.
 
-`F8`은 Python 3.9 이상과 해당 셸을 사용합니다. Flatcode에 포함된 어댑터가 임시 복사본에 중단 지점을 삽입하므로 원본은 바뀌지 않습니다. 한 파일의 논리적 명령 줄 단위로 이동하고, `source`로 읽은 파일 내부에는 진입하지 않습니다. 여기 문서는 지원하지 않습니다. Evaluate에서 `$status`, `$argv[1]` 또는 Variables에 표시된 변수 이름을 입력해 값을 조회할 수 있습니다.
+Linux와 macOS에서 `F8`은 Python 3.9 이상과 해당 셸을 사용합니다. Flatcode에 포함된 어댑터가 임시 복사본에 중단 지점을 삽입하므로 원본은 바뀌지 않습니다. 한 파일의 논리적 명령 줄 단위로 이동하고, `source`로 읽은 파일 내부에는 진입하지 않습니다. 여기 문서는 지원하지 않습니다. Evaluate에서 `$status`, `$argv[1]` 또는 Variables에 표시된 변수 이름을 입력해 값을 조회할 수 있습니다.
 
 ### 외부 디버거 설정
 
@@ -380,7 +395,7 @@ Progress  main  Files copied: 5
 | `--result-only` | `PRINT` 출력을 숨기고 최상위 `return` 값, 전역 `result`, 빈 객체 `{}` 순으로 최종 결과를 JSON 한 줄로 표시합니다. 오류와 셸 진단은 계속 표시합니다. |
 | `-p JSON` | `{"env":"dev","count":3}`처럼 JSON 객체를 그대로 입력하세요. 스크립트에서 `::env`, `::count` 또는 `_PROPS`로 읽습니다. 비워 두면 기본 속성으로 실행합니다. |
 
-`Run args`·`Debug args` 입력란에 쓴 `--show-shell` 같은 문자열은 스크립트 인자 `_ARGS`로 전달됩니다. `↑`·`↓` 또는 목록 클릭으로 이전 인자와 옵션 조합을 함께 불러와 수정할 수 있습니다. `Esc`는 입력을 취소합니다. 실행 중이거나 디버거가 멈춰 있을 때는 `Enter`를 눌러야 새 설정으로 다시 시작합니다. 실행과 디버깅, 모든 파일 탭이 최근 설정 50건을 공유합니다. 기록은 `$XDG_STATE_HOME/flatcode/run-args.history`에 저장하며, 기본 경로는 `~/.local/state/flatcode/run-args.history`입니다.
+`Run args`·`Debug args` 입력란에 쓴 `--show-shell` 같은 문자열은 스크립트 인자 `_ARGS`로 전달됩니다. `↑`·`↓` 또는 목록 클릭으로 이전 인자와 옵션 조합을 함께 불러와 수정할 수 있습니다. `Esc`는 입력을 취소합니다. 실행 중이거나 디버거가 멈춰 있을 때는 `Enter`를 눌러야 새 설정으로 다시 시작합니다. 실행과 디버깅, 모든 파일 탭이 최근 설정 50건을 공유합니다. 기록은 [세션과 같은 상태 폴더](#파일-탭)의 `run-args.history`에 저장합니다.
 
 긴 실행·디버그 출력은 `Output` 창 너비에 맞춰 다음 화면 줄로 이어집니다. 창 크기를 바꾸면 이전 출력도 다시 줄바꿈되며, 복사할 때는 원래 줄바꿈만 포함합니다.
 
@@ -481,6 +496,8 @@ python3 -B tests/adapters.py target/debug/flatcode
 python3 -B tests/lsp.py target/debug/flatcode
 ```
 
+Windows에서는 `cargo test --locked --bin flatcode`로 테스트하세요. `cargo test --locked conpty_resizes`로 하단 터미널 명령 실행과 크기 변경만 검사할 수 있습니다. 위 Python 가상 터미널 테스트는 Linux와 macOS에서 실행하세요.
+
 외부 런타임의 실행·디버깅·문법 검사는 `python3 -B tests/terminal.py target/debug/flatcode --runtime /경로/propertee2`로 확인하세요.
 
 `python3 -B tests/progress.py target/debug/flatcode /경로/propertee2`는 내장 엔진과 외부 Rust 0.11.0에서 실행·디버깅 중 진행 표시, 워커 스크롤, 로그 복사와 재실행 초기화를 검증합니다.
@@ -491,4 +508,4 @@ ProperTee Rust 0.11.0 이상을 사용해 `python3 -B tests/propertee_lsp.py tar
 
 `tests/adapters.py`는 설치된 인터프리터의 검사·실행과 셸 디버거, 모의 DAP 서버를 검증합니다. `tests/lsp.py`는 로컬 테스트 서버로 Python과 Bash의 진단과 자동완성, ProperTee의 정의 이동·Hover·포맷팅과 잘못된 응답 처리를 확인합니다.
 
-`cargo test --locked --test x11_clipboard -- --ignored`는 전용 Xvfb 서버에서 한글·여러 줄·대용량 텍스트의 양방향 복사와 붙여넣기를 검사합니다. Flatcode의 `PATH`에서 복사 도구를 제외하고, 별도 클라이언트에는 `xclip`, `xsel` 또는 X Toolkit 개발 파일(Linux의 libXt, macOS의 XQuartz)을 사용합니다. Linux 배포 파일 자체를 검사할 때는 `xvfb-run -a python3 -B tests/terminal.py ./dist/flatcode --x11`을 실행하세요.
+`cargo test --locked --test x11_clipboard -- --ignored`는 전용 Xvfb 서버에서 한글·여러 줄·대용량 텍스트의 양방향 복사와 붙여넣기를 검사합니다. Flatcode의 `PATH`에서 복사 도구를 제외하고, 별도 클라이언트에는 `xclip`, `xsel` 또는 X Toolkit 개발 파일(Linux의 libXt, macOS의 XQuartz)을 사용합니다. Linux x86-64 배포 파일 자체를 검사할 때는 `xvfb-run -a python3 -B tests/terminal.py ./dist/flatcode-linux-x86_64-musl --x11`을 실행하세요.

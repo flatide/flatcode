@@ -222,6 +222,7 @@ dependencies = [
  "unicode-width",
  "vt100",
  "vte 0.15.0",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
