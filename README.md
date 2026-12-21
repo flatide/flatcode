@@ -9,6 +9,7 @@ Windows, Linux, macOS 터미널에서 ProperTee, Python, Bash, tcsh/csh 스크�
 | 실행 환경 | 실행 예시 |
 | --- | --- |
 | Linux x86-64 (`x86_64`, musl 정적 링크) | `./dist/flatcode-linux-x86_64-musl example.tee` |
+| GNU/Linux x86-64 (`x86_64`, glibc 2.17 이상) | `./dist/flatcode-linux-x86_64-gnu example.tee` |
 | GNU/Linux ARM64 (`aarch64`, glibc 2.17 이상) | `./dist/flatcode-linux-aarch64-gnu example.tee` |
 | macOS Apple Silicon (`arm64`) | `./dist/flatcode-macos-arm64 example.tee` |
 | Windows x86-64 (PowerShell, 명령 프롬프트) | `.\dist\flatcode-windows-x86_64.exe example.tee` |
@@ -17,7 +18,7 @@ Windows에서는 [ConPTY를 지원하는 Windows 10 버전 1809 이상](https://
 
 Windows에서 `Ctrl+T`와 내장 ProperTee의 `SHELL`은 기본적으로 `cmd.exe`를 사용합니다. `dir`, `cd`, `exit` 등 명령 프롬프트 문법을 사용하세요. 실행 인자나 외부 DAP·LSP 명령에 공백이 있는 경로를 넣을 때는 `"C:\My Files\data.json"`처럼 큰따옴표로 묶으세요. `Output`에서 `C:\작업\결과.json` 같은 경로를 더블클릭하면 편집기로 엽니다.
 
-GNU/Linux ARM64에서는 `getconf GNU_LIBC_VERSION`으로 glibc 버전을 확인하세요. 다운로드한 파일에 실행 권한이 없으면 `chmod +x dist/flatcode-linux-aarch64-gnu`를 실행하세요.
+GNU/Linux에서는 `getconf GNU_LIBC_VERSION`으로 glibc 버전을 확인하세요. x86-64에서 glibc가 없거나 2.17보다 낮으면 musl 정적 빌드를 사용하세요. 다운로드한 파일에 실행 권한이 없으면 `chmod +x dist/flatcode-linux-x86_64-gnu`처럼 해당 파일에 실행 권한을 부여하세요.
 
 ProperTee 실행 파일을 지정할 수 있습니다. Python과 셸 스크립트의 인터프리터는 [언어별로 따로 설정](#python과-셸-스크립트)합니다. **명령줄 `--runtime`, 환경 변수 `FLATCODE_RUNTIME`, `PATH`에서 찾은 `propertee2`** 순서로 선택합니다. 같은 경로의 실행 파일을 교체하면 다음 실행부터 새 런타임이 적용됩니다. 별도 런타임이 없으면 기존 내장 엔진으로 실행합니다. 외부 런타임이 설치된 환경에서도 `flatcode --bundled`로 내장 엔진을 선택할 수 있습니다. 직접 지정한 경로를 열 수 없으면 오류를 표시합니다.
 
@@ -45,7 +46,7 @@ cargo build --release --locked
 
 기본 입력 방식은 일반 모드이며, 환경 변수 `PROPERTEE2_EDIT_MODE`를 `vi` 또는 `vim`으로 설정하면 vi 모드로 시작합니다. 실행 인자 `--standard` 또는 `--vi`가 환경 설정보다 우선합니다.
 
-x86-64 Linux용 배포 파일을 갱신하려면 다음 명령을 사용하세요.
+x86-64 Linux용 musl 정적 빌드를 갱신하려면 다음 명령을 사용하세요.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
@@ -53,9 +54,13 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --l
 install -m 755 target/x86_64-unknown-linux-musl/release/flatcode dist/flatcode-linux-x86_64-musl
 ```
 
-GNU/Linux ARM64용 배포 파일은 Zig와 `cargo-zigbuild`로 크로스 컴파일합니다. 배포 빌드에는 Zig 0.17.0과 `cargo-zigbuild` 0.23.4를 사용합니다. 타깃 끝의 `.2.17`은 glibc 최소 버전을 지정합니다.
+GNU/Linux x86-64와 ARM64용 배포 파일은 Zig와 `cargo-zigbuild`로 크로스 컴파일합니다. 배포 빌드에는 Zig 0.17.0과 `cargo-zigbuild` 0.23.4를 사용합니다. 타깃 끝의 `.2.17`은 glibc 최소 버전을 지정합니다.
 
 ```sh
+rustup target add x86_64-unknown-linux-gnu
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.17
+install -m 755 target/x86_64-unknown-linux-gnu/release/flatcode dist/flatcode-linux-x86_64-gnu
+
 rustup target add aarch64-unknown-linux-gnu
 cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.17
 install -m 755 target/aarch64-unknown-linux-gnu/release/flatcode dist/flatcode-linux-aarch64-gnu
@@ -77,7 +82,7 @@ Flatcode는 ProperTee Rust와 같은 BSD-3-Clause 라이선스로 배포합니�
 
 각 실행 파일에 `--licenses`를 붙이면 터미널에서 고지를 읽을 수 있습니다. 예를 들어 GNU/Linux ARM64에서는 `./dist/flatcode-linux-aarch64-gnu --licenses | less`를 실행하세요. OUTPUT에서 이미지를 열 때 호출하는 flateyes는 별도로 설치하는 프로그램입니다.
 
-배포 빌드와 같은 Rust 도구 체인(현재 1.97.1)에서 `rustup target add aarch64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-gnu x86_64-pc-windows-gnu`로 네 대상을 준비하세요. 의존성을 갱신하면 빌드 전에 `python3 tools/third_party_notices.py`로 고지를 다시 생성하고, `--check`로 일치 여부를 확인하세요. Rust나 Zig 버전을 바꿀 때는 생성기에 기록된 런타임 버전과 `tools/licenses/`의 원문도 해당 릴리스와 대조하세요.
+배포 빌드와 같은 Rust 도구 체인(현재 1.97.1)에서 `rustup target add aarch64-apple-darwin x86_64-unknown-linux-musl x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-gnu`로 다섯 대상을 준비하세요. 의존성을 갱신하면 빌드 전에 `python3 tools/third_party_notices.py`로 고지를 다시 생성하고, `--check`로 일치 여부를 확인하세요. Rust나 Zig 버전을 바꿀 때는 생성기에 기록된 런타임 버전과 `tools/licenses/`의 원문도 해당 릴리스와 대조하세요.
 
 ## 편집 키
 

@@ -1,6 +1,6 @@
 Flatcode third-party notices
 
-Release targets: aarch64-apple-darwin, x86_64-unknown-linux-musl, aarch64-unknown-linux-gnu, x86_64-pc-windows-gnu
+Release targets: aarch64-apple-darwin, x86_64-unknown-linux-musl, x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-pc-windows-gnu
 
 The Cargo inventory includes normal and build dependencies for these targets.
 Each numbered reference points to a full notice in the final section.
@@ -528,7 +528,7 @@ GCC 9.4.0 startup objects (crtbeginS.o, crtendS.o) | Linux static executable
   [106] GPL-3.0-or-later
   [107] GCC-exception-3.1
 
-Zig 0.17.0 compiler runtime and LLVM libunwind | AArch64 GNU/Linux and Windows x86-64
+Zig 0.17.0 compiler runtime and LLVM libunwind | GNU/Linux x86-64 and AArch64, Windows x86-64
   https://ziglang.org/
   [108] zig-LICENSE.txt
   [105] libunwind-LICENSE.txt
@@ -537,7 +537,7 @@ MinGW-w64 runtime | Windows x86-64 | Zig 0.17.0, lib/libc/mingw
   https://www.mingw-w64.org/
   [109] COPYING
 
-GNU C Library startup and support objects | AArch64 GNU/Linux | LGPL-2.1-or-later
+GNU C Library startup and support objects | GNU/Linux x86-64 and AArch64 | LGPL-2.1-or-later
   Copyright (C) 1995-2026 Free Software Foundation, Inc.
   Sources: Zig 0.17.0, lib/libc/glibc. Shared libraries are supplied by the host.
   https://www.gnu.org/software/libc/

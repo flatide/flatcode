@@ -11,7 +11,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "tools" / "licenses"
 MUSL_TARGET = "x86_64-unknown-linux-musl"
-TARGETS = ("aarch64-apple-darwin", MUSL_TARGET, "aarch64-unknown-linux-gnu", "x86_64-pc-windows-gnu")
+TARGETS = (
+    "aarch64-apple-darwin", MUSL_TARGET, "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu", "x86_64-pc-windows-gnu",
+)
 LICENSE_NAME = re.compile(r"^(COPYING|COPYRIGHT|LICEN[CS]E|NOTICE|UNLICENSE)([._-]|$)", re.I)
 # Versions absent from archive paths, from rust-lang/rust's library/Cargo.lock and
 # library/compiler-builtins/{compiler-builtins,libm}/Cargo.toml in the release tag.
@@ -232,14 +235,14 @@ def linux_runtime(notices, version, licenses):
                 f"  https://gcc.gnu.org/git/?p=gcc.git;a=blob;f=libgcc/crtstuff.c;hb=releases/gcc-{gcc}",
                 [(name, (licenses / (name + ".txt")).read_text(encoding="utf-8"))
                  for name in ("GPL-3.0-or-later", "GCC-exception-3.1")])
-    notices.add("Zig 0.17.0 compiler runtime and LLVM libunwind | AArch64 GNU/Linux and Windows x86-64\n"
+    notices.add("Zig 0.17.0 compiler runtime and LLVM libunwind | GNU/Linux x86-64 and AArch64, Windows x86-64\n"
                 "  https://ziglang.org/",
                 [(name, (SOURCES / name).read_text(encoding="utf-8"))
                  for name in ("zig-LICENSE.txt", "libunwind-LICENSE.txt")])
     notices.add("MinGW-w64 runtime | Windows x86-64 | Zig 0.17.0, lib/libc/mingw\n"
                 "  https://www.mingw-w64.org/",
                 [("COPYING", (SOURCES / "mingw-w64-COPYING").read_text(encoding="utf-8"))])
-    notices.add("GNU C Library startup and support objects | AArch64 GNU/Linux | LGPL-2.1-or-later\n"
+    notices.add("GNU C Library startup and support objects | GNU/Linux x86-64 and AArch64 | LGPL-2.1-or-later\n"
                 "  Copyright (C) 1995-2026 Free Software Foundation, Inc.\n"
                 "  Sources: Zig 0.17.0, lib/libc/glibc. Shared libraries are supplied by the host.\n"
                 "  https://www.gnu.org/software/libc/",
