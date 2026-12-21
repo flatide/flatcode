@@ -1,6 +1,6 @@
 //! ProperTee semantic colors. The server chooses the order of its legend.
 use super::line_starts;
-use crate::language::Syntax;
+use crate::language::{Syntax, Token};
 use crossterm::style::Color;
 use propertee_cli::dap_wire::as_map;
 use propertee_core::value::{Obj, Value};
@@ -123,16 +123,56 @@ fn advance(source: &str, mut byte: usize, mut units: u32) -> Option<usize> {
     Some(byte)
 }
 
+/// Keep server colors on unchanged tokens while the next full response is
+/// pending. Match from both ends so insertions can shift the suffix by any
+/// number of bytes, lines or tokens. Never transfer color across a lexer change.
+pub(crate) fn carry(syntax: &mut Syntax, old: &str, tokens: &mut [Token], source: &str) {
+    let before = &syntax.tokens;
+    let same = |(a, b): &(&Token, &Token)| {
+        a.piece.kind == b.piece.kind
+            && old.get(a.piece.start..a.piece.end) == Some(b.piece.text(source))
+    };
+    let prefix = before.iter().zip(tokens.iter()).take_while(same).count();
+    let suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(tokens[prefix..].iter().rev())
+        .take_while(same)
+        .count();
+    syntax.local_colors.retain_mut(|(index, local)| {
+        let old_index = *index;
+        if old_index >= before.len() - suffix {
+            *index = tokens.len() - (before.len() - old_index);
+        } else if old_index >= prefix {
+            return false;
+        }
+        *local = tokens[*index].color;
+        tokens[*index].color = before[old_index].color;
+        true
+    });
+}
+
 /// Only recolor matching pieces. Navigation, bracket matching and completion
 /// depend on the local boundaries, including whole multiline strings/comments.
 pub(crate) fn apply(syntax: &mut Syntax, spans: &[Span]) {
-    let mut tokens = syntax.tokens.iter_mut().peekable();
+    // A full result replaces earlier classifications, including omitted names.
+    for (index, color) in syntax.local_colors.drain(..) {
+        syntax.tokens[index].color = color;
+    }
+    let mut tokens = syntax.tokens.iter_mut().enumerate().peekable();
     for span in spans {
-        while tokens.next_if(|t| t.piece.start < span.start).is_some() {}
-        let Some(token) = tokens.peek_mut() else {
+        while tokens
+            .next_if(|(_, t)| t.piece.start < span.start)
+            .is_some()
+        {}
+        let Some((index, token)) = tokens.peek_mut() else {
             break;
         };
-        if token.piece.start == span.start && token.piece.end == span.end {
+        if token.piece.start == span.start
+            && token.piece.end == span.end
+            && token.color != span.color
+        {
+            syntax.local_colors.push((*index, token.color));
             token.color = span.color;
         }
     }
@@ -157,6 +197,72 @@ mod tests {
             "data",
             Value::array(data.iter().copied().map(Value::Int).collect()),
         )])
+    }
+
+    fn color_of(syntax: &Syntax, source: &str, text: &str) -> Color {
+        syntax
+            .tokens
+            .iter()
+            .find(|token| token.piece.text(source) == text)
+            .unwrap()
+            .color
+    }
+
+    #[test]
+    fn unchanged_module_colors_survive_repeated_edits_until_a_full_reply() {
+        let legend = legend(&["namespace", "function"], &[]);
+        let mut source = "import util as m\nm::read(1)";
+        let mut syntax = Syntax::new(source);
+        let spans = legend
+            .decode(
+                source,
+                &result(&[
+                    0, 7, 4, 0, 0, // util
+                    0, 8, 1, 0, 0, // alias declaration
+                    1, 0, 1, 0, 0, // m::
+                    0, 3, 4, 1, 0, // read
+                ]),
+            )
+            .unwrap();
+        apply(&mut syntax, &spans);
+        for edited in [
+            "import util as m\n// 한😀\r\nm::read(1)",
+            "import util as m\n// 한😀\r\nm::read(123)",
+            "import util as m\nm::read(123)",
+            "m::read(123)",
+        ] {
+            syntax.refresh(edited, Some(source));
+            source = edited;
+            for token in &syntax.tokens {
+                match token.piece.text(source) {
+                    "util" | "m" => assert_eq!(token.color, Color::DarkMagenta),
+                    "read" => assert_eq!(token.color, Color::Blue),
+                    _ => {}
+                }
+            }
+        }
+        // A complete response may omit names that are no longer in scope.
+        apply(&mut syntax, &[]);
+        assert_eq!(color_of(&syntax, source, "m"), Color::Reset);
+        assert_eq!(color_of(&syntax, source, "read"), Color::Reset);
+    }
+
+    #[test]
+    fn replacements_and_comments_never_inherit_a_module_color() {
+        let original = "m::read()";
+        let mut syntax = Syntax::new(original);
+        let spans = legend(&["namespace", "function"], &[])
+            .decode(original, &result(&[0, 0, 1, 0, 0, 0, 3, 4, 1, 0]))
+            .unwrap();
+        apply(&mut syntax, &spans);
+        let renamed = "m::next()";
+        syntax.refresh(renamed, Some(original));
+        assert_eq!(color_of(&syntax, renamed, "m"), Color::DarkMagenta);
+        assert_eq!(color_of(&syntax, renamed, "next"), Color::Reset);
+        let comment = "// m::next()";
+        syntax.refresh(comment, Some(renamed));
+        assert_eq!(color_of(&syntax, comment, comment), Color::DarkGrey);
+        assert!(syntax.local_colors.is_empty());
     }
 
     #[test]
@@ -218,14 +324,7 @@ mod tests {
             .unwrap();
         let mut syntax = Syntax::new(source);
         apply(&mut syntax, &spans);
-        let ink = |s: &str| {
-            syntax
-                .tokens
-                .iter()
-                .find(|t| t.piece.text(source) == s)
-                .unwrap()
-                .color
-        };
+        let ink = |s: &str| color_of(&syntax, source, s);
         assert_eq!(ink("f"), Color::Blue);
         assert_eq!(ink("/*a\r🐦*/"), Color::DarkGrey);
         assert_eq!(ink("alias"), Color::DarkMagenta);

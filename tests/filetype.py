@@ -119,7 +119,7 @@ def python_script(binary, root):
         t.send("\x0b")
         t.expect("Syntax OK (Python)")
         t.send("\x1b[18~")  # F7
-        t.expect("Run finished | Output")
+        assert b"[Output]" in t.expect("Run finished")
         t.expect("unsaved-python")
         t.send("\x11")
         t.expect("Unsaved changes")

@@ -173,7 +173,7 @@ def native_actions_session(binary, root, *options):
         t.send("\x1bg")
         t.expect("Ln 2  Col 1")
         t.send("\x1b[18~")
-        t.expect("Run finished | Output")
+        assert b"[Output]" in t.expect("Run finished")
         t.expect("42")
         t.send("\x11")
         t.exited()

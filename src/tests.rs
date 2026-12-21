@@ -2161,7 +2161,6 @@ fn session_tracks_save_as_and_starts_blank_if_nothing_remains() {
 
 #[test]
 fn session_restores_file_pane_widths_visible_group_and_view_settings() {
-    use crate::editor::ResizablePane;
     let dir = Scratch::new();
     let state = dir.path("state");
     let paths = ["a", "b", "c", "d"].map(|name| dir.path(name));
@@ -2174,8 +2173,8 @@ fn session_restores_file_pane_widths_visible_group_and_view_settings() {
     e.set_divider_ratio(4, 1, (1, 3));
     e.set_divider_ratio(4, 2, (3, 5));
     e.set_divider_ratio(2, 1, (1, 4));
-    e.set_pane_preference(ResizablePane::Terminal, Some(8));
-    e.set_pane_preference(ResizablePane::Output, Some(6));
+    e.set_pane_preference(Some(6));
+    e.variables_right = true;
     e.preferred_variables_cols = Some(32);
     modified(&mut e, KeyCode::Char('n'), KeyModifiers::ALT);
     modified(&mut e, KeyCode::Char('w'), KeyModifiers::ALT);
@@ -2195,8 +2194,8 @@ fn session_restores_file_pane_widths_visible_group_and_view_settings() {
     let mut restored = Editor::from_session(Mode::Standard, &state).unwrap();
     assert!(restored.file_panes && restored.wrap_source && !restored.show_line_numbers);
     assert_eq!((restored.active_tab(), restored.first_file_pane), (2, 2));
-    assert_eq!(restored.pane_preference(ResizablePane::Terminal), Some(8));
-    assert_eq!(restored.pane_preference(ResizablePane::Output), Some(6));
+    assert_eq!(restored.pane_preference(), Some(6));
+    assert!(restored.variables_right);
     assert_eq!(restored.preferred_variables_cols, Some(32));
     let mut new_view = View::default();
     let after = rendered(&mut new_view, &mut restored, size, false);
@@ -2207,6 +2206,22 @@ fn session_restores_file_pane_widths_visible_group_and_view_settings() {
         let a = rendered(&mut view, &mut e, size, false);
         let b = rendered(&mut new_view, &mut restored, size, false);
         assert_eq!(a.contents(), b.contents());
+    }
+}
+
+#[test]
+fn old_panel_heights_restore_output_or_fall_back_to_terminal() {
+    let dir = Scratch::new();
+    for (output, expected) in [(6, 6), (0, 8)] {
+        fs::write(
+            dir.path("session"),
+            format!("flatcode-tabs-v1\0@layout 0 1 0 8 {output} 26\0"),
+        )
+        .unwrap();
+        let e = Editor::from_session(Mode::Standard, &dir.0).unwrap();
+        assert_eq!(e.pane_preference(), Some(expected));
+        assert_eq!(e.preferred_variables_cols, Some(26));
+        assert!(!e.variables_right);
     }
 }
 
@@ -2623,6 +2638,7 @@ fn file_dividers_move_adjacent_panes_and_match_the_tab_and_source_hit_areas() {
 #[test]
 fn mirror_divider_belongs_to_its_document_and_coexists_with_variables() {
     let mut e = editor("value = 42\ndebug", Mode::Standard);
+    e.variables_right = true;
     let size = (90, 22);
     e.resize(size);
     let mut view = View::default();
@@ -2652,7 +2668,7 @@ fn mirror_divider_belongs_to_its_document_and_coexists_with_variables() {
     let screen = rendered(&mut view, &mut e, size, false);
     assert_eq!(screen.contents_between(2, 33, 2, 34), "│");
     assert_eq!(screen.contents_between(2, 59, 2, 60), "│");
-    assert!(screen.contents().contains("Debug paused | Output"));
+    assert!(screen.contents().contains("[Output]") && screen.contents().contains("Debug paused"));
 }
 
 #[test]
@@ -3692,7 +3708,7 @@ fn editing_after_an_error_keeps_the_diagnostic_without_marking_changed_source() 
     assert!(e.buffer.text().starts_with("//"));
     assert!(e.execution_for_source().is_none());
     let screen = rendered(&mut view, &mut e, size, false).contents();
-    assert!(screen.contains("Run failed | Output"));
+    assert!(screen.contains("[Output]") && screen.contains("Run failed"));
     assert!(screen.contains("old error"));
     view.handle(&mut e, mouse(down, 0, 8), size); // output title
     view.handle(&mut e, mouse(up, 0, 8), size);
@@ -4169,11 +4185,132 @@ fn vi_mouse_selection_uses_the_end_of_line_and_cancels_pending_counts() {
 }
 
 #[test]
+fn variable_tab_and_side_title_move_the_same_paused_inspector_between_views() {
+    let mut e = editor("value=42\nPRINT(value + 1)\ndebug", Mode::Standard);
+    let mut view = View::default();
+    let size = (90, 22);
+    e.resize(size);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |run| matches!(run.state, State::Paused(_)));
+    key(&mut e, KeyCode::F(8));
+    wait_execution(
+        &mut e,
+        |run| matches!(&run.state, State::Paused(p) if p.reason == "debug"),
+    );
+    let cursor = e.buffer.cursor();
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(e.variables_width(90), 0);
+    assert_eq!(
+        screen.contents_between(10, 0, 10, 29),
+        " Output  Terminal [Variables]"
+    );
+    let variables = screen.contents_between(11, 0, 19, 90);
+    assert!(variables.contains("value = 42") && !variables.lines().any(|s| s.trim() == "43"));
+
+    // Double-clicking the status beside the tabs should not move Variables.
+    for _ in 0..2 {
+        click_with(&mut view, &mut e, size, 40, 10, KeyModifiers::NONE);
+    }
+    assert!(!e.variables_right);
+
+    click_with(&mut view, &mut e, size, 2, 10, KeyModifiers::NONE);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert!(screen
+        .contents_between(10, 0, 10, 29)
+        .starts_with("[Output]"));
+    let output = screen.contents_between(11, 0, 19, 90);
+    assert_eq!(output.trim(), "43");
+
+    click_with(&mut view, &mut e, size, 20, 10, KeyModifiers::NONE);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(11, 0, 19, 90), variables);
+    click_with(&mut view, &mut e, size, 20, 10, KeyModifiers::NONE);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(e.variables_width(90), 30);
+    assert!(screen
+        .contents_between(0, 60, 0, 90)
+        .starts_with("Variables"));
+    assert!((1..10).any(|row| screen
+        .contents_between(row, 60, row, 90)
+        .contains("value = 42")));
+    assert!(!screen.contents_between(10, 0, 10, 29).contains("Variables"));
+    assert_eq!(screen.contents_between(11, 0, 19, 90), output);
+
+    for _ in 0..2 {
+        click_with(&mut view, &mut e, size, 62, 0, KeyModifiers::NONE);
+    }
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(e.variables_width(90), 0);
+    assert_eq!(screen.contents_between(11, 0, 19, 90), variables);
+    assert!(e.focused_execution().unwrap().pane == DebugPane::Variables);
+    assert_eq!(e.buffer.cursor(), cursor);
+    assert!(e.buffer.selection().is_none() && e.take_system_copy().is_none());
+}
+
+#[test]
+fn bottom_variables_keep_their_scroll_and_copy_range_when_switching_tabs() {
+    let mut e = editor("debug", Mode::Standard);
+    let size = (75, 14);
+    e.resize(size);
+    let mut view = View::default();
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |run| matches!(run.state, State::Paused(_)));
+    let State::Paused(pause) = &mut e.current_execution_mut().unwrap().state else {
+        unreachable!()
+    };
+    pause.inspector = (0..20).map(|n| format!("한글 {n}")).collect();
+
+    view.handle(&mut e, mouse(MouseEventKind::ScrollDown, 1, 7), size);
+    key(&mut e, KeyCode::Tab);
+    assert!(e.focused_execution().unwrap().pane == DebugPane::Output);
+    key(&mut e, KeyCode::Tab);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(7, 0, 7, 75), "한글 3");
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), 0, 7),
+        size,
+    );
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Drag(MouseButton::Left), 5, 7),
+        size,
+    );
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert!(screen.cell(7, 0).unwrap().inverse());
+    let copied = view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), 5, 7),
+        size,
+    );
+    assert!(matches!(copied, Update::Copy {pane: "Variables", text, ..} if text == "한글 3"));
+}
+
+#[test]
+fn narrow_bottom_tabs_keep_their_displayed_mouse_targets() {
+    let mut e = editor("debug", Mode::Standard);
+    key(&mut e, KeyCode::F(8));
+    wait_execution(&mut e, |run| matches!(run.state, State::Paused(_)));
+    let mut view = View::default();
+    for (width, output, variables) in [(9, "[O]", "[V]"), (17, "[Out]", "[Vars]")] {
+        let size = (width, 14);
+        e.resize(size);
+        click_with(&mut view, &mut e, size, 1, 6, KeyModifiers::NONE);
+        let screen = rendered(&mut view, &mut e, size, false);
+        assert!(screen.contents_between(6, 0, 6, width).starts_with(output));
+        click_with(&mut view, &mut e, size, width - 2, 6, KeyModifiers::NONE);
+        let screen = rendered(&mut view, &mut e, size, false);
+        assert!(screen.contents_between(6, 0, 6, width).ends_with(variables));
+    }
+}
+
+#[test]
 fn paused_debugger_keeps_variables_beside_source_and_output_below() {
     let mut e = editor(
         "value = 42\nloop i in [1..20] infinite do\nPRINT(i)\nend\ndebug",
         Mode::Standard,
     );
+    e.variables_right = true;
     key(&mut e, KeyCode::F(8));
     wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
     key(&mut e, KeyCode::F(8));
@@ -4192,9 +4329,8 @@ fn paused_debugger_keeps_variables_beside_source_and_output_below() {
     modified(&mut e, KeyCode::Char('n'), KeyModifiers::ALT);
     let hidden = rendered(&mut view, &mut e, size, false);
     assert_eq!(hidden.contents_between(4, 0, 4, 7), " >debug");
-    assert!(screen
-        .contents_between(10, 0, 10, 90)
-        .contains("Debug paused | Output"));
+    let header = screen.contents_between(10, 0, 10, 90);
+    assert!(header.starts_with("[Output]") && header.contains("Debug paused"));
     assert_eq!(screen.contents_between(19, 0, 19, 90).trim(), "20");
 
     view.handle(&mut e, mouse(MouseEventKind::ScrollUp, 86, 16), size);
@@ -4206,13 +4342,14 @@ fn paused_debugger_keeps_variables_beside_source_and_output_below() {
     key(&mut e, KeyCode::F(8));
     wait_execution(&mut e, |r| !r.active());
     let screen = rendered(&mut view, &mut e, size, false);
-    assert!(!screen.contents().contains("Variables"));
-    assert!(screen.contents().contains("Debug finished | Output"));
+    assert!(!screen.contents_between(0, 60, 0, 90).contains("Variables"));
+    assert!(screen.contents().contains("Debug finished"));
 }
 
 #[test]
 fn debugger_divider_resizes_both_panes_and_preserves_the_chosen_width() {
     let mut e = editor("value = 42\ndebug", Mode::Standard);
+    e.variables_right = true;
     let size = (90, 22);
     e.resize(size);
     key(&mut e, KeyCode::F(8));
@@ -4224,9 +4361,12 @@ fn debugger_divider_resizes_both_panes_and_preserves_the_chosen_width() {
     let divider = |view: &mut View, e: &mut Editor, size, x| {
         let screen = rendered(view, e, size, false);
         assert_eq!(screen.contents_between(0, x, 0, x + 1), "│");
-        assert!(screen
-            .contents_between(10, 0, 10, size.0)
-            .starts_with("Debug paused |"));
+        let title = screen.contents_between(10, 0, 10, size.0);
+        if size.0 >= 30 {
+            assert!(title.starts_with("[Output]") && title.contains("Debug paused"));
+        } else {
+            assert!(title.starts_with("[Out] Term"));
+        }
     };
 
     view.handle(&mut e, mouse(down, 59, 3), size);
@@ -4275,6 +4415,7 @@ fn variable_selection_tracks_panned_graphemes_and_scrolled_rows() {
         "a=1\nb=2\nname = \"한e\u{301}끝\"\nx=3\ny=4\nz=5\ndebug",
         Mode::Standard,
     );
+    e.variables_right = true;
     let size = (75, 14);
     let mut view = View::default();
     key(&mut e, KeyCode::F(8));
@@ -4329,6 +4470,7 @@ fn variable_selection_tracks_panned_graphemes_and_scrolled_rows() {
 fn variables_drag_reaches_both_ends_and_stops_before_the_next_lines_first_character() {
     use std::time::{Duration, Instant};
     let mut e = editor("debug", Mode::Standard);
+    e.variables_right = true;
     key(&mut e, KeyCode::F(8));
     wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
     let line = format!("{}한e\u{301}끝", "0123456789".repeat(9));
@@ -4389,6 +4531,7 @@ fn wheel_scrolls_paused_variables_from_the_top() {
         .collect::<String>();
     script.push_str("debug\nreturn v20");
     let mut e = editor(&script, Mode::Standard);
+    e.variables_right = true;
     key(&mut e, KeyCode::F(8));
     wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
     key(&mut e, KeyCode::F(8));
@@ -4539,6 +4682,7 @@ fn debugger_steps_into_over_and_out_with_live_breakpoints_and_scopes() {
 fn finished_runs_retain_globals_without_replaying_the_script_or_polling_while_idle() {
     for key_number in [7, 8] {
         let mut e = editor("x = 15\nPRINT(\"once\")\nresult = x * 2", Mode::Standard);
+        e.variables_right = true;
         key(&mut e, KeyCode::F(key_number));
         if key_number == 8 {
             wait_execution(&mut e, |run| matches!(run.state, State::Paused(_)));
@@ -4552,7 +4696,11 @@ fn finished_runs_retain_globals_without_replaying_the_script_or_polling_while_id
         assert!(run.variables().iter().any(|v| v.trim() == "result = 30"));
         assert!(e.variables_width(90) > 0);
         key(&mut e, KeyCode::Tab);
+        assert!(e.focused_execution().unwrap().pane == DebugPane::Output);
+        assert!(e.variables_width(90) > 0);
+        key(&mut e, KeyCode::Esc);
         assert_eq!(e.variables_width(90), 0);
+        modified(&mut e, KeyCode::Char('o'), KeyModifiers::ALT);
         typed(&mut e, "e");
         for (input, expected) in [
             ("x + )", "Eval error:"),
@@ -4718,12 +4866,7 @@ fn step_into_opens_the_module_and_keeps_the_entry_session_until_step_out() {
     );
     assert_eq!((e.buffer.row(), e.buffer.column()), (1, 4));
     let screen = rendered(&mut View::default(), &mut e, (140, 24), true).contents();
-    for text in [
-        "2 >    next = n + 1",
-        "Variables",
-        "n = 4",
-        "Debug paused | Output",
-    ] {
+    for text in ["2 >    next = n + 1", "Variables", "n = 4", "Debug paused"] {
         assert!(screen.contains(text), "{screen}");
     }
     assert!(e.source_location(0).is_none());
@@ -4853,7 +4996,7 @@ fn imported_module_breakpoints_follow_the_resolved_file_and_update_while_paused(
         assert!(e.source_location(0).is_none());
         let screen = rendered(&mut View::default(), e, (140, 24), true).contents();
         assert!(screen.contains(&format!("{line}*>")), "{screen}");
-        assert!(screen.contains("Variables") && screen.contains("Debug paused | Output"));
+        assert!(screen.contains("[Variables]") && screen.contains("Debug paused"));
     };
     check_stop(&mut e, KeyCode::F(8), 3);
     key(&mut e, KeyCode::F(9)); // Clear the only breakpoint on this module.

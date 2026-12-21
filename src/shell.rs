@@ -4,6 +4,7 @@ use alacritty_terminal::term::cell::Cell;
 use alacritty_terminal::term::{Config, Osc52, TermDamage, TermMode};
 use alacritty_terminal::{Grid, Term};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -20,6 +21,27 @@ use rustix::{fs, process, termios};
 const SCROLLBACK_ROWS: usize = 1000;
 const IO_CHUNK: usize = 8192;
 const IO_CHUNKS_PER_POLL: usize = 8;
+
+fn clipboard_text(text: &str, bracketed: bool) -> Cow<'_, str> {
+    // A desktop copy can contain terminal commands, including a paste end marker.
+    let mut text = if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        Cow::Owned(crate::clipboard::source_text(text, 0..text.len()))
+    } else {
+        Cow::Borrowed(text)
+    };
+    // Ctrl+C without a selection copies a whole line, including its terminator.
+    // Don't submit it as a command in shells that interpret newlines as Enter.
+    if !bracketed {
+        match &mut text {
+            Cow::Borrowed(s) => *s = s.trim_end_matches(['\r', '\n']),
+            Cow::Owned(s) => s.truncate(s.trim_end_matches(['\r', '\n']).len()),
+        }
+    }
+    text
+}
 
 // Pane heights include the title. Keep a shell output row and enough space
 // above it for source, debugger title and output whenever the window permits.
@@ -296,6 +318,13 @@ impl Shell {
         }
     }
 
+    pub fn paste_clipboard(&mut self, text: &str) {
+        let text = clipboard_text(text, self.term.mode().contains(TermMode::BRACKETED_PASTE));
+        if !text.is_empty() {
+            self.paste(&text);
+        }
+    }
+
     pub fn paste(&mut self, text: &str) {
         self.term.scroll_display(Scroll::Bottom);
         let bracketed = self.term.mode().contains(TermMode::BRACKETED_PASTE);
@@ -467,6 +496,21 @@ fn key_sequence(key: KeyEvent, application_cursor: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_paste_does_not_submit_a_copied_line_to_an_unbracketed_shell() {
+        assert_eq!(clipboard_text("echo 한글\r\n", false), "echo 한글");
+        assert_eq!(clipboard_text("a\nb\n", false), "a\nb");
+        assert_eq!(clipboard_text("a\nb\n", true), "a\nb\n");
+        assert!(clipboard_text("", true).is_empty());
+    }
+
+    #[test]
+    fn clipboard_paste_strips_terminal_commands_including_the_paste_end_marker() {
+        let text = "\x1b[31m한글\x1b[0m\tA\x1b[201~B\x03\r\n";
+        assert_eq!(clipboard_text(text, true), "한글\tAB\r\n");
+        assert_eq!(clipboard_text(text, false), "한글\tAB");
+    }
 
     #[test]
     fn shell_height_clamps_the_divider_even_in_tiny_windows() {

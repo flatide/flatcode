@@ -185,6 +185,28 @@ impl Clipboard {
             Self::Lines { text, separator } => Cow::Owned(format!("{text}{separator}")),
         }
     }
+
+    // Only fall back to the register when there is no desktop clipboard.
+    // An empty clipboard or a timeout must not paste a stale copy into the shell.
+    fn for_paste(&self, system: io::Result<String>) -> (Cow<'_, str>, &'static str) {
+        match system {
+            Ok(text) if text.is_empty() => ("".into(), "System clipboard contains no text"),
+            Ok(text) => (text.into(), ""),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => {
+                let text = self.plain_text();
+                let message = if text.is_empty() {
+                    "System clipboard unavailable. Use terminal Paste"
+                } else {
+                    "Pasted Flatcode copy (system clipboard unavailable)"
+                };
+                (text, message)
+            }
+            Err(_) => (
+                "".into(),
+                "Could not read system clipboard. Use terminal Paste",
+            ),
+        }
+    }
 }
 
 pub struct Document {
@@ -211,9 +233,10 @@ pub struct Document {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ResizablePane {
+pub enum BottomTab {
     Output,
     Terminal,
+    Variables,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,8 +272,8 @@ pub struct Editor {
     clipboard_pending: bool,
     size: (u16, u16),
     file_dividers: HashMap<(usize, usize), (usize, usize)>,
-    preferred_shell_rows: Option<usize>,
-    preferred_output_rows: Option<usize>,
+    preferred_bottom_rows: Option<usize>,
+    pub(crate) variables_right: bool,
     pub(crate) preferred_variables_cols: Option<usize>,
 }
 
@@ -782,6 +805,7 @@ impl Editor {
             self.runtime.as_deref(),
         ) {
             Ok(run) => {
+                self.hide_shell();
                 self.execution = Some(Box::new(run));
                 self.execution_revision = self.buffer.revision;
             }
@@ -824,7 +848,8 @@ impl Editor {
         if self.focused_execution().is_some() {
             self.message.clear();
             if matches!(key.code, KeyCode::Char('[' | ']')) && key.modifiers.is_empty() {
-                let rows = self.pane_height(ResizablePane::Output, self.size.1);
+                self.select_bottom(BottomTab::Output);
+                let rows = self.pane_height(self.size.1);
                 let delta = if key.code == KeyCode::Char('[') {
                     -1
                 } else {
@@ -843,8 +868,11 @@ impl Editor {
             match (key.modifiers, key.code) {
                 (KeyModifiers::ALT, KeyCode::Char('o')) => {
                     if key.kind == KeyEventKind::Press {
-                        let focus = !run.focused;
-                        self.focus_output(focus);
+                        if self.visible_shell().is_some() || self.focused_execution().is_none() {
+                            self.select_bottom(BottomTab::Output);
+                        } else {
+                            self.focus_output(false);
+                        }
                     }
                     return true;
                 }
@@ -871,34 +899,44 @@ impl Editor {
                     self.message = run.images.open(path, key.code == KeyCode::Char('m'));
                 }
             }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => run.stop(),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                run.stop();
+                self.hide_shell();
+            }
             KeyCode::Char(_) if !printable(key) => {}
             KeyCode::Esc if !run.active() => self.focus_output(false),
-            KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => run.stop(),
+            KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => {
+                run.stop();
+                self.hide_shell();
+            }
             KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
                 self.launch(Kind::Run, Options::default())
             }
             KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
                 self.launch(Kind::Debug, Options::default())
             }
-            KeyCode::F(8) | KeyCode::Char('c') => run.resume(DebugCommand::Continue),
+            KeyCode::F(8) | KeyCode::Char('c') => self.resume_debugger(DebugCommand::Continue),
             KeyCode::Char('e') if run.can_evaluate() => {
                 if !run.active() {
                     run.show_variables();
                 }
+                self.hide_shell();
                 self.prompt_evaluate();
             }
-            KeyCode::F(10) | KeyCode::Char('n') => run.resume(DebugCommand::StepOver),
+            KeyCode::F(10) | KeyCode::Char('n') => self.resume_debugger(DebugCommand::StepOver),
             KeyCode::F(11) if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                run.resume(DebugCommand::StepOut)
+                self.resume_debugger(DebugCommand::StepOut)
             }
-            KeyCode::Char('o') => run.resume(DebugCommand::StepOut),
-            KeyCode::F(11) | KeyCode::Char('s') => run.resume(DebugCommand::StepInto),
+            KeyCode::Char('o') => self.resume_debugger(DebugCommand::StepOut),
+            KeyCode::F(11) | KeyCode::Char('s') => self.resume_debugger(DebugCommand::StepInto),
             KeyCode::F(9) | KeyCode::Char('b') => self.breakpoint(),
-            KeyCode::Tab | KeyCode::BackTab if run.can_evaluate() => match run.pane {
-                DebugPane::Variables => run.pane = DebugPane::Output,
-                DebugPane::Output => run.show_variables(),
-            },
+            KeyCode::Tab | KeyCode::BackTab if run.has_variables_pane() => {
+                let target = match run.pane {
+                    DebugPane::Variables => BottomTab::Output,
+                    DebugPane::Output => BottomTab::Variables,
+                };
+                self.select_bottom(target);
+            }
             KeyCode::Up | KeyCode::Char('k') => self.buffer.vertical(-1, false),
             KeyCode::Down | KeyCode::Char('j') => self.buffer.vertical(1, false),
             KeyCode::PageUp => run.scroll_rows(run.pane, -(page as isize), page),
@@ -912,6 +950,16 @@ impl Editor {
             _ => {}
         }
         true
+    }
+
+    fn resume_debugger(&mut self, command: DebugCommand) {
+        if let Some(run) = self
+            .current_execution_mut()
+            .filter(|r| matches!(r.state, State::Paused(_)))
+        {
+            run.resume(command);
+            self.hide_shell();
+        }
     }
 
     pub fn new(file: ScriptFile, mode: Mode) -> Self {
@@ -933,8 +981,8 @@ impl Editor {
             clipboard_pending: false,
             size: (80, 24),
             file_dividers: HashMap::new(),
-            preferred_shell_rows: None,
-            preferred_output_rows: None,
+            preferred_bottom_rows: None,
+            variables_right: false,
             preferred_variables_cols: None,
         }
     }
@@ -1050,29 +1098,32 @@ impl Editor {
                             return Repaint::All;
                         }
                     }
-                    (mods, KeyCode::Up | KeyCode::Down) if mods.contains(KeyModifiers::ALT) => {
-                        let pane = if mods == KeyModifiers::ALT && self.visible_shell().is_some() {
-                            Some(ResizablePane::Terminal)
-                        } else if (mods == KeyModifiers::ALT
+                    (mods, KeyCode::Up | KeyCode::Down)
+                        if (mods == KeyModifiers::ALT
                             || mods == (KeyModifiers::ALT | KeyModifiers::SHIFT))
-                            && self.visible_execution().is_some()
-                        {
-                            Some(ResizablePane::Output)
-                        } else {
-                            None
-                        };
-                        if let Some(pane) = pane {
-                            let rows = self.pane_height(pane, self.size.1);
-                            let delta = if k.code == KeyCode::Up { 1 } else { -1 };
-                            self.set_pane_height(pane, rows.saturating_add_signed(delta));
-                            return Repaint::All;
-                        }
+                            && (self.visible_shell().is_some()
+                                || self.visible_execution().is_some()) =>
+                    {
+                        let rows = self.pane_height(self.size.1);
+                        let delta = if k.code == KeyCode::Up { 1 } else { -1 };
+                        self.set_pane_height(rows.saturating_add_signed(delta));
+                        return Repaint::All;
                     }
                     _ => {}
                 }
             }
         }
+        let paste_shortcut = matches!(event, Event::Key(k)
+            if k.kind != KeyEventKind::Release
+                && k.modifiers == KeyModifiers::CONTROL
+                && k.code == KeyCode::Char('v'));
         if let Some(shell) = self.shell.as_mut().filter(|s| s.pane == ShellPane::Focused) {
+            if paste_shortcut {
+                let (text, message) = self.clipboard.for_paste(read_clipboard());
+                shell.paste_clipboard(&text);
+                self.message = message.into();
+                return Repaint::Shell;
+            }
             let before = shell.screen().display_offset();
             match event {
                 Event::Key(k) if k.kind != KeyEventKind::Release => shell.key(k),
@@ -1093,13 +1144,11 @@ impl Editor {
         }
         let cursor = self.buffer.cursor();
         match event {
-            Event::Key(k)
-                if k.kind != KeyEventKind::Release
-                    && k.modifiers == KeyModifiers::CONTROL
-                    && k.code == KeyCode::Char('v')
-                    && self.accepts_paste() =>
-            {
-                self.paste_system(read_clipboard());
+            Event::Key(_) if paste_shortcut && self.accepts_paste() => {
+                let (text, message) = self.clipboard.for_paste(read_clipboard());
+                let doc = &mut self.tabs[self.active];
+                doc.paste_text(&text, true);
+                doc.message = message.into();
             }
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k, page),
             Event::Paste(text) if self.accepts_paste() => self.paste_text(&text, false),
@@ -1145,6 +1194,33 @@ impl Editor {
         if shell.pane != ShellPane::Hidden && shell.pane != target {
             shell.pane = target;
             self.reset_pending_input();
+        }
+    }
+
+    fn hide_shell(&mut self) {
+        if let Some(shell) = &mut self.shell {
+            shell.pane = ShellPane::Hidden;
+        }
+    }
+
+    pub fn select_bottom(&mut self, tab: BottomTab) {
+        if tab == BottomTab::Terminal {
+            if self.visible_shell().is_some() {
+                self.focus_shell(true);
+            } else {
+                self.toggle_shell();
+            }
+            return;
+        }
+        self.hide_shell();
+        self.focus_output(true);
+        self.message.clear();
+        if let Some(run) = self.current_execution_mut() {
+            if tab == BottomTab::Variables {
+                run.show_variables();
+            } else {
+                run.pane = DebugPane::Output;
+            }
         }
     }
 
@@ -1271,9 +1347,12 @@ impl Editor {
 
     pub fn variables_width(&self, width: usize) -> usize {
         if width < 3
+            || !self.variables_right
             || !self.visible_execution().is_some_and(|run| {
                 (run.kind == Kind::Debug && run.active())
-                    || (run.focused && run.can_evaluate() && run.pane == DebugPane::Variables)
+                    || (run.focused
+                        && run.can_evaluate()
+                        && (run.pane == DebugPane::Variables || run.inspector().is_some()))
             })
         {
             return 0;
@@ -1294,58 +1373,42 @@ impl Editor {
         }
     }
 
-    fn fitted_height(
-        &self,
-        pane: ResizablePane,
-        window_height: u16,
-        preferred: Option<usize>,
-    ) -> usize {
+    fn fitted_height(&self, window_height: u16, preferred: Option<usize>) -> usize {
         let body = self.body_rows(window_height).len();
-        match pane {
-            ResizablePane::Terminal => shell::pane_height(body, preferred),
-            ResizablePane::Output => {
-                let shell = self
-                    .visible_shell()
-                    .map_or(0, |_| shell::pane_height(body, self.preferred_shell_rows));
-                crate::execution::pane_height(body - shell, preferred)
-            }
+        // Keep the same divider and PTY size when switching tabs.
+        if self.visible_execution().is_some() {
+            crate::execution::pane_height(body, preferred)
+        } else {
+            shell::pane_height(body, preferred)
         }
     }
 
-    pub fn pane_height(&self, pane: ResizablePane, window_height: u16) -> usize {
-        self.fitted_height(pane, window_height, self.pane_preference(pane))
+    pub fn pane_height(&self, window_height: u16) -> usize {
+        self.fitted_height(window_height, self.preferred_bottom_rows)
     }
 
-    pub fn pane_preference(&self, pane: ResizablePane) -> Option<usize> {
-        match pane {
-            ResizablePane::Output => self.preferred_output_rows,
-            ResizablePane::Terminal => self.preferred_shell_rows,
+    pub fn pane_preference(&self) -> Option<usize> {
+        self.preferred_bottom_rows
+    }
+
+    pub fn set_pane_height(&mut self, requested: usize) {
+        let rows = self.fitted_height(self.size.1, Some(requested));
+        if rows != self.pane_height(self.size.1) {
+            self.set_pane_preference(Some(rows));
         }
     }
 
-    pub fn set_pane_height(&mut self, pane: ResizablePane, requested: usize) {
-        let rows = self.fitted_height(pane, self.size.1, Some(requested));
-        if rows != self.pane_height(pane, self.size.1) {
-            self.set_pane_preference(pane, Some(rows));
-        }
-    }
-
-    pub fn set_pane_preference(&mut self, pane: ResizablePane, preferred: Option<usize>) {
-        match pane {
-            ResizablePane::Output => self.preferred_output_rows = preferred,
-            ResizablePane::Terminal if self.preferred_shell_rows != preferred => {
-                self.preferred_shell_rows = preferred;
-                self.resize(self.size);
-            }
-            ResizablePane::Terminal => {}
+    pub fn set_pane_preference(&mut self, preferred: Option<usize>) {
+        if self.preferred_bottom_rows != preferred {
+            self.preferred_bottom_rows = preferred;
+            self.resize(self.size);
         }
     }
 
     fn shell_content_size(&self) -> (u16, u16) {
         (
             self.size.0,
-            self.pane_height(ResizablePane::Terminal, self.size.1)
-                .saturating_sub(1) as u16,
+            self.pane_height(self.size.1).saturating_sub(1) as u16,
         )
     }
 
@@ -1536,6 +1599,7 @@ impl Editor {
         let mut redraw = false;
         let mut stops = Vec::new();
         let owner = self.execution_tab();
+        let terminal_visible = self.visible_shell().is_some();
         for (index, doc) in self.tabs.iter_mut().enumerate() {
             redraw |= doc.poll_check() && index == self.active;
             doc.services.connect(
@@ -1550,6 +1614,7 @@ impl Editor {
             };
             let was_positioned = run.location().is_some();
             let was_active = run.active();
+            let was_running = matches!(run.state, State::Running);
             if run.poll() {
                 if !was_positioned {
                     if let Some(at) = run.entry_location() {
@@ -1562,7 +1627,13 @@ impl Editor {
                 {
                     stops.push(index);
                 }
-                redraw |= (index == owner || self.file_panes) && self.diff.is_none();
+                // Keep collecting a hidden log without repainting the terminal
+                // for every line. Stops and state changes still update the UI.
+                let hidden_log = was_running
+                    && matches!(run.state, State::Running)
+                    && (terminal_visible
+                        || (run.pane == DebugPane::Variables && !self.variables_right));
+                redraw |= !hidden_log && (index == owner || self.file_panes) && self.diff.is_none();
             }
             if let Some(message) = run.images.poll_error() {
                 doc.message = message;
@@ -1591,6 +1662,7 @@ impl Editor {
             PromptKind::Evaluate(_) => {
                 if let Some(run) = self.current_execution_mut() {
                     if run.evaluate(&input.value) {
+                        run.pane = DebugPane::Output;
                         self.prompt_evaluate();
                     } else {
                         self.panel = Panel::Prompt(kind, input);
@@ -1838,32 +1910,6 @@ impl Editor {
             b.replace(range, &value, end);
             if vi_text {
                 b.go(b.previous(b.cursor()), false);
-            }
-        }
-    }
-
-    fn paste_system(&mut self, result: io::Result<String>) {
-        let doc = &mut self.tabs[self.active];
-        match result {
-            Ok(text) => {
-                doc.paste_text(&text, true);
-                if text.is_empty() {
-                    doc.message = "System clipboard contains no text".into();
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => {
-                let text = self.clipboard.plain_text();
-                doc.paste_text(&text, true);
-                doc.message = if text.is_empty() {
-                    "System clipboard unavailable. Use terminal Paste"
-                } else {
-                    "Pasted Flatcode copy (system clipboard unavailable)"
-                }
-                .into();
-            }
-            Err(_) => {
-                doc.paste_text("", true);
-                doc.message = "Could not read system clipboard. Use terminal Paste".into();
             }
         }
     }

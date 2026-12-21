@@ -318,7 +318,9 @@ impl Document {
         if self.syntax.is_none() != (self.language() == Language::Plain) {
             self.configure_language();
         } else if let Some(syntax) = &mut self.syntax {
-            syntax.refresh(self.buffer.text());
+            // The client still holds the text for the previous token ranges.
+            let previous = self.services.lsp.as_ref().map(lsp::Lsp::source);
+            syntax.refresh(self.buffer.text(), previous);
         }
         self.found = None;
         self.services.cancel_format();
@@ -455,7 +457,7 @@ impl Document {
                 self.services.diagnostic = message.map(|m| format!("LSP: {m}"));
                 if self.services.propertee {
                     if let Some(syntax) = &mut self.syntax {
-                        syntax.refresh(self.buffer.text());
+                        syntax.refresh(self.buffer.text(), None);
                     }
                 }
                 if let Some(request) = self.services.completing.take() {

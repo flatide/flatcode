@@ -135,10 +135,15 @@ impl Editor {
             u8::from(self.file_panes),
             u8::from(self.show_line_numbers),
             u8::from(self.wrap_source),
-            self.preferred_shell_rows.unwrap_or_default(),
-            self.preferred_output_rows.unwrap_or_default(),
+            // Older versions store separate heights for the terminal and output.
+            self.preferred_bottom_rows.unwrap_or_default(),
+            self.preferred_bottom_rows.unwrap_or_default(),
             self.preferred_variables_cols.unwrap_or_default()
         )?;
+
+        if self.variables_right {
+            file.write_all(b"@variables-right\0")?;
+        }
 
         // A narrow window can show only a subset of the files. Each visible
         // pane count has its own ordered set of divider fractions.
@@ -236,10 +241,10 @@ impl Editor {
                         editor.show_line_numbers = numbers != 0;
                         editor.wrap_source = wrap == 1;
                         let size = |n| (1..=usize::from(u16::MAX)).contains(&n).then_some(n);
-                        editor.preferred_shell_rows = size(shell);
-                        editor.preferred_output_rows = size(output);
+                        editor.preferred_bottom_rows = size(output).or_else(|| size(shell));
                         editor.preferred_variables_cols = size(variables);
                     }
+                    ("@variables-right", []) => editor.variables_right = true,
                     ("@dividers", ratios) => editor.restore_dividers(ratios),
                     ("@first", []) => editor.first_file_pane = current.unwrap_or_default(),
                     ("@diff", &[cursor, top, column]) => {

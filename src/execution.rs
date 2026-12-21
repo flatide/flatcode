@@ -647,6 +647,10 @@ impl Execution {
             || (matches!(self.state, State::Finished) && self.worker.is_some())
     }
 
+    pub fn has_variables_pane(&self) -> bool {
+        self.kind == Kind::Debug && self.active() || self.can_evaluate()
+    }
+
     pub fn needs_poll(&self) -> bool {
         self.active() || self.evaluating || self.inspecting
     }

@@ -75,10 +75,12 @@ def session(binary, root, *options):
             finally:
                 gate.touch()
             if kind == "Debug":
-                t.expect("Debug paused | Output")
+                assert b"[Variables]" in t.expect("Debug paused")
+                t.send("\t")  # return to the output and its pinned progress rows
+                t.expect("[Output]")
                 check_final(t.expect("c Continue"))
                 t.send("c")
-            t.expect(kind + " finished | Output")
+            assert b"[Output]" in t.expect(kind + " finished")
             output = t.expect("Esc Edit")
             check_final(output)
 
@@ -90,7 +92,7 @@ def session(binary, root, *options):
             t.expect_clipboard("plain-line")
             t.expect("Output selection copied")
             t.send("\x1b[18~")
-            t.expect("Run finished | Output")
+            assert b"[Output]" in t.expect("Run finished")
             output = t.expect("Esc Edit")
             assert b"clean-rerun" in output and b"Progress" not in output, output
             assert b"-copied" not in output and b"bulk-done" not in output, output
@@ -107,7 +109,7 @@ def scroll_workers(binary, root):
         t.send("\x1b[18~")
 
         def window(start):
-            t.expect(f"Run finished | Output | Threads {start}-{start + 3}/7")
+            assert b"[Output]" in t.expect(f"Run finished | Threads {start}-{start + 3}/7")
             output = t.expect("Esc Edit")
             assert b"Progress  main  100" in output and b"plain-line" in output, output
             rows = re.findall(rb"T\d+  w\d  \d  \[ended\]", output)
@@ -117,7 +119,14 @@ def scroll_workers(binary, root):
         # A 24-row screen has room for main and four workers above the log.
         first = window(1)
         t.send("]")
-        assert window(2)[:3] == first[1:]
+        second = window(2)
+        assert second[:3] == first[1:]
+        t.send("\t")
+        t.expect("[Variables]")
+        frame = t.expect("Globals (") + t.expect("Esc Edit")
+        assert b"Progress  main" not in frame and b"plain-line" not in frame
+        t.send("\t")
+        assert window(2) == second  # hiding Output preserves its worker scroll position
         t.wheel("up", 8, 14)
         assert window(1) == first
         t.send("\x11")

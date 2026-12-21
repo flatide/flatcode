@@ -114,7 +114,59 @@ def action_session(binary, root):
     assert path.read_text() == "PROGRESS(1  +  2)"
 
 
+def color_server():
+    init = receive("initialize")
+    legend = dict(tokenTypes=["namespace", "function", "parameter"], tokenModifiers=[])
+    send(id=init["id"], result=dict(capabilities=dict(
+        semanticTokensProvider=dict(full=True, legend=legend))))
+    receive("initialized")
+    receive("textDocument/didOpen")
+    method = "textDocument/semanticTokens/full"
+    namespaces = [1, 7, 4, 0, 0,   # util
+                  0, 8, 1, 0, 0,   # m after as
+                  1, 0, 1, 0, 0]   # m before ::
+    send(id=receive(method)["id"], result=dict(data=namespaces + [0, 3, 4, 1, 0]))
+    receive("textDocument/didChange")
+    request = receive(method)
+    # The test saves only after checking the intermediate frame. No timing race.
+    receive("textDocument/didSave")
+    send(id=request["id"], result=dict(data=namespaces + [0, 3, 4, 2, 0]))
+    receive("textDocument/didChange")
+    send(id=receive(method)["id"], result=None)
+    receive("textDocument/didSave")
+    receive("textDocument/didClose")
+    send(id=receive("shutdown")["id"], result=None)
+    receive("exit")
+
+
+def color_session(binary, root):
+    from terminal import Terminal
+    path = root / "colors.tee"
+    path.write_text("//\nimport util as m\nm::read(1)")
+    command = shlex.join([sys.executable, "-IB", str(Path(__file__).resolve()), "--server", "colors"])
+    with Terminal(binary, root, "--standard", path.name, env={"FLATCODE_PROPERTEE_LSP": command}) as t:
+        t.expect("\x1b[38;5;12mread")
+        t.send("\x1b[F")
+        t.expect("Ln 1  Col 3")
+        t.send("한")  # Shift all semantic spans by three bytes, one UTF-16 unit.
+        frame = t.expect("EDIT [+]").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"\x1b[38;5;5mutil" in frame, frame[:400]
+        assert frame.count(b"\x1b[38;5;5mm") == 2, frame[:400]
+        assert b"\x1b[38;5;12mread" in frame, frame[:400]
+        t.send("\x13")
+        t.expect("\x1b[38;5;6mread")  # A new server classification must still win.
+        t.send("\x7f")
+        t.expect("\x1b[38;5;6mread")
+        t.expect("m::read(")  # A null result removes all semantic colors.
+        t.send("\x13")
+        t.expect("Saved " + path.name)
+        t.send("\x11")
+        t.exited()
+
+
 def server(extension):
+    if extension == "colors":
+        return color_server()
     if extension == "tee":
         return action_server()
     is_bash = extension == "sh"
@@ -175,4 +227,5 @@ if __name__ == "__main__":
             session(binary, Path(directory), "py", "FLATCODE_PYTHON_LSP", "print")
             session(binary, Path(directory), "sh", "FLATCODE_BASH_LSP", "printf")
             action_session(binary, Path(directory))
+            color_session(binary, Path(directory))
         print("Python, Bash and ProperTee LSP terminal sessions passed.")

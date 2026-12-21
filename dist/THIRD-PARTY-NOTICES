@@ -174,11 +174,11 @@ proc-macro2 1.0.107 | MIT OR Apache-2.0
   [31] LICENSE-APACHE
   [30] LICENSE-MIT
 
-propertee-cli 0.11.0 | BSD-3-Clause
+propertee-cli 0.11.1 | BSD-3-Clause
   https://github.com/flatide/propertee2-rust
   [43] LICENSE
 
-propertee-core 0.11.0 | BSD-3-Clause
+propertee-core 0.11.1 | BSD-3-Clause
   https://github.com/flatide/propertee2-rust
   [43] LICENSE
 

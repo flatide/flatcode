@@ -199,6 +199,10 @@ impl Lsp {
         }
     }
 
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
     pub fn change(&mut self, source: &str, revision: u64) {
         if revision != self.revision {
             source.clone_into(&mut self.source);
@@ -508,6 +512,9 @@ impl Lsp {
         }
         if self.tokens.as_ref().is_some_and(|r| r.id == id) {
             self.tokens = None;
+            if matches!(result, Some(Value::Null)) {
+                return Some(Event::Colors(self.revision, Vec::new()));
+            }
             let server = self.server.borrow();
             let spans = server
                 .legend

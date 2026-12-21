@@ -124,9 +124,9 @@ impl Highlighting {
         }
     }
 
-    pub fn refresh(&mut self, source: &str) {
+    pub fn refresh(&mut self, source: &str, previous: Option<&str>) {
         match self {
-            Self::ProperTee(syntax) => syntax.refresh(source),
+            Self::ProperTee(syntax) => syntax.refresh(source, previous),
             Self::Bash(tokens) => *tokens = bash::tokens(source),
             Self::Tcsh(tokens) => *tokens = tcsh::tokens(source),
             Self::Python(tokens) => *tokens = python::tokens(source),
@@ -153,6 +153,8 @@ impl Highlighting {
 pub struct Syntax {
     builtins: Vec<String>,
     pub tokens: Vec<Token>,
+    // Only tokens whose server color differs from the local lexer need restoring.
+    local_colors: Vec<(usize, Color)>,
 }
 
 pub struct Completion {
@@ -169,8 +171,9 @@ impl Syntax {
         let mut syntax = Self {
             builtins,
             tokens: Vec::new(),
+            local_colors: Vec::new(),
         };
-        syntax.refresh(source);
+        syntax.refresh(source, None);
         syntax
     }
 
@@ -180,7 +183,7 @@ impl Syntax {
             .is_ok()
     }
 
-    pub fn refresh(&mut self, source: &str) {
+    fn refresh(&mut self, source: &str, previous: Option<&str>) {
         let mut pieces: Vec<_> = pieces(source).collect();
         // The runtime reads an unfinished block comment as adjacent '/' and '*' tokens.
         // During editing it should already have comment color and suppress completions.
@@ -193,7 +196,7 @@ impl Syntax {
             pieces[i].kind = PieceKind::BlockComment;
             pieces[i].end = source.len();
         }
-        self.tokens = pieces
+        let mut tokens: Vec<_> = pieces
             .into_iter()
             .map(|piece| {
                 let text = piece.text(source);
@@ -213,6 +216,12 @@ impl Syntax {
                 Token { piece, color }
             })
             .collect();
+        if let Some(old) = previous.filter(|_| !self.local_colors.is_empty()) {
+            lsp::semantic::carry(self, old, &mut tokens, source);
+        } else {
+            self.local_colors.clear();
+        }
+        self.tokens = tokens;
     }
 
     fn code_tokens(&self, range: Range<usize>) -> impl DoubleEndedIterator<Item = Piece> + '_ {

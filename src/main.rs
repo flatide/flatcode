@@ -64,9 +64,10 @@ While paused or after a successful ProperTee run, e opens Evaluate    Enter subm
 After a run, Esc edits with Output visible    Alt+O switches focus    F12 closes Output
 Ctrl+F7 run / Ctrl+F8 debug with options and arguments   Up/Down recall history
 Tab selects --show-shell, --result-only and -p JSON   Space toggles a checkbox
-Ctrl+T open / hide terminal    Ctrl+G switch input between editor and terminal
-Drag the Output or Terminal title to resize    Drag output text to copy
-Alt+Up/Down resize Terminal (or Output alone)    Alt+Shift+Up/Down resize Output
+Click Output, Terminal or Variables to switch bottom tabs    Ctrl+T toggle terminal
+Ctrl+G switch input between editor and terminal    Tab switch Output / Variables
+Double-click the Variables tab or title to move it between the bottom and right
+Drag the tab bar or press Alt+Up/Down to resize the bottom pane    Drag text to copy
 Drag a vertical divider to resize split files, views or Variables (Alt+Shift+Left/Right)
 Mouse wheel scrolls the pane under the pointer
 In Output, double-click a path to open text in Flatcode or an image in flateyes
@@ -75,7 +76,7 @@ In the editor, click to move the caret, drag or Shift+click to select, and press
 Double-click to select a word made of letters, digits and underscores
 ProperTee: Alt+G go to definition    Alt+H or hover over a name for help    Esc dismiss
 Ctrl+click or Alt+click (Option on Mac) to go to a definition or open an Output path
-Ctrl+V paste from the system clipboard    Vi p/P paste from the editor register
+Ctrl+V paste in the editor or terminal    Vi p/P paste from the editor register
 Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab, Ctrl+click or Alt+click marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit

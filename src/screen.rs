@@ -1,7 +1,7 @@
 use crate::buffer::{cell_width, display_width, Side};
 use crate::editor::{
-    ArgumentField, ArgumentRow, BrowserPurpose, Editor, FileBrowser, Input, Mode, Panel,
-    PromptKind, Repaint, ResizablePane,
+    ArgumentField, ArgumentRow, BottomTab, BrowserPurpose, Editor, FileBrowser, Input, Mode, Panel,
+    PromptKind, Repaint,
 };
 use crate::execution::{DebugPane, Execution, Kind, State};
 use crate::language::{matching_bracket, Completion, Language, Signature};
@@ -27,10 +27,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vte::ansi::Color as AnsiColor;
 
+mod bottom;
 mod diff;
 mod file_menu;
 mod output;
 mod source;
+use bottom::BottomBar;
 use output::DebugSelection;
 use source::{SourceLayout, SourcePane};
 
@@ -49,7 +51,9 @@ const HELP: &[&str] = &[
     "Ctrl+P Split files   Ctrl+\\ Split current   Ctrl+L Next pane   Ctrl+D Diff",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
-    "Wheel Scroll   Drag terminal text to copy   Drag a pane title to resize",
+    "Terminal   Drag to copy   Ctrl+V Paste   Ctrl+C Interrupt   Wheel Scroll",
+    "Click Output / Terminal / Variables   Drag tab bar or Alt+Up/Down to resize",
+    "Double-click the Variables tab or title to move it between bottom and right",
     "Output   Click error to jump   Double-click path to open   Drag to copy",
     "Progress   Main stays pinned   Wheel or [ / ] scroll through worker threads",
     "Selected image path   Enter Open   m New window",
@@ -57,13 +61,13 @@ const HELP: &[&str] = &[
     "Drag vertical divider to resize panes   Alt+Shift+Left/Right Move divider",
     "F11/s Step into calls and imports   F10/n Step over   Shift+F11/o Step out",
     "Paused or after ProperTee finishes   e Evaluate   Enter Submit   Esc Back",
-    "Tab Switch scroll focus   Drag Variables to copy",
+    "Tab Switch Output / Variables   Drag Variables to copy",
     "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
     "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
     "ProperTee .tee   Automatic diagnostics and highlighting with propertee2 --lsp",
     "ProperTee   Alt+G Definition   Alt+H or hover over a name for help   Esc Dismiss",
     "Ctrl+click / Alt+click (Option on Mac)   Go to definition or open Output path",
-    "(  Show parameters   Esc  Hide hint   Alt+Shift+Up/Down  Resize Output",
+    "(  Show parameters   Esc  Hide hint   Alt+Shift+Up/Down  Resize bottom pane",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
     "Editor   Click to move   Drag to select   Shift+click / Shift+movement to extend",
     "Double-click selects a word (letters, digits, _)   Ctrl+C copies the selection",
@@ -111,6 +115,8 @@ type CellPosition = (u16, u16);
 enum ClickTarget {
     Source { tab: usize, offset: usize },
     Output(PathBuf),
+    VariablesTab,
+    VariablesTitle,
 }
 
 #[derive(Default)]
@@ -214,7 +220,8 @@ enum MouseDrag {
         previous_width: Option<usize>,
     },
     Divider {
-        pane: ResizablePane,
+        tab: BottomTab,
+        dock_right: bool,
         start_row: usize,
         previous_height: Option<usize>,
         moved: bool,
@@ -306,51 +313,59 @@ impl TerminalSelection {
 }
 
 struct PaneLayout {
-    // The source fills the rows above the execution and terminal panes.
     source: SourceLayout,
-    variables: Range<usize>, // columns within the source rows, excluding the divider
-    execution: Range<usize>,
-    output: Range<usize>, // selectable log rows below the title and progress
-    terminal: Range<usize>,
+    variables: Range<usize>, // right-hand columns, excluding the divider
+    bottom: Range<usize>,    // one shared title and body
+    bar: Option<BottomBar>,
+    output: Range<usize>, // log rows below the title and progress
 }
 
 impl PaneLayout {
+    fn tab(&self) -> Option<BottomTab> {
+        self.bar.as_ref().map(|bar| bar.active)
+    }
+
     fn debug_text_area(&self, pane: DebugPane, width: u16) -> (Range<usize>, Range<usize>) {
+        let columns = 0..usize::from(width);
         match pane {
-            DebugPane::Variables => (
+            DebugPane::Variables if !self.variables.is_empty() => (
                 self.source.rows.start + 1..self.source.rows.end,
                 self.variables.clone(),
             ),
-            DebugPane::Output => (self.output.clone(), 0..usize::from(width)),
+            DebugPane::Variables if self.tab() == Some(BottomTab::Variables) => {
+                (self.bottom.start + 1..self.bottom.end, columns)
+            }
+            DebugPane::Variables => (0..0, 0..0),
+            DebugPane::Output => (self.output.clone(), columns),
         }
     }
 
     fn new(e: &mut Editor, (width, height): (u16, u16)) -> Self {
+        let width = usize::from(width);
         let body = e.body_rows(height);
-        let terminal_rows = e
-            .visible_shell()
-            .map_or(0, |_| e.pane_height(ResizablePane::Terminal, height));
-        let terminal_start = body.end - terminal_rows;
-        let execution_rows = if e.visible_execution().is_some() {
-            e.pane_height(ResizablePane::Output, height)
+        let bar = BottomBar::new(e, width);
+        let rows = if bar.is_some() {
+            e.pane_height(height)
         } else {
             0
         };
-        let execution_start = terminal_start - execution_rows;
-        let progress = e
-            .visible_execution()
-            .map_or(0, |run| run.progress_height(execution_rows));
-        let output_start = (execution_start + 1 + progress).min(terminal_start);
-        let width = usize::from(width);
-        let variables_width = e.variables_width(width);
-        let variables = width - variables_width..width;
+        let bottom = body.end - rows..body.end;
+        let output = if bar.as_ref().is_some_and(|b| b.active == BottomTab::Output) {
+            let progress = e
+                .visible_execution()
+                .map_or(0, |run| run.progress_height(rows));
+            (bottom.start + 1 + progress).min(bottom.end)..bottom.end
+        } else {
+            0..0
+        };
+        let variables = width - e.variables_width(width)..width;
         let source_width = variables.start - usize::from(!variables.is_empty());
         Self {
-            source: SourceLayout::new(e, source_width, body.start..execution_start),
+            source: SourceLayout::new(e, source_width, body.start..bottom.start),
             variables,
-            execution: execution_start..terminal_start,
-            output: output_start..terminal_start,
-            terminal: terminal_start..body.end,
+            bottom,
+            bar,
+            output,
         }
     }
 }
@@ -745,7 +760,7 @@ fn shell_style(cell: &Cell, colors: bool) -> ContentStyle {
 
 fn shell_hint(message: &str) -> &str {
     if message.is_empty() {
-        "Ctrl+T Hide terminal   Drag to copy   Wheel / Shift+PgUp/PgDn Scroll   exit Close shell"
+        "Ctrl+T Hide terminal  Drag to copy  Ctrl+V Paste  Wheel/Shift+PgUp/PgDn Scroll  exit Close shell"
     } else {
         message
     }
@@ -767,43 +782,16 @@ fn draw_shell(
     rows: &Range<usize>,
     width: usize,
     colors: bool,
-    focused: bool,
 ) -> io::Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    draw_shell_header(out, rows.start, width, screen.display_offset(), focused)?;
     for (row, y) in (rows.start + 1..rows.end)
         .enumerate()
         .take(screen.screen_lines())
     {
         draw_shell_row(out, screen, row, y, width, colors, selected.as_ref())?;
     }
-    Ok(())
-}
-
-fn draw_shell_header(
-    out: &mut impl Write,
-    y: usize,
-    width: usize,
-    offset: usize,
-    focused: bool,
-) -> io::Result<()> {
-    clear_row(out, y)?;
-    queue!(out, SetAttribute(Attribute::Reverse))?;
-    let mut header = if offset == 0 {
-        "Terminal".to_owned()
-    } else {
-        format!("Terminal  ({} rows back)", offset)
-    };
-    header.push_str(if focused {
-        "  |  Shell focused   Ctrl+G to editor"
-    } else {
-        "  |  Editor focused   Ctrl+G to shell"
-    });
-    header.push_str("   Drag title or Alt+Up/Down to resize");
-    let used = text(out, &header, 0, width)?;
-    write!(out, "{:pad$}", "", pad = width - used)?;
     Ok(())
 }
 
@@ -853,37 +841,56 @@ fn draw_variables(
     run: &Execution,
     panes: &PaneLayout,
     shell_focused: bool,
+    width: u16,
     selection: Option<&DebugSelection>,
 ) -> io::Result<()> {
-    let cols = &panes.variables;
-    let rows = &panes.source.rows;
-    let first = run.first_row(DebugPane::Variables, rows.len().saturating_sub(1));
-    for (i, y) in rows.clone().enumerate() {
+    let (rows, cols) = panes.debug_text_area(DebugPane::Variables, width);
+    let right = !panes.variables.is_empty();
+    if right && !panes.source.rows.is_empty() {
         queue!(
             out,
             SetAttribute(Attribute::Reset),
-            MoveTo((cols.start - 1) as u16, y as u16),
-            Print("│")
+            MoveTo((cols.start - 1) as u16, panes.source.rows.start as u16),
+            Print("│"),
+            SetAttribute(Attribute::Reverse)
         )?;
-        if i == 0 {
-            queue!(out, SetAttribute(Attribute::Reverse))?;
-            let title = if run.pane == DebugPane::Variables && !shell_focused {
-                "Variables [focus]"
-            } else {
-                "Variables"
-            };
-            let used = text(out, title, 0, cols.len())?;
-            write!(out, "{:pad$}", "", pad = cols.len() - used)?;
-        } else if let Some(selection) = selection {
-            selection.draw_row(out, i - 1)?;
-        } else if let Some(line) = run.variables().get(first + i - 1) {
+        let title = if run.pane == DebugPane::Variables && !shell_focused {
+            "Variables [focus]"
+        } else {
+            "Variables"
+        };
+        let used = text(out, title, 0, cols.len())?;
+        write!(out, "{:pad$}", "", pad = cols.len() - used)?;
+    }
+    let first = run.first_row(DebugPane::Variables, rows.len());
+    for (i, y) in rows.enumerate() {
+        if right {
+            queue!(
+                out,
+                SetAttribute(Attribute::Reset),
+                MoveTo((cols.start - 1) as u16, y as u16),
+                Print("│")
+            )?;
+        } else {
+            clear_row(out, y)?;
+        }
+        if let Some(selection) = selection {
+            selection.draw_row(out, i)?;
+        } else if let Some(line) = run.variables().get(first + i) {
             text(out, line, run.variables_left, cols.len())?;
+        } else if i == 0 && !right && run.inspector().is_none() {
+            let hint = if run.can_evaluate() {
+                "Loading variables..."
+            } else {
+                "Variables available when paused"
+            };
+            text(out, hint, 0, cols.len())?;
         }
     }
     Ok(())
 }
 
-fn draw_execution(
+fn draw_output(
     out: &mut impl Write,
     run: &Execution,
     selection: Option<&DebugSelection>,
@@ -891,56 +898,13 @@ fn draw_execution(
     width: usize,
     colors: bool,
 ) -> io::Result<()> {
-    let pane = &panes.execution;
+    let pane = &panes.bottom;
     if pane.is_empty() {
         return Ok(());
-    }
-    clear_row(out, pane.start)?;
-    queue!(out, SetAttribute(Attribute::Reverse))?;
-    let mut header = format!("{} {} | Output", run.kind.name(), run.state.label());
-    if let State::Paused(p) = &run.state {
-        header.push_str(&format!(
-            " | {} line {}:{} ({})",
-            p.thread,
-            p.at.line,
-            p.at.column + 1,
-            p.reason
-        ));
-        if p.at.source != run.entry {
-            header.push_str(&format!(" | {}", p.at.source));
-        }
     }
     let mut y = pane.start + 1;
     let compact = y == panes.output.start;
     let workers = run.visible_workers(pane.len());
-    if compact {
-        if let Some(main) = &run.progress.main {
-            header.push_str(&format!(" | main  {main}"));
-        } else if let Some(row) = run.progress.workers.first() {
-            header.push_str(&format!(" | T{}  {}  {}", row.id, row.key, row.message));
-        }
-    }
-    if workers.len() < run.progress.workers.len() {
-        if workers.is_empty() {
-            header.push_str(" | Expand Output for threads");
-        } else {
-            header.push_str(&format!(
-                " | Threads {}-{}/{}  [ ] or wheel",
-                workers.start + 1,
-                workers.end,
-                run.progress.workers.len()
-            ));
-        }
-    }
-    if !run.focused {
-        header.push_str("   Alt+O Focus   F12 Close");
-    }
-    if matches!(run.state, State::Failed(_)) {
-        header.push_str("   Click error to jump");
-    }
-    header.push_str("   Drag title to resize   Drag to copy   Double-click path to open");
-    let used = text(out, &header, 0, width)?;
-    write!(out, "{:pad$}", "", pad = width - used)?;
     let mut progress_row = |label: &str, message: &str, ended: bool| -> io::Result<()> {
         clear_row(out, y)?;
         if colors {
@@ -1077,7 +1041,7 @@ impl View {
             }
             MouseDrag::DebugText(s) => Some(panes.debug_text_area(s.pane(), width)),
             MouseDrag::Terminal(_) => Some((
-                panes.terminal.start + 1..panes.terminal.end,
+                panes.bottom.start + 1..panes.bottom.end,
                 0..usize::from(width),
             )),
             _ => None,
@@ -1200,8 +1164,7 @@ impl View {
                 if before == after {
                     return false;
                 }
-                selection.head =
-                    Some(((usize::from(at.0) - panes.terminal.start - 1) as u16, at.1));
+                selection.head = Some(((usize::from(at.0) - panes.bottom.start - 1) as u16, at.1));
                 if let Some(shell) = &mut e.shell {
                     shell.scroll_history(before as isize - after as isize);
                 }
@@ -1429,11 +1392,9 @@ impl View {
                                 e.preferred_variables_cols = previous_width;
                             }
                             MouseDrag::Divider {
-                                pane,
-                                previous_height,
-                                ..
+                                previous_height, ..
                             } => {
-                                e.set_pane_preference(pane, previous_height);
+                                e.set_pane_preference(previous_height);
                             }
                             MouseDrag::Terminal(_) | MouseDrag::DebugText(_) => {}
                         }
@@ -1488,10 +1449,7 @@ impl View {
         let previous = source_view(e);
         let source_was_hidden = matches!(e.panel, Panel::Browser(_) | Panel::Help);
         let page = if let Some(run) = e.focused_execution() {
-            match run.pane {
-                DebugPane::Output => panes.output.len(),
-                DebugPane::Variables => panes.source.rows.len().saturating_sub(1),
-            }
+            panes.debug_text_area(run.pane, size.0).0.len()
         } else {
             panes.source.rows.len()
         };
@@ -1528,7 +1486,7 @@ impl View {
         if width == 0 || !matches!(e.panel, Panel::Editing) {
             return Update::None;
         }
-        let terminal = &panes.terminal;
+        let terminal = &panes.bottom;
         let row = usize::from(mouse.row);
         let pointer = (mouse.row, mouse.column);
         let terminal_cell = (
@@ -1553,21 +1511,29 @@ impl View {
                         return Update::Redraw;
                     }
                     if panes.variables.contains(&usize::from(mouse.column)) {
+                        if row == panes.source.rows.start
+                            && self
+                                .clicks
+                                .is_double_click(mouse, ClickTarget::VariablesTitle)
+                        {
+                            e.variables_right = false;
+                            e.select_bottom(BottomTab::Variables);
+                            return Update::Redraw;
+                        }
                         e.focus_shell(false);
+                        e.focus_output(true);
                         if let Some(run) = e.current_execution_mut() {
-                            if run.can_evaluate() {
-                                run.pane = DebugPane::Variables;
-                                let (body, columns) = panes.debug_text_area(run.pane, width);
-                                self.drag = DebugSelection::begin(
-                                    run,
-                                    run.pane,
-                                    body,
-                                    columns,
-                                    mouse,
-                                    &mut self.clicks,
-                                )
-                                .map(MouseDrag::DebugText);
-                            }
+                            run.show_variables();
+                            let (body, columns) = panes.debug_text_area(run.pane, width);
+                            self.drag = DebugSelection::begin(
+                                run,
+                                run.pane,
+                                body,
+                                columns,
+                                mouse,
+                                &mut self.clicks,
+                            )
+                            .map(MouseDrag::DebugText);
                         }
                         return Update::Redraw;
                     }
@@ -1605,29 +1571,29 @@ impl View {
                     });
                     return Update::Redraw;
                 }
-                let divider = if row == terminal.start {
-                    Some(ResizablePane::Terminal)
-                } else if !panes.execution.is_empty() && row == panes.execution.start {
-                    Some(ResizablePane::Output)
-                } else {
-                    None
+                let Some(bar) = &panes.bar else {
+                    return Update::None;
                 };
-                if let Some(pane) = divider {
+                if row == panes.bottom.start {
+                    let tab = bar.at(usize::from(width), usize::from(mouse.column));
+                    let dock_right = tab == Some(BottomTab::Variables)
+                        && self
+                            .clicks
+                            .is_double_click(mouse, ClickTarget::VariablesTab);
                     self.drag = Some(MouseDrag::Divider {
-                        pane,
+                        tab: tab.unwrap_or(bar.active),
+                        dock_right,
                         start_row: row,
-                        previous_height: e.pane_preference(pane),
+                        previous_height: e.pane_preference(),
                         moved: false,
                     });
                     return Update::Redraw;
                 }
-                if panes.execution.contains(&row) {
-                    e.focus_shell(false);
-                    e.focus_output(true);
+                if bar.active != BottomTab::Terminal {
+                    e.select_bottom(bar.active);
                     let Some(run) = e.current_execution_mut() else {
                         return Update::None;
                     };
-                    run.pane = DebugPane::Output;
                     let (body, columns) = panes.debug_text_area(run.pane, width);
                     let Some(selection) = DebugSelection::begin(
                         run,
@@ -1723,32 +1689,23 @@ impl View {
                         }
                     }
                     MouseDrag::Divider {
-                        pane,
+                        tab,
+                        dock_right,
                         start_row,
                         previous_height,
                         moved,
                     } => {
                         if released && row == *start_row {
-                            e.set_pane_preference(*pane, *previous_height);
+                            e.set_pane_preference(*previous_height);
                             if !*moved && mouse.column < width {
-                                match pane {
-                                    ResizablePane::Terminal => e.focus_shell(true),
-                                    ResizablePane::Output => {
-                                        e.focus_shell(false);
-                                        e.focus_output(true);
-                                        if let Some(run) = e.current_execution_mut() {
-                                            run.pane = DebugPane::Output;
-                                        }
-                                    }
+                                if *dock_right {
+                                    e.variables_right = true;
                                 }
+                                e.select_bottom(*tab);
                             }
                         } else {
                             *moved |= row != *start_row;
-                            let bottom = match pane {
-                                ResizablePane::Output => panes.execution.end,
-                                ResizablePane::Terminal => terminal.end,
-                            };
-                            e.set_pane_height(*pane, bottom.saturating_sub(row));
+                            e.set_pane_height(panes.bottom.end.saturating_sub(row));
                         }
                     }
                     MouseDrag::Terminal(selection) => {
@@ -1795,12 +1752,12 @@ impl View {
     ) -> bool {
         let y = usize::from(mouse.row);
         let eval_scroll = matches!(e.panel, Panel::Prompt(PromptKind::Evaluate(_), _))
-            && (panes.execution.contains(&y)
+            && (panes.bottom.contains(&y)
                 || (panes.source.rows.contains(&y)
                     && panes.variables.contains(&usize::from(mouse.column))));
         if mouse.column >= width
             || y < panes.source.rows.start
-            || y >= panes.terminal.end
+            || y >= panes.bottom.end
             || !(matches!(e.panel, Panel::Editing) || eval_scroll)
         {
             return false;
@@ -1825,9 +1782,9 @@ impl View {
             }
             let view = e.tab_buffer_mut(pane.tab).view_on_mut(pane.side);
             view.viewport.cursor_when_scrolled = Some(view.cursor());
-        } else if y == panes.execution.start || y == panes.terminal.start {
+        } else if y == panes.bottom.start {
             return false; // pane header
-        } else if panes.terminal.contains(&y) {
+        } else if panes.tab() == Some(BottomTab::Terminal) {
             if e.shell_focused() {
                 e.message.clear();
             }
@@ -1837,12 +1794,20 @@ impl View {
             shell.wheel(
                 delta,
                 mouse.column,
-                (y - panes.terminal.start - 1) as u16,
+                (y - panes.bottom.start - 1) as u16,
                 mouse.modifiers,
             );
         } else if let Some(run) = e.current_execution_mut() {
+            if panes.tab() == Some(BottomTab::Variables) {
+                run.scroll_rows(
+                    DebugPane::Variables,
+                    delta,
+                    panes.bottom.len().saturating_sub(1),
+                );
+                return true;
+            }
             if y < panes.output.start {
-                return run.scroll_progress(delta.signum(), panes.execution.len());
+                return run.scroll_progress(delta.signum(), panes.bottom.len());
             }
             run.scroll_rows(DebugPane::Output, delta, panes.output.len());
         }
@@ -1862,24 +1827,30 @@ impl View {
         }
         let width = usize::from(size.0);
         let end = e.body_rows(size.1).end;
-        let height = e.pane_height(ResizablePane::Terminal, size.1);
+        let height = e.pane_height(size.1);
         if width == 0 || height == 0 {
             return Ok(());
         }
         let rows = end - height..end;
         let focused = e.shell_focused();
         let message = e.message.clone();
-        let shell = e.shell.as_mut().expect("visible shell");
         if focused {
             queue!(out, Hide)?;
         } else {
             queue!(out, SavePosition)?;
         }
-        let offset = shell.screen().display_offset();
+        let offset = e
+            .visible_shell()
+            .expect("visible shell")
+            .screen()
+            .display_offset();
         if offset != self.shell_offset {
-            draw_shell_header(out, rows.start, width, offset, focused)?;
+            if let Some(bar) = BottomBar::new(e, width) {
+                bar.draw(out, e, &rows, width)?;
+            }
             self.shell_offset = offset;
         }
+        let shell = e.shell.as_mut().expect("visible shell");
         for row in shell.damaged_rows() {
             let y = rows.start + 1 + row;
             if y < rows.end {
@@ -1924,6 +1895,11 @@ impl View {
             return diff::draw(out, e, comparison, width, height, colors);
         }
         if let Some(run) = e.current_execution_mut() {
+            // A background pause must not replace the log during a drag.
+            if matches!(&self.drag, Some(MouseDrag::DebugText(s)) if s.pane() == DebugPane::Output)
+            {
+                run.pane = DebugPane::Output;
+            }
             run.resize_output(width);
         }
         let total_body = height.saturating_sub(2);
@@ -1950,14 +1926,7 @@ impl View {
                 selection.screen.columns() != s.screen().columns()
                     || selection.screen.screen_lines() != s.screen().screen_lines()
             }),
-            Some(MouseDrag::Divider {
-                pane: ResizablePane::Terminal,
-                ..
-            }) => live_shell.is_none(),
-            Some(MouseDrag::Divider {
-                pane: ResizablePane::Output,
-                ..
-            }) => run.is_none(),
+            Some(MouseDrag::Divider { .. }) => panes.bottom.is_empty(),
             _ => false,
         };
         if stale_drag {
@@ -2046,37 +2015,35 @@ impl View {
             }
             panes.source.draw_row(out, e, y, colors, matching)?;
         }
+        if let Some(bar) = &panes.bar {
+            bar.draw(out, e, &panes.bottom, width)?;
+        }
         if let Some(run) = run {
-            if !panes.variables.is_empty() {
+            if !panes.variables.is_empty() || panes.tab() == Some(BottomTab::Variables) {
                 draw_variables(
                     out,
                     run,
                     &panes,
                     shell_focused,
+                    size.0,
                     debug_selection.filter(|s| s.pane() == DebugPane::Variables),
                 )?;
             }
-            draw_execution(
-                out,
-                run,
-                debug_selection.filter(|s| s.pane() == DebugPane::Output),
-                &panes,
-                width,
-                colors,
-            )?;
+            if panes.tab() == Some(BottomTab::Output) {
+                draw_output(
+                    out,
+                    run,
+                    debug_selection.filter(|s| s.pane() == DebugPane::Output),
+                    &panes,
+                    width,
+                    colors,
+                )?;
+            }
         }
         if let Some(screen) = screen {
             let selected = selection.and_then(|s| s.head.map(|head| s.range(head)));
             self.shell_offset = screen.display_offset();
-            draw_shell(
-                out,
-                screen,
-                selected,
-                &panes.terminal,
-                width,
-                colors,
-                shell_focused,
-            )?;
+            draw_shell(out, screen, selected, &panes.bottom, width, colors)?;
         }
         let prompt_hint = match &e.panel {
             Panel::Prompt(PromptKind::Evaluate(_), _) => Some(if run.is_some_and(|r| r.evaluating) {
@@ -2164,7 +2131,7 @@ impl View {
             (Some(shell), _, _) => {
                 text(out, shell_hint(&e.message), 0, width)?;
                 self.shell_hint.clone_from(&e.message);
-                caret = shell_caret(shell, &panes.terminal, width);
+                caret = shell_caret(shell, &panes.bottom, width);
             }
             (None, _, Some(run)) => {
                 let used = if run.images.selected.is_some() {
@@ -2176,7 +2143,7 @@ impl View {
                     _ if run.evaluating => "Evaluating...   F12/x Stop",
                     State::Finished if run.can_evaluate() => "e Evaluate  Tab Vars  Esc Edit  F12 Close Output  F7 Run  F8 Debug",
                     State::Paused(_) => {
-                        "s Into  n Over  o Out  c Continue  e Evaluate  b Break  Tab Scroll focus  x Stop"
+                        "s Into  n Over  o Out  c Continue  e Evaluate  b Break  Tab Output/Vars  x Stop"
                     }
                     State::Running | State::Stopping => {
                         "F12/x Stop   F9 Breakpoint   Wheel/PgUp/PgDn Scroll"
