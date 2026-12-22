@@ -65,7 +65,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn toggle_file_panes(&mut self) {
+    pub(crate) fn toggle_file_panes(&mut self) {
         if self.file_panes {
             self.file_panes = false;
             self.reset_pending_input();

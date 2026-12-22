@@ -49,6 +49,7 @@ const HELP: &[&str] = &[
     "Plain text   F4 or Ctrl+K asks for a type first   1 ProperTee   2 JSON   0 Auto",
     "Ctrl+F Find   F3/Shift+F3 Next/prev   F5 Replace all   Ctrl+K Check syntax",
     "Ctrl+P Split files   Ctrl+\\ Split current   Ctrl+L Next pane   Ctrl+D Diff",
+    "Double-click a file tab to switch between tabs and side-by-side editing",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Terminal   Drag to copy   Ctrl+V Paste   Ctrl+C Interrupt   Wheel Scroll",
@@ -88,6 +89,7 @@ const HELP: &[&str] = &[
 pub struct View {
     drag: Option<MouseDrag>,
     clicks: ClickTracker,
+    first_tab: usize,
     edge_scroll: Option<EdgeScroll>,
     hover: Option<HoverTarget>,
     pub terminal_selection: bool,
@@ -113,6 +115,7 @@ type CellPosition = (u16, u16);
 
 #[derive(PartialEq)]
 enum ClickTarget {
+    FileTab(usize),
     Source { tab: usize, offset: usize },
     Output(PathBuf),
     VariablesTab,
@@ -501,11 +504,16 @@ struct TabBar {
 }
 
 impl TabBar {
-    fn new(editor: &Editor, width: usize) -> Self {
+    fn new(editor: &Editor, width: usize, first: usize) -> Self {
         let total = editor.tabs().len();
         let slot = (width / total).clamp(12, 26).min(width).max(1);
-        let count = (width / slot).min(total);
-        let first = (editor.active_tab() + 1).saturating_sub(count);
+        let count = (width / slot).clamp(1, total);
+        // Keep the clicked tab under the pointer even if only some tabs fit.
+        let active = editor.active_tab();
+        let first = first.clamp(
+            (active + 1).saturating_sub(count),
+            active.min(total - count),
+        );
         Self {
             first,
             end: first + count,
@@ -1302,12 +1310,19 @@ impl View {
                         let tab = if e.file_panes {
                             panes.source.hit(mouse.column).map(|pane| pane.tab)
                         } else {
-                            TabBar::new(e, usize::from(size.0)).at(usize::from(mouse.column))
+                            TabBar::new(e, usize::from(size.0), self.first_tab)
+                                .at(usize::from(mouse.column))
                         };
                         if let Some(index) = tab {
                             self.drag = None;
                             e.focus_shell(false);
                             e.select_tab(index);
+                            if self
+                                .clicks
+                                .is_double_click(mouse, ClickTarget::FileTab(index))
+                            {
+                                e.toggle_file_panes();
+                            }
                             return Update::Redraw;
                         }
                     }
@@ -1983,7 +1998,9 @@ impl View {
             if e.file_panes {
                 panes.source.draw_file_tabs(out, e)?;
             } else {
-                TabBar::new(e, width).draw(out, e)?;
+                let tabs = TabBar::new(e, width, self.first_tab);
+                self.first_tab = tabs.first;
+                tabs.draw(out, e)?;
             }
         }
         for (row, y) in panes.source.rows.clone().enumerate() {

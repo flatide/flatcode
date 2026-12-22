@@ -2530,6 +2530,71 @@ fn opening_a_file_keeps_an_explicitly_split_untitled_tab() {
 }
 
 #[test]
+fn double_clicking_file_tabs_toggles_split_and_keeps_the_clicked_file_active() {
+    let dir = Scratch::new();
+    let mut e =
+        Editor::from_paths(Mode::Standard, vec![dir.path("a.txt"), dir.path("b.txt")]).unwrap();
+    typed(&mut e, "unsaved");
+    let mut view = View::default();
+    let size = (81, 12);
+    let click = |view: &mut View, e: &mut Editor, x| {
+        click_with(view, e, size, x, 0, KeyModifiers::NONE);
+    };
+
+    click(&mut view, &mut e, 28); // second tab
+    assert_eq!((e.active_tab(), e.file_panes), (1, false));
+    click(&mut view, &mut e, 28);
+    assert_eq!((e.active_tab(), e.file_panes), (1, true));
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert_eq!(screen.contents_between(0, 40, 0, 41), "│");
+    click(&mut view, &mut e, 40);
+    click(&mut view, &mut e, 40);
+    assert_eq!((e.active_tab(), e.file_panes), (1, true));
+
+    // Column 28 now belongs to the first file's aligned pane header.
+    click(&mut view, &mut e, 28);
+    assert_eq!((e.active_tab(), e.file_panes), (0, true));
+    click(&mut view, &mut e, 28);
+    assert_eq!((e.active_tab(), e.file_panes), (0, false));
+    assert_eq!(e.buffer.text(), "unsaved");
+    assert!(e.dirty());
+}
+
+#[test]
+fn narrow_file_tabs_stay_under_the_pointer_between_clicks() {
+    let dir = Scratch::new();
+    let paths = ["a", "b", "c", "d"].map(|name| dir.path(name));
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    e.select_tab(3);
+    let mut view = View::default();
+    let size = (27, 7);
+    for _ in 0..2 {
+        let screen = rendered(&mut view, &mut e, size, false);
+        assert!(screen.contents_between(0, 0, 0, 12).contains("3 c"));
+        click_with(&mut view, &mut e, size, 2, 0, KeyModifiers::NONE);
+        assert_eq!(e.active_tab(), 2);
+    }
+    assert!(e.file_panes);
+}
+
+#[test]
+fn file_tab_clicks_on_different_tabs_or_with_modifiers_do_not_split() {
+    let mut e = editor("", Mode::Standard);
+    ctrl(&mut e, 'n');
+    let mut view = View::default();
+    for (x, modifiers) in [
+        (2, KeyModifiers::NONE),
+        (28, KeyModifiers::NONE),
+        (28, KeyModifiers::CONTROL),
+        (28, KeyModifiers::NONE),
+    ] {
+        click_with(&mut view, &mut e, (81, 12), x, 0, modifiers);
+        assert!(!e.file_panes);
+    }
+    assert_eq!(e.active_tab(), 1);
+}
+
+#[test]
 fn file_panes_scroll_and_copy_text_from_the_pane_under_the_pointer() {
     let dir = Scratch::new();
     let paths = ["left.tee", "middle.txt", "right.txt"].map(|name| dir.path(name));

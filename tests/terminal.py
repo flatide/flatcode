@@ -404,6 +404,10 @@ def file_tabs_session(binary, directory):
         t.expect("EDIT  b.tee")
         t.wheel("up", 4, 1)
         t.expect("EDIT  a.tee")
+        t.click(29, 1, count=2)  # Double-click the second file tab.
+        t.expect("EDIT [Pane 2/2]")
+        t.click(3, 1, count=2)  # Return to tabs from the first pane's title.
+        t.expect("EDIT  a.tee")
         t.send("\x01")
         t.paste("return 10")
         t.expect("1* a.tee")
