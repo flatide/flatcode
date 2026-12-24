@@ -17,7 +17,7 @@ pub(super) struct SourceLayout {
     minimum: usize,
     spare: usize,
     pub rows: Range<usize>,
-    panes: Vec<SourcePane>,
+    pub(super) panes: Vec<SourcePane>,
     focused: usize,
 }
 
@@ -161,7 +161,7 @@ impl SourceLayout {
         editor.set_divider_ratio(count, boundary, ratio);
     }
 
-    pub fn follow(&self, buffer: &mut Buffer) {
+    pub fn follow(&self, buffer: &mut Buffer, col: usize) {
         // Keep the reference pane anchored when the terminal or lower panels resize.
         let height = self.rows.len();
         let pane = self.active();
@@ -170,7 +170,6 @@ impl SourceLayout {
         }
         let cursor = buffer.cursor();
         let row = buffer.row();
-        let col = buffer.column();
         let available = pane.width - pane.gutter;
         if let Some(lines) = &pane.wrapped {
             let caret = lines.index(cursor);
@@ -225,15 +224,14 @@ impl SourceLayout {
         let row = y - self.rows.start;
         for pane in &self.panes {
             pane.start_column(out, y)?;
-            let matching = matching.filter(|_| pane.tab == editor.active_tab());
-            pane.draw_row(out, &editor.tabs()[pane.tab], row, colors, matching)?;
+            pane.draw_row(out, editor, row, colors, matching)?;
         }
         Ok(())
     }
 }
 
 impl SourcePane {
-    fn start_column(&self, out: &mut impl Write, y: usize) -> io::Result<()> {
+    pub(super) fn start_column(&self, out: &mut impl Write, y: usize) -> io::Result<()> {
         if self.x > 0 {
             queue!(
                 out,
@@ -250,12 +248,18 @@ impl SourcePane {
         self.wrapped.as_ref().map(|_| self.width - self.gutter)
     }
 
-    fn top(&self, buffer: &Buffer) -> usize {
+    pub(super) fn top(&self, buffer: &Buffer) -> usize {
         let viewport = &buffer.view_on(self.side).viewport;
         let row = viewport.top.min(buffer.rows() - 1);
         self.wrapped.as_ref().map_or(row, |lines| {
             lines.index((buffer.start(row) + viewport.wrap_offset).min(buffer.end(row)))
         })
+    }
+
+    pub(super) fn screen_line(&self, buffer: &Buffer, at: usize) -> usize {
+        self.wrapped
+            .as_ref()
+            .map_or_else(|| buffer.row_at(at), |lines| lines.index(at))
     }
 
     fn set_top(&self, buffer: &mut Buffer, top: usize) {
@@ -414,14 +418,16 @@ impl SourcePane {
         )
     }
 
-    fn draw_row(
+    pub(super) fn draw_row(
         &self,
         out: &mut impl Write,
-        e: &Document,
+        editor: &Editor,
         y: usize,
         colors: bool,
         matching: Option<usize>,
     ) -> io::Result<()> {
+        let matching = matching.filter(|_| self.tab == editor.active_tab());
+        let e = &editor.tabs()[self.tab];
         let b = &e.buffer;
         let view = b.view_on(self.side);
         let index = self.top(b) + y;

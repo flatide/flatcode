@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import shlex
+import signal
 import sys
 import tempfile
 
@@ -149,6 +150,13 @@ def color_session(binary, root):
         t.send("\x1b[F")
         t.expect("Ln 1  Col 3")
         t.send("한")  # Shift all semantic spans by three bytes, one UTF-16 unit.
+        edit = t.expect("EDIT [+]").rsplit(b"\x1b[?25l", 1)[-1]
+        assert "//한".encode() in edit, edit[:400]
+        # The incremental frame leaves the two unchanged module rows on screen.
+        assert b"\x1b[2;1H" not in edit and b"\x1b[3;1H" not in edit, edit[:400]
+        # Force a full redraw before the server replies to check the stored colors.
+        t.resize(24, 100)
+        t.process.send_signal(signal.SIGWINCH)
         frame = t.expect("EDIT [+]").rsplit(b"\x1b[?25l", 1)[-1]
         assert b"\x1b[38;5;5mutil" in frame, frame[:400]
         assert frame.count(b"\x1b[38;5;5mm") == 2, frame[:400]

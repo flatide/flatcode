@@ -141,19 +141,34 @@ fn bash_diagnostic(message: &str) -> Option<(&str, u32, &str)> {
 }
 
 // Both the bundled engine and the CLI report one-based character columns.
-// The CLI adds a prefix, and imported modules carry their own source path.
-pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
-    fn location(source: &str, position: &str) -> Option<Location> {
-        let (line, column) = position.split_once(':')?;
-        let line = line.parse().ok()?;
-        let column = column.parse::<u32>().ok()?.checked_sub(1)?;
-        (line > 0 && !source.is_empty()).then(|| Location {
-            source: source.to_owned(),
-            line,
-            column,
-        })
-    }
+fn location(source: &str, position: &str) -> Option<Location> {
+    let (line, column) = position.split_once(':')?;
+    let line = line.parse().ok()?;
+    let column = column.parse::<u32>().ok()?.checked_sub(1)?;
+    (line > 0 && !source.is_empty()).then(|| Location {
+        source: source.to_owned(),
+        line,
+        column,
+    })
+}
 
+// Imported sources have a path in both --check and --lsp diagnostics.
+// A directory name can itself contain " line " or a colon.
+pub fn module_error(message: &str) -> Option<(Location, &str)> {
+    let error = message
+        .strip_prefix("Runtime error: ")
+        .unwrap_or(message)
+        .strip_prefix("Runtime Error at ")?;
+    if error.starts_with("line ") {
+        return None;
+    }
+    error.match_indices(" line ").find_map(|(i, sep)| {
+        let (position, detail) = error[i + sep.len()..].split_once(": ")?;
+        Some((location(&error[..i], position)?, detail))
+    })
+}
+
+pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
     let message = message.strip_prefix("[stderr] ").unwrap_or(message);
     // Output replaces snapshot paths with the entry name before a click is handled.
     // MSYS tools can report a rooted path without a Windows drive prefix.
@@ -194,11 +209,7 @@ pub fn diagnostic_location(message: &str, entry: &str) -> Option<Location> {
         if let Some(rest) = error.strip_prefix("line ") {
             return location(entry, rest.split_once(": ")?.0);
         }
-        // A directory name can itself contain " line " or a colon.
-        return error.match_indices(" line ").find_map(|(i, sep)| {
-            let position = error[i + sep.len()..].split_once(": ")?.0;
-            location(&error[..i], position)
-        });
+        return module_error(message).map(|(at, _)| at);
     }
     let (source, position) = if let Some(named) = message.strip_prefix("propertee2: ") {
         named

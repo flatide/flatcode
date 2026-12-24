@@ -546,6 +546,7 @@ impl Document {
             path,
             self.buffer.text(),
             self.buffer.revision,
+            self.propertee(),
         ) {
             Ok(Some(check)) => {
                 self.syntax_check = Some(check);
@@ -584,27 +585,35 @@ impl Document {
                 };
                 self.message = format!("Syntax OK ({name})");
             }
-            Ok(Some(CheckResult::Diagnostic(message, at))) => {
-                if let Some((line, column)) = at {
-                    self.buffer.go_to_source(line, column);
-                }
-                self.message = self.tool_message(message);
-            }
+            Ok(Some(CheckResult::Diagnostic(message, at))) => self.check_error(message, at),
             Err(e) => self.message = format!("Syntax check: {e}"),
         }
         self.syntax_check = None;
         true
     }
 
+    fn check_error(&mut self, message: String, at: Option<(u32, u32)>) {
+        if let Some((line, column)) = at {
+            self.buffer.go_to_source(line, column);
+        }
+        self.message = self.tool_message(message);
+    }
+
     fn check_builtin(&mut self) {
-        self.message = match language::check_syntax(self.buffer.text()) {
-            Ok(()) => "Syntax OK".into(),
-            Err(e) => {
-                self.buffer
-                    .go_to_source(e.line.max(1) as u32, e.col.max(0) as u32);
-                e.message
-            }
-        };
+        let text = self.buffer.text();
+        let imports = self
+            .services
+            .path
+            .as_deref()
+            .zip(self.propertee())
+            .and_then(|(path, syntax)| {
+                crate::resolver::DocumentImports::new(path, syntax.imports(text))
+            });
+        if let CheckResult::Diagnostic(message, at) = CheckResult::bundled(text, imports) {
+            self.check_error(message, at);
+        } else {
+            self.message = "Syntax OK".into();
+        }
     }
 
     fn insert_newline(&mut self) {
@@ -1168,6 +1177,21 @@ impl Editor {
             self.buffer.clamp_vi();
         }
         Repaint::All
+    }
+
+    // Only printable keys following a normal insertion in the same input batch.
+    // Keep Reedline, grapheme handling and undo semantics, but send the language
+    // server only the final revision. No key here depends on page height.
+    pub fn type_ahead(&mut self, keys: &[KeyEvent]) {
+        let revision = self.buffer.revision;
+        for &key in keys {
+            debug_assert!(printable(key) && !self.mode.vi_command());
+            self.key(key, 1);
+        }
+        if self.buffer.revision != revision {
+            self.tabs[self.active].refresh_language();
+            self.update_signature(true);
+        }
     }
 
     pub fn visible_shell(&self) -> Option<&Shell> {

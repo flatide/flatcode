@@ -185,7 +185,10 @@ impl Syntax {
             }
             Symbol::Function => format!("{name}({})", self.local_parameters(source, name)?),
             Symbol::Alias(_) => {
-                let import = self.find_import(source, name)?;
+                let import = self
+                    .imports(source)
+                    .into_iter()
+                    .find(|i| i.alias.name == name)?;
                 let mut module = import.module_id();
                 if let Some(v) = import.version {
                     module.push('.');

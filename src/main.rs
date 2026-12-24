@@ -16,7 +16,7 @@ mod shell;
 mod tests;
 
 use crossterm::cursor::{SetCursorStyle, Show};
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode};
 #[cfg(unix)]
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
@@ -29,6 +29,7 @@ use std::ffi::OsString;
 use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 const LICENSES: &str = concat!(
     include_str!("../LICENSE"),
@@ -76,7 +77,8 @@ Drag a vertical divider to resize split files, views or Variables (Alt+Shift+Lef
 Mouse wheel scrolls the pane under the pointer
 In Output, double-click a path to open text in Flatcode or an image in flateyes
 For images, you can also drag the path and press Enter (m for a new window)
-In the editor, click to move the caret, drag or Shift+click to select, and press Ctrl+C to copy
+In the editor, click to move the caret, drag to select, and press Ctrl+C to copy
+After dragging, Shift+click or Ctrl+Alt+click moves the selection endpoint
 Double-click to select a word made of letters, digits and underscores
 ProperTee: Alt+G go to definition    Alt+H or hover over a name for help    Esc dismiss
 Ctrl+click or Alt+click (Option on Mac) to go to a definition or open an Output path
@@ -271,33 +273,85 @@ fn run(mode: Mode, files: Files, runtime: Option<PathBuf>, session: bool) -> io:
     let colors = std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty());
     let mut size = (0, 0);
     let mut repaint = Repaint::All;
+    let mut pending = None;
+    let mut incremental = false;
+    let mut typing = Vec::new();
     while !editor.quit {
         let shell_update = editor.poll_shell();
         let execution_update = editor.poll_execution();
         // A mouse release can arrive in the same poll as a resize notification.
         let current_size = terminal::size()?;
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let scrolled = current_size == size && view.tick_selection(&mut editor, size, now);
         let hover = current_size == size && view.tick_hover(&mut editor, now);
-        if scrolled
+        let refresh = scrolled
             || hover
-            || repaint == Repaint::All
             || current_size != size
-            || (!view.terminal_selection && execution_update)
-        {
+            || (!view.terminal_selection && execution_update);
+        if refresh || repaint == Repaint::All {
             size = current_size;
             editor.resize(size);
-            view.draw(&mut output, &mut editor, size, colors)?;
+            view.draw_frame(
+                &mut output,
+                &mut editor,
+                size,
+                colors,
+                incremental && !refresh && !shell_update,
+            )?;
         } else if !view.terminal_selection && (shell_update || repaint == Repaint::Shell) {
             view.draw_shell_update(&mut output, &mut editor, size, colors)?;
         }
-        if let Some(timeout) = view.poll_interval(editor.poll_interval()) {
-            if !event::poll(timeout)? {
-                repaint = Repaint::None;
-                continue;
+        let mut input = if let Some(event) = pending.take() {
+            event
+        } else {
+            if let Some(timeout) = view.poll_interval(editor.poll_interval()) {
+                if !event::poll(timeout)? {
+                    repaint = Repaint::None;
+                    continue;
+                }
+            }
+            event::read()?
+        };
+        // Unix terminals usually report held keys as ordinary presses. Handle
+        // every press, but only paint once for a short run already in the queue.
+        let repeat = view.repeat_key(&editor, &input);
+        incremental = repeat.is_some();
+        let mut update = view.handle(&mut editor, input, size);
+        if let Some(key) = repeat {
+            // A slow first parse on a large file should not consume the budget
+            // for reading the remaining characters already waiting in the PTY.
+            let start = Instant::now();
+            for _ in 1..64 {
+                if !matches!(update, screen::Update::Redraw)
+                    || editor.quit
+                    || start.elapsed() >= Duration::from_millis(5)
+                    || !event::poll(Duration::ZERO)?
+                {
+                    break;
+                }
+                input = event::read()?;
+                if view.repeat_key(&editor, &input) != Some(key) {
+                    pending = Some(input);
+                    break;
+                }
+                if key.typing() {
+                    let Event::Key(k) = input else { unreachable!() };
+                    typing.push(k);
+                    // Refresh call hints before advancing into the next argument.
+                    if matches!(k.code, KeyCode::Char('(' | ')' | ',')) {
+                        break;
+                    }
+                    continue;
+                }
+                view.follow_source(&mut editor, size);
+                update = view.handle(&mut editor, input, size);
+            }
+            if !typing.is_empty() {
+                editor.type_ahead(&typing);
+                typing.clear();
             }
         }
-        repaint = match view.handle(&mut editor, event::read()?, size) {
+        repaint = match update {
             screen::Update::None => Repaint::None,
             screen::Update::Shell => Repaint::Shell,
             screen::Update::Redraw => Repaint::All,

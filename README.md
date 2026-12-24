@@ -28,7 +28,7 @@ export FLATCODE_RUNTIME=/opt/propertee/bin/propertee2
 flatcode --version
 ```
 
-`--version`은 Flatcode와 내장 엔진 버전, 선택한 외부 런타임의 경로와 버전을 표시합니다. 소스에서 빌드하려면 Rust 1.97 이상과 내장 엔진용 ProperTee Rust 0.11.1 소스(`../propertee-rust`)가 필요합니다. 편집할 때는 선택한 외부 런타임의 [언어 서버](#propertee-언어-서버)를 사용할 수 있습니다.
+`--version`은 Flatcode와 내장 엔진 버전, 선택한 외부 런타임의 경로와 버전을 표시합니다. 소스에서 빌드하려면 Rust 1.97 이상과 명세 v0.47.0을 반영한 ProperTee Rust 0.13.0 소스(`../propertee-rust`)가 필요합니다.
 
 ```sh
 cargo build --release --locked
@@ -103,7 +103,7 @@ Flatcode는 ProperTee Rust와 같은 BSD-3-Clause 라이선스로 배포합니�
 | 방향키, `Home`, `End`, `PgUp`, `PgDn` | 커서 이동. `Shift`를 함께 누르면 범위 선택 |
 | 편집기에서 왼쪽 클릭·드래그 | 클릭으로 커서 이동, 드래그로 범위 선택. `Ctrl+C`로 복사 |
 | 편집기에서 더블클릭 | 문자·숫자·밑줄(`_`)로 이어진 단어 선택 |
-| `Shift`+클릭 | 현재 커서 또는 기존 선택의 시작점부터 클릭한 위치까지 선택 |
+| `Shift+클릭`, `Ctrl+Alt+클릭` | 현재 커서 또는 드래그 시작점부터 클릭한 위치까지 선택 |
 | 마우스 휠, 트랙패드 두 손가락 | 포인터가 놓인 소스, 터미널, 실행 출력 또는 디버거 변수 창을 위아래로 스크롤 |
 | `Ctrl+C`, `Ctrl+X` | 선택 영역을 시스템 클립보드에 복사하거나 잘라내기. 선택이 없으면 현재 줄에 적용 |
 | `Ctrl+V` | 포커스가 있는 편집기 또는 하단 터미널에 붙여넣기. 편집기에 선택 영역이 있으면 해당 범위를 교체 |
@@ -163,7 +163,9 @@ ETX에서 `F1`을 눌렀을 때 MATE 도움말이 열리면 편집 창에서 `Al
 
 코드를 잠시 비활성화하려면 범위를 선택하고 `Ctrl+/`를 누르세요. 들여쓰기 뒤에 Python과 셸 스크립트는 `# `를, 그 밖의 파일은 `// `를 붙이고 빈 줄은 건너뜁니다. 이미 모든 줄이 주석이면 한 겹을 벗깁니다. 코드와 설명 주석이 섞인 범위에서도 같은 키를 두 번 누르면 원문으로 돌아옵니다. vi 명령 모드에서는 `:comment`로 코드 줄에만 주석을 추가하고 `:uncomment`로 주석을 한 겹 해제할 수 있습니다.
 
-여러 화면에 걸친 범위는 시작점을 클릭하고 휠로 이동한 뒤 끝점에서 `Shift`+클릭하세요. 마우스 버튼을 놓고 스크롤하면 편집 커서와 선택 영역이 유지됩니다. 다시 입력하거나 방향키를 누르면 커서가 있는 줄이 보입니다. Mac 기본 터미널에서 스크롤 입력이 전달되지 않으면 보기 메뉴의 `Allow Mouse Reporting` 설정을 확인하세요. [Apple 터미널 사용 설명서](https://support.apple.com/guide/terminal/turn-on-mouse-reporting-trmlc69728a5/mac)
+**드래그한 범위 조정** — 마우스 버튼을 놓은 뒤 새 끝점에서 `Shift+클릭`하세요. 처음 드래그를 시작한 위치는 고정됩니다. 선택 안쪽을 클릭하면 범위가 줄고 시작점을 지나면 반대 방향으로 선택됩니다. 휠로 다른 화면까지 이동한 뒤에도 같은 방식으로 조절할 수 있습니다. 복사할 때는 `Ctrl+C`를 누르세요.
+
+ETX의 MATE 터미널처럼 [터미널이 Shift와 마우스 입력을 자체 선택에 사용하는 환경](https://github.com/GNOME/vte/blob/master/src/vte.cc)에서는 `Ctrl+Alt+클릭`으로 같은 범위를 선택할 수 있습니다. Mac 기본 터미널에서 스크롤 입력이 전달되지 않으면 보기 메뉴의 `Allow Mouse Reporting` 설정을 확인하세요. [Apple 터미널 사용 설명서](https://support.apple.com/guide/terminal/turn-on-mouse-reporting-trmlc69728a5/mac)
 
 ## 여러 파일 나란히 편집
 
@@ -319,7 +321,7 @@ Linux와 macOS에서 `F8`은 Python 3.9 이상과 해당 셸을 사용합니다.
 
 ### ProperTee 언어 서버
 
-ProperTee Rust 0.11.0부터 `--lsp`를 지원합니다. 첫 `.tee` 탭을 열면 Flatcode가 선택한 런타임의 `--help`에서 지원 여부를 확인하고, 열려 있는 모든 `.tee` 탭이 언어 서버 하나를 공유합니다. 저장하지 않은 편집 내용도 서버에 전달됩니다. 파일마다 해당 파일의 폴더를 기준으로 import를 찾습니다.
+ProperTee Rust 0.11.0부터 `--lsp`를 지원합니다. 첫 `.tee` 탭을 열면 Flatcode가 선택한 런타임의 `--help`에서 지원 여부를 확인하고, 열려 있는 모든 `.tee` 탭이 언어 서버 하나를 공유합니다. 저장하지 않은 편집 내용도 서버에 전달됩니다.
 
 - 오류나 잘못 입력한 내장 함수 이름이 있으면 하단에 `LSP 행:열`과 진단 내용을 표시합니다. 모듈을 저장하면 그 모듈을 가져온 탭도 다시 검사합니다.
 - 내장 함수는 청록색, 사용자 함수는 파란색으로 표시합니다. `PROG` 뒤에서 `Tab`을 누르면 `PROGRESS`가 완성되고 `(`를 입력하면 `PROGRESS(value)`가 나타납니다.
@@ -342,11 +344,25 @@ FLATCODE_PROPERTEE_LSP="" flatcode main.tee
 
 확장 서버는 열린 모듈의 미저장 내용을 기준으로 Hover, 정의 이동, 자동완성, 매개변수 안내를 제공합니다. 반면 가져온 모듈의 오류 진단과 실행에는 디스크에 저장된 내용을 사용합니다. 변경한 모듈을 실행에 반영하려면 먼저 해당 탭을 저장하세요.
 
+### 모듈에서 다른 모듈 가져오기
+
+ProperTee 명세 v0.47.0부터 모듈도 파일 첫머리에 `import`를 쓸 수 있습니다. [예제](sample/21_nested_imports.tee)를 열고 `F7`을 누르면 `1500 KRW`와 `15 EUR`가 출력됩니다.
+
+```sh
+flatcode --bundled sample/21_nested_imports.tee
+```
+
+- 실행 중에는 모든 모듈이 시작 파일의 폴더를 기준으로 경로를 해석합니다. [shop/invoice.tee](sample/shop/invoice.tee)에서도 같은 폴더의 [currency.1.tee](sample/shop/currency.1.tee)를 `import shop.currency as money`로 가져옵니다. `money`는 이 파일에서만 사용할 수 있습니다.
+- 버전을 생략하면 가장 큰 버전 번호를 선택합니다. 같은 버전으로 해석된 모듈은 별칭이 달라도 한 실행에서 전역 값을 공유합니다. 다른 버전은 상태를 따로 유지합니다.
+- 모듈만 열어 편집하거나 `Ctrl+K`로 검사하면 현재 폴더와 모듈 경로가 될 수 있는 상위 폴더 중 가장 많은 import를 찾는 곳을 사용합니다. 동률이면 가까운 폴더를 선택합니다. **실행과 디버깅은 시작 파일 탭에서** `F7` 또는 `F8`을 누르세요. 간접적으로 가져온 모듈에도 `F9`로 중단점을 설정하거나 `F11`로 들어갈 수 있습니다.
+
+외부 런타임이나 별도로 지정한 언어 서버도 v0.47.0을 지원해야 합니다. 이전 버전에서 중첩 import를 거부하면 `FLATCODE_PROPERTEE_LSP` 설정을 해제하고 `--bundled`로 실행하세요.
+
 ### 자동완성과 함수 탐색
 
 키워드, 내장 함수, 숫자, 문자열, 주석을 구분해 표시합니다. `PRI` 뒤에서 `Tab`을 누르면 `PRINT`, `PRINTF`가 나타납니다. 후보가 하나면 즉시 적용되고, 여러 개면 방향키나 `Tab`으로 고른 뒤 `Enter`로 적용합니다. 현재 문서의 식별자도 후보에 포함됩니다.
 
-`import module.test as test`를 선언한 뒤 `test::`에서 `Tab`을 누르면 해당 모듈의 최상위 함수 목록이 열립니다. 이름이 `_`로 시작하는 함수는 자동완성 후보에서 제외합니다. 후보가 하나여도 목록을 표시합니다. `test::he`처럼 이름을 일부 입력하면 일치하는 함수만 제안합니다. 실행할 때와 같은 기준으로 현재 파일의 폴더에서 모듈을 찾으며, `import module.test.2 as test`처럼 버전도 지정할 수 있습니다.
+`import module.test as test`를 선언한 뒤 `test::`에서 `Tab`을 누르면 해당 모듈의 최상위 함수 목록이 열립니다. 이름이 `_`로 시작하는 함수는 자동완성 후보에서 제외합니다. 후보가 하나여도 목록을 표시합니다. `test::he`처럼 이름을 일부 입력하면 일치하는 함수만 제안합니다. `import module.test.2 as test`처럼 버전도 지정할 수 있습니다.
 
 **Mac 마우스 조작** — `Ctrl+클릭`으로 우클릭 메뉴가 뜨면 터미널에서 `Option+클릭`을 Flatcode로 전달하도록 설정하고 이 조합으로 함수 정의로 이동하세요. `Output`의 파일 경로는 더블클릭으로 열 수 있습니다. 파일 브라우저에서는 `Tab`으로 여러 파일을 표시할 수 있습니다.
 
@@ -362,7 +378,7 @@ v0.40.0에서는 기존 `on error`와 `on stop`을 각각 `onerror`와 `onstop`�
 
 `.json` 파일에서 `F4`, `Alt+Shift+F` 또는 vi 모드의 `:format`을 사용하면 객체의 각 속성과 배열의 각 원소를 한 줄씩 표시합니다. 중첩할 때마다 공백 4칸을 들여쓰고 빈 객체와 빈 배열은 `{}`, `[]`로 유지합니다. JSON 문법에 오류가 있으면 원문을 그대로 두고 하단에 원인을 표시합니다.
 
-`Ctrl+K`를 누르면 저장이나 실행 없이 현재 버퍼의 문법과 처리기 위치 등 로드 시점의 규칙을 검사합니다. vi 명령 모드에서는 `:check`도 사용할 수 있습니다. 외부 런타임이 `--check`를 제공하면 해당 런타임으로 import까지 검사합니다. 이 옵션이 없는 0.5.1 배포본에서는 내장 검사기를 사용하고 결과에 `(bundled parser)`를 표시합니다. 검사를 통과하면 하단에 `Syntax OK`가 나타납니다. 오류가 있으면 커서가 첫 오류 위치로 이동하고 하단에 줄·열 번호와 원인이 표시됩니다.
+`Ctrl+K` 또는 vi의 `:check`는 저장이나 실행 없이 현재 버퍼의 문법, 처리기 위치, 중첩 import와 순환 참조를 검사합니다. 외부 런타임이 `--check`를 제공하면 해당 런타임을 사용합니다. 이 옵션이 없는 경우 내장 검사기를 사용하고 결과에 `(bundled parser)`를 표시합니다. 검사를 통과하면 하단에 `Syntax OK`가 나타납니다. 가져온 모듈에 오류가 있으면 현재 탭에서 해당 모듈로 이어지는 import 행으로 이동하고, 하단에 원인과 실제 오류 파일의 위치를 표시합니다.
 
 ## ProperTee 실행과 디버깅
 
@@ -508,6 +524,8 @@ Windows에서는 `cargo test --locked --bin flatcode`로 테스트하세요. `ca
 외부 런타임의 실행·디버깅·문법 검사는 `python3 -B tests/terminal.py target/debug/flatcode --runtime /경로/propertee2`로 확인하세요.
 
 `python3 -B tests/progress.py target/debug/flatcode /경로/propertee2`는 내장 엔진과 외부 Rust 0.11.0에서 실행·디버깅 중 진행 표시, 워커 스크롤, 로그 복사와 재실행 초기화를 검증합니다.
+
+`python3 -B tests/nested_imports.py target/debug/flatcode /경로/propertee2`는 v0.47.0 중첩 import의 경로 탐색, 자동완성, 오류 진단, 실행과 디버깅을 확인합니다. 외부 런타임 경로를 생략하면 내장 엔진만 검사합니다.
 
 ProperTee Rust 0.11.0 이상을 사용해 `python3 -B tests/propertee_lsp.py target/debug/flatcode /경로/propertee2`를 실행하면 실제 서버의 색상·진단·자동완성·매개변수 안내, 탭 간 모듈 갱신, 내장·외부 모드의 정의 이동과 Hover, 포맷팅, 구버전 호환을 확인할 수 있습니다. 확장 서버를 사용할 때 명령 끝에 `--extended`를 추가하면 미저장 모듈의 주석·매개변수·별칭 이동과 한국어 Hover도 검증합니다.
 

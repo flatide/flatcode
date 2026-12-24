@@ -1,0 +1,9 @@
+// 21 - A module can import another module (ProperTee v0.47.0).
+// Run this file with F7. Try a breakpoint in shop/currency.1.tee with F9.
+import shop.currency.1 as currency
+import shop.invoice as invoice
+
+currency::init("KRW")
+PRINT(invoice::total([1000, 500]))  // 1500 KRW
+currency::init("EUR")
+PRINT(invoice::total([10, 5]))      // 15 EUR

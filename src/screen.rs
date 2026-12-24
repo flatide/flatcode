@@ -30,6 +30,7 @@ use vte::ansi::Color as AnsiColor;
 mod bottom;
 mod diff;
 mod file_menu;
+mod navigation;
 mod output;
 mod source;
 use bottom::BottomBar;
@@ -70,7 +71,7 @@ const HELP: &[&str] = &[
     "Ctrl+click / Alt+click (Option on Mac)   Go to definition or open Output path",
     "(  Show parameters   Esc  Hide hint   Alt+Shift+Up/Down  Resize bottom pane",
     "Arrows, Home/End, Page Up/Down  Move     Ctrl+Home/End  File bounds",
-    "Editor   Click to move   Drag to select   Shift+click / Shift+movement to extend",
+    "Editor   Drag to select   Shift+click or Ctrl+Alt+click to extend the selection",
     "Double-click selects a word (letters, digits, _)   Ctrl+C copies the selection",
     "Alt+M  Select with the terminal mouse, then right-click Copy   Esc  Resume editing",
     "Ctrl+A  All (input mode)   Ctrl+C/X  Copy/cut   Ctrl+V  System paste   Ctrl+Z/Y  Undo/redo",
@@ -90,6 +91,7 @@ pub struct View {
     drag: Option<MouseDrag>,
     clicks: ClickTracker,
     first_tab: usize,
+    cursor_frame: Option<navigation::CursorFrame>,
     edge_scroll: Option<EdgeScroll>,
     hover: Option<HoverTarget>,
     pub terminal_selection: bool,
@@ -443,6 +445,43 @@ fn clear_row(out: &mut impl Write, row: usize) -> io::Result<()> {
         SetAttribute(Attribute::Reset),
         Clear(ClearType::CurrentLine)
     )
+}
+
+fn draw_status(out: &mut impl Write, e: &Editor, size: (u16, u16), col: usize) -> io::Result<()> {
+    let width = usize::from(size.0);
+    let total_body = usize::from(size.1).saturating_sub(2);
+    let b = &e.buffer;
+    clear_row(out, total_body)?;
+    queue!(out, SetAttribute(Attribute::Reverse))?;
+    let name = e
+        .file
+        .path
+        .as_ref()
+        .map_or_else(|| "[untitled]".into(), |p| p.to_string_lossy());
+    let dirty = if e.file.dirty(b.text()) { " [+]" } else { "" };
+    let split = if e.file_panes {
+        format!(" [Pane {}/{}]", e.active_tab() + 1, e.tabs().len())
+    } else {
+        match b.split_side() {
+            Some(Side::Left) => " [Split Left]",
+            Some(Side::Right) => " [Split Right]",
+            None => "",
+        }
+        .to_owned()
+    };
+    let status = format!(
+        " {}{dirty}{split}  {name}",
+        e.focused_execution()
+            .map_or(e.mode.label(), |r| r.kind.name())
+    );
+    let position = file_menu::status_tail(e, width, col).text;
+    let room = width.saturating_sub(position.len());
+    let used = text(out, &status, 0, room)?;
+    write!(out, "{:pad$}", "", pad = room - used)?;
+    if room < width {
+        text(out, &position, 0, width - room)?;
+    }
+    Ok(())
 }
 
 fn browser_row(
@@ -1526,6 +1565,42 @@ impl View {
                 .min(terminal.len().saturating_sub(2)) as u16,
             mouse.column.min(width - 1),
         );
+        // Some terminals reserve Shift+mouse for native selection. Ctrl and Alt
+        // together extend the selection while each alone still follows a link.
+        let extend = mouse.modifiers.contains(KeyModifiers::SHIFT)
+            || mouse.modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // A terminal may forward only the release of a Shift+click. In that
+        // case, adjust an existing selection only in its own active pane.
+        let release_only = mouse.kind == MouseEventKind::Up(MouseButton::Left)
+            && self.drag.is_none()
+            && e.buffer.selection().is_some()
+            && !e.shell_focused()
+            && e.focused_execution().is_none();
+        if extend
+            && (mouse.kind == MouseEventKind::Down(MouseButton::Left) || release_only)
+            && panes.source.rows.contains(&row)
+        {
+            if let Some(pane) = panes.source.hit(mouse.column) {
+                if release_only
+                    && (pane.tab != e.active_tab() || pane.side != panes.source.active().side)
+                {
+                    return Update::None;
+                }
+                e.select_tab(pane.tab);
+                e.focus_pane(pane.side);
+                e.buffer.end_inclusive_selection(true);
+                let anchor = e.buffer.selection_anchor();
+                let head = pane.drag_offset(&e.buffer, pointer, &panes.source.rows, anchor);
+                e.buffer.view.viewport.cursor_when_scrolled = None;
+                e.select_source(anchor, head);
+                self.drag = (!release_only).then_some(MouseDrag::Source {
+                    anchor,
+                    last_cell: pointer,
+                    click: None,
+                });
+                return Update::Redraw;
+            }
+        }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
@@ -1572,17 +1647,11 @@ impl View {
                     let Some(pane) = panes.source.hit(mouse.column) else {
                         return Update::None;
                     };
-                    let (at, on_text) =
-                        pane.hit(&e.tabs()[pane.tab].buffer, pointer, &panes.source.rows);
                     e.select_tab(pane.tab);
                     e.focus_pane(pane.side);
-                    let anchor = if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                        e.buffer.selection_anchor()
-                    } else {
-                        at
-                    };
+                    let (at, on_text) = pane.hit(&e.buffer, pointer, &panes.source.rows);
                     e.buffer.view.viewport.cursor_when_scrolled = None;
-                    e.select_source(anchor, at);
+                    e.select_source(at, at);
                     let target = ClickTarget::Source {
                         tab: pane.tab,
                         offset: at,
@@ -1597,7 +1666,7 @@ impl View {
                         None
                     };
                     self.drag = Some(MouseDrag::Source {
-                        anchor,
+                        anchor: at,
                         last_cell: pointer,
                         click,
                     });
@@ -1919,6 +1988,18 @@ impl View {
         size: (u16, u16),
         colors: bool,
     ) -> io::Result<()> {
+        self.draw_frame(out, e, size, colors, false)
+    }
+
+    pub fn draw_frame(
+        &mut self,
+        out: &mut impl Write,
+        e: &mut Editor,
+        size: (u16, u16),
+        colors: bool,
+        incremental: bool,
+    ) -> io::Result<()> {
+        let previous = self.cursor_frame.take();
         let (width, height) = (usize::from(size.0), usize::from(size.1));
         if width == 0 || height == 0 {
             return Ok(());
@@ -1937,8 +2018,9 @@ impl View {
         let total_body = height.saturating_sub(2);
         let panes = PaneLayout::new(e, size);
         let body = panes.source.rows.len();
+        let col = e.buffer.column();
         if !matches!(e.panel, Panel::Browser(_) | Panel::Help) {
-            panes.source.follow(&mut e.buffer);
+            panes.source.follow(&mut e.buffer, col);
         }
         let active = panes.source.active();
         let run = e.visible_execution();
@@ -1979,7 +2061,6 @@ impl View {
         let shell_focused = e.shell_focused();
         let b = &e.buffer;
         let row = b.row();
-        let col = b.column();
         let source_cursor = active.position(b, b.cursor(), col, &panes.source.rows);
         let editing = matches!(e.panel, Panel::Editing) && !shell_focused;
         let matching = if source_cursor.is_some()
@@ -1992,6 +2073,20 @@ impl View {
         } else {
             None
         };
+        let mut source_only = false;
+        if source_cursor.is_some() && editing && self.drag.is_none() && !self.terminal_selection {
+            self.cursor_frame = navigation::CursorFrame::capture(e, &panes, matching, colors, col);
+            if let (Some(old), Some(new)) =
+                (previous.filter(|_| incremental), &mut self.cursor_frame)
+            {
+                if new.paint(old, out, e, &panes.source, size)? {
+                    return Ok(());
+                }
+                // Editing can dirty the tab, status and diagnostic, but incoming
+                // execution or shell updates always request a separate full frame.
+                source_only = true;
+            }
+        }
         let mut props_caret = None;
         queue!(out, Hide)?;
         if panes.source.rows.start > 0 {
@@ -2004,6 +2099,10 @@ impl View {
             }
         }
         for (row, y) in panes.source.rows.clone().enumerate() {
+            if let Some(frame) = &mut self.cursor_frame {
+                frame.draw_row(out, e, &panes.source, y, false)?;
+                continue;
+            }
             clear_row(out, y)?;
             if let Panel::Browser(browser) = &e.panel {
                 browser_row(out, browser, row, body - 1, width)?;
@@ -2049,10 +2148,10 @@ impl View {
             }
             panes.source.draw_row(out, e, y, colors, matching)?;
         }
-        if let Some(bar) = &panes.bar {
+        if let Some(bar) = panes.bar.as_ref().filter(|_| !source_only) {
             bar.draw(out, e, &panes.bottom, width)?;
         }
-        if let Some(run) = run {
+        if let Some(run) = run.filter(|_| !source_only) {
             if !panes.variables.is_empty() || panes.tab() == Some(BottomTab::Variables) {
                 draw_variables(
                     out,
@@ -2074,7 +2173,7 @@ impl View {
                 )?;
             }
         }
-        if let Some(screen) = screen {
+        if let Some(screen) = screen.filter(|_| !source_only) {
             let selected = selection.and_then(|s| s.head.map(|head| s.range(head)));
             self.shell_offset = screen.display_offset();
             draw_shell(out, screen, selected, &panes.bottom, width, colors)?;
@@ -2116,35 +2215,7 @@ impl View {
                 )?;
             }
         } else if height >= 2 {
-            clear_row(out, total_body)?;
-            queue!(out, SetAttribute(Attribute::Reverse))?;
-            let name = e
-                .file
-                .path
-                .as_ref()
-                .map_or_else(|| "[untitled]".into(), |p| p.to_string_lossy());
-            let dirty = if e.file.dirty(b.text()) { " [+]" } else { "" };
-            let split = if e.file_panes {
-                format!(" [Pane {}/{}]", e.active_tab() + 1, e.tabs().len())
-            } else {
-                match b.split_side() {
-                    Some(Side::Left) => " [Split Left]",
-                    Some(Side::Right) => " [Split Right]",
-                    None => "",
-                }
-                .to_owned()
-            };
-            let status = format!(
-                " {}{dirty}{split}  {name}",
-                focused_run.map_or(e.mode.label(), |r| r.kind.name())
-            );
-            let position = file_menu::status_tail(e, width, col).text;
-            let room = width.saturating_sub(position.len());
-            let used = text(out, &status, 0, room)?;
-            write!(out, "{:pad$}", "", pad = room - used)?;
-            if room < width {
-                text(out, &position, 0, width - room)?;
-            }
+            draw_status(out, e, size, col)?;
         }
         clear_row(out, height - 1)?;
         let mut caret = None;

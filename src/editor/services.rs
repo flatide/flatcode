@@ -392,9 +392,27 @@ impl Document {
                 self.finish_action(action, result.as_ref());
             }
             lsp::Event::Diagnostic(rev, issue) if rev == self.buffer.revision => {
-                self.services.diagnostic = issue.map(|(line, col, message)| {
+                let diagnostic = issue.map(|(line, col, message)| {
+                    // Keep the cause visible on one line even below a long module root.
+                    if let Some((at, detail)) = crate::runtime::module_error(&message) {
+                        let path = std::path::Path::new(&at.source);
+                        let file = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy();
+                        return format!(
+                            "LSP {line}:{} Runtime Error at {file}:{}:{}: {detail}",
+                            col + 1,
+                            at.line,
+                            at.column + 1
+                        );
+                    }
                     self.tool_message(format!("LSP {line}:{} {message}", col + 1))
                 });
+                if diagnostic == self.services.diagnostic {
+                    return redraw;
+                }
+                self.services.diagnostic = diagnostic;
             }
             lsp::Event::RetryCompletion(rev, cursor)
                 if rev == self.buffer.revision && self.can_complete_at(cursor) =>

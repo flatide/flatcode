@@ -14,7 +14,7 @@ pub(crate) use lexer::PieceKind;
 pub use signature::Signature;
 
 use crate::buffer::Buffer;
-use crate::resolver::FileModuleResolver;
+use crate::resolver::DocumentImports;
 use crossterm::style::Color;
 use lexer::{pieces, Piece, KEYWORDS};
 use propertee_core::ast::{FunctionDef, Import, StmtKind};
@@ -26,19 +26,6 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-
-pub fn resolve_import(resolver: &FileModuleResolver, import: &Import) -> Option<ModuleSource> {
-    let request = ModuleRequest {
-        module_id: import.module_id(),
-        version: import
-            .version
-            .as_ref()
-            .map(|v| v.digits.parse())
-            .transpose()
-            .ok()?,
-    };
-    resolver.resolve(&request).ok().flatten()
-}
 
 fn lone_returns(text: &str) -> impl Iterator<Item = usize> + '_ {
     text.match_indices('\r')
@@ -77,28 +64,6 @@ pub fn script_source(source: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(snapshot)
-}
-
-pub struct Diagnostic {
-    pub line: i32,
-    pub col: i32,
-    pub message: String,
-}
-
-pub fn check_syntax(source: &str) -> Result<(), Diagnostic> {
-    let program = parser::parse(&script_source(source), "<memory>").map_err(|e| Diagnostic {
-        line: e.line,
-        col: e.col,
-        message: e.message,
-    })?;
-    if let Some(e) = parser::load_checks::first_violation(&program) {
-        return Err(Diagnostic {
-            line: e.line,
-            col: e.col,
-            message: format!("load error at {}:{} - {}", e.line, e.column(), e.message),
-        });
-    }
-    Ok(())
 }
 
 pub struct Token {
@@ -291,29 +256,38 @@ impl Syntax {
         Some(id.start..id.end)
     }
 
-    // The call itself may be unfinished. Parse only the matching import declaration.
-    fn find_import(&self, source: &str, alias: &str) -> Option<Import> {
+    // An unfinished call must not prevent lookup. Parse the complete import
+    // header together so every alias uses the same root, even in a module tab.
+    pub fn imports(&self, source: &str) -> Vec<Import> {
         let mut tokens = self
             .code_tokens(0..self.tokens.len())
             .filter(|p| p.kind != PieceKind::Semicolon);
+        let mut end = 0;
         while let Some(start) = tokens.next() {
-            if start.text(source) != "import" {
+            if start.text(source) != "import" || !tokens.any(|p| p.text(source) == "as") {
                 break;
             }
-            tokens.find(|p| p.text(source) == "as")?;
-            let name = tokens.next()?;
-            if name.text(source) == alias {
-                let header = parser::parse(&source[start.start..name.end], "<memory>").ok()?;
-                return header.imports.into_iter().find(|i| i.alias.name == alias);
+            let Some(name) = tokens.next().filter(|p| p.kind == PieceKind::Identifier) else {
+                break;
+            };
+            end = name.end;
+        }
+        if end > 0 {
+            if let Ok(header) = parser::parse(&script_source(&source[..end]), "<memory>") {
+                return header.imports;
             }
         }
-        None
+        Vec::new()
     }
 
     pub fn imported_module(&self, source: &str, path: &Path, alias: &str) -> Option<ModuleSource> {
-        let import = self.find_import(source, alias)?;
-        let resolver = FileModuleResolver::new(path.parent()?).ok()?;
-        resolve_import(&resolver, &import)
+        let imports = self.imports(source);
+        let request = ModuleRequest::of(imports.iter().find(|i| i.alias.name == alias)?).ok()?;
+        DocumentImports::new(path, imports)?
+            .resolver
+            .resolve(&request)
+            .ok()
+            .flatten()
     }
 
     fn module_functions(

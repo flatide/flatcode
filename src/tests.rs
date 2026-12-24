@@ -13,6 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod nested_debug;
+mod nested_imports;
+
 pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
@@ -110,6 +113,126 @@ fn rendered(
     let mut terminal = vt100::Parser::new(height.try_into().unwrap(), width.try_into().unwrap(), 0);
     terminal.process(&frame);
     terminal.screen().clone()
+}
+
+// A remote terminal keeps all prior cells. Compare its accumulated output
+// after each move with drawing the same editor into a blank terminal.
+fn check_incremental_frames(
+    e: &mut Editor,
+    size: (u16, u16),
+    keys: impl IntoIterator<Item = KeyCode>,
+) {
+    let mut terminal =
+        vt100::Parser::new(size.1.try_into().unwrap(), size.0.try_into().unwrap(), 0);
+    let mut view = View::default();
+    let mut frame = Vec::new();
+    view.draw(&mut frame, e, size, true).unwrap();
+    terminal.process(&frame);
+    let full_len = frame.len();
+    let mut partial = false;
+    for code in keys {
+        let input = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(view.repeat_key(e, &input).is_some());
+        view.handle(e, input, size);
+        frame.clear();
+        view.draw_frame(&mut frame, e, size, true, true).unwrap();
+        partial |= !frame.is_empty() && frame.len() < full_len / 2;
+        terminal.process(&frame);
+        let actual = terminal.screen();
+        let expected = rendered(&mut View::default(), e, size, true);
+        assert_eq!(actual.cursor_position(), expected.cursor_position());
+        assert_eq!(actual.hide_cursor(), expected.hide_cursor());
+        assert_eq!(actual.cursor_style(), expected.cursor_style());
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                assert_eq!(
+                    actual.cell(y, x),
+                    expected.cell(y, x),
+                    "{code:?} at {x},{y}"
+                );
+            }
+        }
+    }
+    assert!(partial, "input always sent full frames");
+}
+
+#[test]
+fn navigation_frames_preserve_tabs_gutters_and_brackets_when_scrolling_both_ways() {
+    let source = "[\n  \"한글\",\n  2\n]\n(\n  \"가나다\"\n)\nlast";
+    let mut e = editor_for(Some("scroll.tee"), source, Mode::Standard);
+    ctrl(&mut e, 'n');
+    e.select_tab(0);
+    let keys = [KeyCode::Down; 7].into_iter().chain([KeyCode::Up; 7]);
+    check_incremental_frames(&mut e, (42, 7), keys);
+}
+
+#[test]
+fn navigation_frames_follow_wide_text_with_and_without_wrapping() {
+    let source = "(한글1234567890\t가나다라마바사아자차카타파하)e\u{301}";
+    for wrap in [false, true] {
+        let mut e = editor(source, Mode::ViNormal);
+        e.wrap_source = wrap;
+        let keys = [KeyCode::Char('l'); 32]
+            .into_iter()
+            .chain([KeyCode::Char('h'); 32]);
+        check_incremental_frames(&mut e, (18, 4), keys);
+    }
+}
+
+#[test]
+fn navigation_frames_erase_the_previous_signature_popup() {
+    let mut e = editor_for(Some("hint.tee"), "\nreturn 1", Mode::Standard);
+    typed(&mut e, "SUBSTRING(");
+    assert!(e.signature.is_some());
+    check_incremental_frames(&mut e, (48, 7), [KeyCode::Left; 3]);
+    assert!(e.signature.is_none());
+}
+
+#[test]
+fn incremental_edits_match_full_render_after_scrolling_and_recoloring() {
+    let text = "(한글)\nvalue = 1234 + 2\nPRINT(12)\n".repeat(8);
+    for split in [false, true] {
+        for wrap in [false, true] {
+            let mut e = editor_for(Some("scroll.tee"), &text, Mode::Standard);
+            e.wrap_source = wrap;
+            if split {
+                ctrl(&mut e, '\\');
+            }
+            let keys = [KeyCode::Down; 12]
+                .into_iter()
+                .chain([KeyCode::Up; 5])
+                .chain("/*한글*/012345678901234567890".chars().map(KeyCode::Char))
+                .chain([KeyCode::Backspace; 24])
+                .chain([KeyCode::Left, KeyCode::Delete, KeyCode::Right, KeyCode::Up]);
+            check_incremental_frames(&mut e, (49, 10), keys);
+        }
+    }
+}
+
+#[test]
+fn type_ahead_preserves_vi_insert_undo_and_signature_hints() {
+    for mode in [Mode::Standard, Mode::ViInsert] {
+        let mut e = editor_for(Some("hint.tee"), "next\r\n한글\nlast", mode);
+        e.buffer.breakpoints.insert(2);
+        typed(&mut e, "S");
+        let keys = "UBSTRING("
+            .chars()
+            .map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT))
+            .collect::<Vec<_>>();
+        e.type_ahead(&keys);
+        assert!(e.signature.is_some());
+        assert_eq!(e.buffer.line(0), "SUBSTRING(next");
+        assert_eq!(e.buffer.line(1), "한글");
+        assert_eq!(e.buffer.line(2), "last");
+        if mode == Mode::ViInsert {
+            key(&mut e, KeyCode::Esc);
+            typed(&mut e, "u");
+        } else {
+            ctrl(&mut e, 'z');
+        }
+        assert_eq!(e.buffer.text(), "next\r\n한글\nlast");
+        assert!(e.buffer.breakpoints.contains(&2));
+    }
 }
 
 #[test]
@@ -1120,12 +1243,18 @@ fn syntax_check_uses_unsaved_text_without_running_or_saving_it() {
     assert_eq!(e.buffer.revision, revision);
     assert!(matches!(e.panel, Panel::Editing));
     assert!(!marker.exists());
-    assert_eq!(fs::read_to_string(file).unwrap(), "x = )");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "x = )");
 
     paste(&mut e, "import absent as m\nreturn m::f()");
     assert!(e.message.is_empty());
     ctrl(&mut e, 'k');
-    assert_eq!(e.message, "Syntax OK");
+    assert!(
+        e.message.contains("Module 'absent' was not found"),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.buffer.cursor(), 0);
+    assert_eq!(fs::read_to_string(file).unwrap(), "x = )");
 }
 
 #[test]
@@ -3501,6 +3630,28 @@ fn run_executes_the_unsaved_buffer_in_a_fresh_engine() {
 }
 
 #[test]
+fn typing_does_not_resend_unchanged_output() {
+    let mut e = editor("return 42", Mode::Standard);
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| !r.active());
+    key(&mut e, KeyCode::Esc);
+    e.message.clear();
+    let mut view = View::default();
+    let mut frame = Vec::new();
+    let size = (80, 24);
+    view.draw(&mut frame, &mut e, size, true).unwrap();
+    assert!(String::from_utf8_lossy(&frame).contains("Result: 42"));
+    let input = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    view.handle(&mut e, input, size);
+    frame.clear();
+    view.draw_frame(&mut frame, &mut e, size, true, true)
+        .unwrap();
+    let output = String::from_utf8_lossy(&frame);
+    assert!(output.contains("Ln 1  Col 2"));
+    assert!(!output.contains("Result: 42"));
+}
+
+#[test]
 fn finished_output_survives_editing_and_tab_switches_until_replaced_or_closed() {
     let mut e = editor("return 42", Mode::Standard);
     key(&mut e, KeyCode::F(7));
@@ -4183,6 +4334,95 @@ fn held_drag_scrolls_only_its_wrapped_split_and_stops_inside_or_on_cancel() {
     view.handle(&mut e, Event::Key(KeyEvent::from(KeyCode::Esc)), size);
     assert!(view.poll_interval(None).is_none());
     assert!(e.buffer.selection().is_none());
+}
+
+#[test]
+fn shift_click_after_drag_extends_shrinks_and_crosses_the_original_anchor() {
+    let size = (32, 8);
+    for mode in [Mode::Standard, Mode::ViNormal, Mode::ViInsert] {
+        let mut e = editor("0123456789", mode);
+        e.show_line_numbers = false;
+        let mut view = View::default();
+        for (kind, x) in [
+            (MouseEventKind::Down(MouseButton::Left), 4),
+            (MouseEventKind::Drag(MouseButton::Left), 6),
+            (MouseEventKind::Up(MouseButton::Left), 6),
+        ] {
+            view.handle(&mut e, mouse(kind, x, 0), size);
+        }
+        for (x, expected) in [(9, "45678"), (5, "4"), (1, "123"), (2, "23")] {
+            click_with(&mut view, &mut e, size, x, 0, KeyModifiers::SHIFT);
+            assert_eq!(e.buffer.selection_anchor(), 4);
+            assert_eq!(&e.buffer.text()[e.buffer.edit_range()], expected);
+            assert!(e.take_system_copy().is_none());
+        }
+        ctrl(&mut e, 'c');
+        assert_eq!(e.take_system_copy().as_deref(), Some("23"));
+        click_with(&mut view, &mut e, size, 8, 0, KeyModifiers::NONE);
+        assert_eq!(e.buffer.cursor(), 8);
+        assert!(e.buffer.selection().is_none());
+    }
+}
+
+#[test]
+fn a_shift_release_without_a_press_only_extends_an_existing_selection() {
+    let size = (40, 9);
+    let mut e = editor("before\nmiddle\nafter", Mode::Standard);
+    e.show_line_numbers = false;
+    let mut view = View::default();
+    let release = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: 3,
+        row: 2,
+        modifiers: KeyModifiers::SHIFT,
+    });
+    view.handle(&mut e, release.clone(), size);
+    assert_eq!(e.buffer.cursor(), 0);
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), 2, 0),
+        size,
+    );
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), 4, 0),
+        size,
+    );
+    view.handle(&mut e, release, size);
+    assert_eq!(&e.buffer.text()[e.buffer.edit_range()], "fore\nmiddle\naft");
+    assert!(view.poll_interval(None).is_none());
+    assert!(e.take_system_copy().is_none());
+}
+
+#[test]
+fn shift_click_in_wrapped_gutter_extends_a_released_backward_drag_to_line_start() {
+    let size = (16, 9);
+    let text = "before\r\n한e\u{301}0123456789ABC\r\ntail";
+    let mut e = editor(text, Mode::Standard);
+    e.wrap_source = true;
+    let mut view = View::default();
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Down(MouseButton::Left), 8, 3),
+        size,
+    );
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Drag(MouseButton::Left), 4, 3),
+        size,
+    );
+    view.handle(
+        &mut e,
+        mouse(MouseEventKind::Up(MouseButton::Left), 4, 3),
+        size,
+    );
+    assert_eq!(&text[e.buffer.edit_range()], "ail");
+    click_with(&mut view, &mut e, size, 0, 2, KeyModifiers::SHIFT);
+    assert_eq!(e.buffer.selection(), Some(e.buffer.start(1)..text.len()));
+    assert!(rendered(&mut view, &mut e, size, true)
+        .cell(1, 3)
+        .unwrap()
+        .inverse());
 }
 
 #[test]

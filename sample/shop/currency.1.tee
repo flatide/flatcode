@@ -1,0 +1,8 @@
+// Both imports resolve to version 1, so both callers share this state.
+function init(unit) do
+    ::unit = unit
+end
+
+function label(amount) do
+    return "" + amount + " " + ::unit
+end

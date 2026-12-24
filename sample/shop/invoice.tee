@@ -1,0 +1,6 @@
+// All paths start at the entry script's folder. Only this file sees money.
+import shop.currency as money
+
+function total(prices) do
+    return money::label(SUM(prices))
+end

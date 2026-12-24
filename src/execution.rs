@@ -1,8 +1,8 @@
 use crate::buffer::display_width;
 use crate::image_viewer::OutputImages;
-use crate::language::{resolve_import, script_source, Language};
+use crate::language::{script_source, Language};
 use crate::resolver::FileModuleResolver;
-use propertee_cli::{args::Options, stack};
+use propertee_cli::{args::Options, imports, stack};
 use propertee_core::ast::StmtKind;
 use propertee_core::coop::AbortHandle;
 use propertee_core::interp::{BreakReason, Breakpoints, DebugCommand, DebugFrame, EvalError, Sink};
@@ -366,12 +366,11 @@ impl Request {
         if debug {
             let commands = commands.clone();
             let mut live = LiveBreakpoints::from([(None, session.debug_breakpoints())]);
-            // Register the resolved imports even if their tabs are opened after the entry pause.
-            for import in &program.imports {
-                if let Some(module) = resolve_import(resolver, import) {
-                    let lines = session.debug_breakpoints_for(&module.source_id);
-                    live.insert(Some(module.source_id), lines);
-                }
+            // A module imported only by another module may get its first
+            // breakpoint after the entry pause, when its tab is opened.
+            for module in imports::reached(&program.imports, resolver) {
+                let lines = session.debug_breakpoints_for(&module.source_id);
+                live.insert(Some(module.source_id), lines);
             }
             for (source, lines) in &self.breaks {
                 if let Some(target) = live.get(source) {

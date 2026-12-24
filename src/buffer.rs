@@ -398,6 +398,28 @@ impl Buffer {
     }
 
     fn splice(&mut self, range: Range<usize>, value: &str, cursor: usize) {
+        // Typing within a line preserves all line numbers and breakpoints.
+        // Keep the full update for split views and edits that can join CR + LF.
+        if self.split.is_none()
+            && !value.contains(['\r', '\n'])
+            && !self.text[range.clone()].contains(['\r', '\n'])
+            && !self.text[..range.start].ends_with('\r')
+        {
+            let next = self.row_at(range.start) + 1;
+            self.text.replace_range(range.clone(), value);
+            if value.len() != range.len() {
+                for offset in &mut self.starts[next..] {
+                    *offset = *offset - range.len() + value.len();
+                }
+            }
+        } else {
+            self.splice_lines(range, value);
+        }
+        self.go(cursor, false);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn splice_lines(&mut self, range: Range<usize>, value: &str) {
         let old_len = self.text.len();
         let first_row = self.row_at(range.start);
         let tracked = self
@@ -435,8 +457,6 @@ impl Buffer {
                 })
                 .collect();
         }
-        self.go(cursor, false);
-        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn toggle_breakpoint(&mut self) -> bool {

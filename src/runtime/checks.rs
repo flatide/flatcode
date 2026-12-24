@@ -1,6 +1,8 @@
 use super::{diagnostic_location, lists_option, Temporary};
-use crate::language::{script_source, tcsh, Language, PieceKind};
+use crate::language::{script_source, tcsh, Language, PieceKind, Syntax};
 use crate::process::Process;
+use crate::resolver::DocumentImports;
+use propertee_core::{Engine, EngineError};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read};
@@ -11,6 +13,51 @@ pub enum CheckResult {
     Builtin,
     Passed,
     Diagnostic(String, Option<(u32, u32)>),
+}
+
+impl CheckResult {
+    fn module(
+        imports: &DocumentImports,
+        source: &str,
+        line: u32,
+        column: u32,
+        detail: &str,
+    ) -> Self {
+        let file = Path::new(source);
+        let relative = file
+            .strip_prefix(crate::file::path_key(imports.resolver.root()))
+            .unwrap_or(file);
+        Self::Diagnostic(
+            format!("{detail} ({}:{line}:{column})", relative.display()),
+            imports.position_for(source),
+        )
+    }
+
+    // Use the runtime's non-executing load gate, including version checks,
+    // duplicate aliases, indirect dependencies and circular imports.
+    pub fn bundled(text: &str, imports: Option<DocumentImports>) -> Self {
+        let mut engine = Engine::new();
+        engine.set_stack_size(propertee_cli::stack::stack_size());
+        if let Some(doc) = &imports {
+            engine.set_module_resolver(Some(doc.resolver.clone()));
+        }
+        let position = |line: i32, col: i32| (line > 0).then_some((line as u32, col.max(0) as u32));
+        match engine.check(&script_source(text)) {
+            Ok(()) => Self::Passed,
+            Err(EngineError::Syntax(e)) => Self::Diagnostic(e.message, position(e.line, e.col)),
+            Err(EngineError::Runtime(e)) => {
+                let at = position(e.line, e.col);
+                if let (Some(doc), Some(source), Some((line, col))) = (&imports, &e.source_id, at) {
+                    return Self::module(doc, source, line, col + 1, &e.message);
+                }
+                Self::Diagnostic(
+                    format!("load error at {}:{} - {}", e.line, e.column(), e.message),
+                    at,
+                )
+            }
+            Err(e) => Self::Diagnostic(e.to_string(), None),
+        }
+    }
 }
 
 // Compile the unsaved UTF-8 text, without importing it or writing bytecode.
@@ -37,6 +84,7 @@ pub struct SyntaxCheck {
     child: Process,
     snapshot: Temporary,
     capture: Temporary,
+    imports: Option<DocumentImports>,
     pub revision: u64,
     pub path: PathBuf,
 }
@@ -49,6 +97,7 @@ impl SyntaxCheck {
         path: &Path,
         text: &str,
         revision: u64,
+        syntax: Option<&Syntax>,
     ) -> io::Result<Option<Self>> {
         let (mut command, snapshot, stage) = match language {
             Language::ProperTee | Language::Json => {
@@ -117,6 +166,7 @@ impl SyntaxCheck {
             capture,
             child,
             revision,
+            imports: syntax.and_then(|s| DocumentImports::new(path, s.imports(text))),
             path: path.to_owned(),
         }))
     }
@@ -141,11 +191,17 @@ impl SyntaxCheck {
             }
             let file = File::create(&self.capture.0)?;
             let path = std::path::absolute(&self.path)?;
+            let root = self
+                .imports
+                .as_ref()
+                .map(|i| i.resolver.root())
+                .or_else(|| path.parent())
+                .unwrap_or(Path::new("."));
             self.child = Process::spawn(
                 Command::new(runtime)
                     .arg("--check")
                     .arg("--module-root")
-                    .arg(path.parent().unwrap_or(Path::new(".")))
+                    .arg(root)
                     .arg(&self.snapshot.0)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -179,6 +235,15 @@ impl SyntaxCheck {
         let message = text
             .trim()
             .replace(self.snapshot.0.to_string_lossy().as_ref(), &entry);
+        if let (Some(doc), Some((at, detail))) = (&self.imports, super::module_error(&message)) {
+            return Ok(Some(CheckResult::module(
+                doc,
+                &at.source,
+                at.line,
+                at.column + 1,
+                detail,
+            )));
+        }
         let at = diagnostic_location(&message, &entry)
             .filter(|at| at.source == entry)
             .map(|at| (at.line, at.column));
@@ -282,6 +347,7 @@ mod tests {
             Path::new("unsaved"),
             source,
             1,
+            None,
         ) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
             result => result.unwrap().unwrap(),

@@ -132,6 +132,35 @@ def standard_session(binary, directory):
     assert (directory / "standard.tee").read_bytes() == 'if true then\n    PRINT("한글")\nend\n'.encode()
 
 
+def key_repeat_session(binary, directory):
+    path = directory / "repeat.tee"
+    lines = [f'PRINT("테스트 {i}", {i} + 1)\n' for i in range(120)]
+    path.write_text("".join(lines))
+    with Terminal(binary, directory, "--standard", path.name) as t:
+        initial = t.expect("\x1b[?25h")
+        t.send("\x1b[B")
+        moved = t.expect("Ln 2  Col 1")
+        assert b"PRINT" in initial and len(moved) < len(initial) // 2
+        t.expect("\x1b[?25h")
+        t.send("한")
+        edited = t.expect("Ln 2  Col 3")
+        assert b"PRINT" in edited and len(edited) < len(initial) // 2
+        t.expect("\x1b[?25h")
+        t.send("\x7f")
+        t.expect("Ln 2  Col 1")
+        t.expect("\x1b[?25h")
+        # A single write simulates a backlog followed immediately by a
+        # direction change, repeated edits, a save and a quit.
+        mixed = "aBc1_한글" * 12
+        t.send("\x1b[B" * 90 + "\x1b[A" * 3 + "x" * 70 + "\x7f" * 6
+               + mixed + "\x1b[D\x1b[D\x1b[C!\x13\x11")
+        frames = t.expect("Saved repeat.tee")
+        assert frames.count(b"\x1b[?25l") < 40
+        t.exited()
+    lines[88] = "x" * 64 + mixed[:-1] + "!" + mixed[-1] + lines[88]
+    assert path.read_text() == "".join(lines)
+
+
 def help_shortcut_session(binary, directory):
     version_line = subprocess.check_output([binary, "--version"], text=True).splitlines()[0]
     name, version = version_line.split()
@@ -199,6 +228,7 @@ def file_browser_session(binary, directory):
         t.expect("F1 Help")
         t.send("\x14")
         t.expect("Shell focused")
+        t.expect("flat-test$ ")  # finish shell startup before switching away
         t.send("\x07")
         t.expect("Editor focused")
         t.send("\x0f")
@@ -1634,7 +1664,9 @@ def shell_wrap_session(binary, directory):
         t.expect("$ : abcdefghijklmnopqrst")
         t.expect("UVWXYZ0123456789")  # continuation while still editing the command
         t.send("\r")
+        t.expect("$ ")
         resize(42)
+        t.expect("$ : abcdefghijklmnopqrstUVWXYZ0123456789")  # reflow completed
         t.send("cat wrap.txt\r")
         t.expect(prefix + "한" + alphabet[:17])
         t.expect(alphabet[17:] + "마침")
@@ -2158,6 +2190,30 @@ def editor_mouse_session(binary, directory):
     assert path.read_bytes() == "Ae\u0301Z\r\nOK\r\ntail한e\u0301Z\r\nbe".encode()
 
 
+def extend_drag_session(binary, directory):
+    path = directory / "extend-drag.txt"
+    lines = [f"line{i:02}" for i in range(30)]
+    path.write_bytes("\r\n".join(lines).encode())
+    with Terminal(binary, directory, "--standard", path.name) as t:
+        t.expect("F1 Help")
+        t.left("down", 7, 2)  # offset 2 of line01
+        t.left("drag", 10, 2)
+        t.left("up", 10, 2)
+        t.wheel("down", 6, 3)
+        t.left("down", 8, 3, modifiers=4)  # Shift+click with the anchor offscreen
+        t.left("up", 8, 3)  # release Shift first
+        assert b"\x1b]52;" not in t.expect("Ln 6  Col 4")
+        t.send("\x03")
+        t.expect_clipboard("\r\n".join([lines[1][2:], *lines[2:5], lines[5][:3]]))
+        t.expect("Copied")
+        t.left("down", 6, 1, modifiers=24)  # Ctrl+Alt shrinks the same range
+        t.left("up", 6, 1, modifiers=24)
+        t.send("X\x13\x11")
+        t.expect("Saved extend-drag.txt")
+        t.exited()
+    assert path.read_bytes() == "\r\n".join([lines[0], "liXine03", *lines[4:]]).encode()
+
+
 def drag_scroll_session(binary, directory):
     path = directory / "drag-scroll.txt"
     lines = [f"row-{i:02}" for i in range(1, 26)]
@@ -2492,6 +2548,7 @@ if __name__ == "__main__":
             print("X11 clipboard round trip passed.")
             sys.exit(0)
         standard_session(binary, Path(temp))
+        key_repeat_session(binary, Path(temp))
         help_shortcut_session(binary, Path(temp))
         file_browser_session(binary, Path(temp))
         file_tabs_session(binary, Path(temp))
@@ -2525,10 +2582,11 @@ if __name__ == "__main__":
         shell_application_session(binary, Path(temp))
         wheel_session(binary, Path(temp))
         editor_mouse_session(binary, Path(temp))
+        extend_drag_session(binary, Path(temp))
         drag_scroll_session(binary, Path(temp))
         line_comment_session(binary, Path(temp))
         terminal_selection_session(binary, Path(temp))
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 49 terminal sessions passed.")
+    print("All 51 terminal sessions passed.")
