@@ -50,7 +50,7 @@ const HELP: &[&str] = &[
     "Plain text   F4 or Ctrl+K asks for a type first   1 ProperTee   2 JSON   0 Auto",
     "Ctrl+F Find   F3/Shift+F3 Next/prev   F5 Replace all   Ctrl+K Check syntax",
     "Ctrl+P Split files   Ctrl+\\ Split current   Ctrl+L Next pane   Ctrl+D Diff",
-    "Double-click a file tab to switch between tabs and side-by-side editing",
+    "Drag file tabs to reorder   Double-click to toggle side-by-side editing",
     "Ctrl+/ or Ctrl+7  Toggle line comments    Vi commands  :comment / :uncomment",
     "Ctrl+T Open/hide terminal   Ctrl+G Switch focus   Shift+PgUp/PgDn History",
     "Terminal   Drag to copy   Ctrl+V Paste   Ctrl+C Interrupt   Wheel Scroll",
@@ -186,6 +186,7 @@ struct HoverTarget {
 enum EdgeStep {
     Rows(isize),
     Columns(isize),
+    Tabs(isize),
 }
 
 fn edge_direction(cell: u16, range: Range<usize>) -> Option<isize> {
@@ -207,6 +208,7 @@ enum SourceClick {
 }
 
 enum MouseDrag {
+    FileTab(TabDrag),
     Source {
         anchor: usize,
         last_cell: CellPosition,
@@ -534,6 +536,60 @@ fn input_line(out: &mut impl Write, label: &str, input: &Input, width: usize) ->
     let left = (x + 1).saturating_sub(width);
     text(out, &value, left, width)?;
     Ok(x - left)
+}
+
+struct TabDrag {
+    origin: usize,
+    current: usize,
+    start_column: u16,
+    double_click: bool,
+}
+
+impl TabDrag {
+    fn move_to(&mut self, e: &mut Editor, target: usize) -> bool {
+        // A debugger stop can focus a different document during a drag.
+        if self.current != e.active_tab() || !e.move_active_tab(target) {
+            return false;
+        }
+        self.current = target;
+        true
+    }
+
+    fn update(
+        &mut self,
+        e: &mut Editor,
+        mouse: MouseEvent,
+        width: u16,
+        source: &SourceLayout,
+        first_tab: usize,
+    ) -> bool {
+        let released = matches!(mouse.kind, MouseEventKind::Up(_));
+        if self.current != e.active_tab() || source.rows.start == 0 {
+            return false;
+        }
+        if !released {
+            self.double_click = false;
+        }
+        if mouse.row != 0 || mouse.column >= width {
+            return released && self.move_to(e, self.origin);
+        }
+        // Selecting a tab can change pane widths. A stationary click must never
+        // move a file, even if a different title is now under the pointer.
+        if self.current == self.origin && mouse.column == self.start_column {
+            if self.double_click {
+                e.toggle_file_panes();
+                return true;
+            }
+            return false;
+        }
+        let target = if e.file_panes {
+            source.hit(mouse.column).map_or(self.current, |p| p.tab)
+        } else {
+            let tabs = TabBar::new(e, usize::from(width), first_tab);
+            tabs.at(usize::from(mouse.column)).unwrap_or(tabs.end - 1)
+        };
+        self.move_to(e, target)
+    }
 }
 
 struct TabBar {
@@ -1082,6 +1138,7 @@ impl View {
         width: u16,
     ) -> Option<(Range<usize>, Range<usize>)> {
         match self.drag.as_ref()? {
+            MouseDrag::FileTab(_) => Some((0..1, 0..usize::from(width))),
             MouseDrag::Source { .. } => {
                 let pane = panes.source.active();
                 Some((panes.source.rows.clone(), pane.x..pane.x + pane.width))
@@ -1097,6 +1154,13 @@ impl View {
 
     fn track_edge(&mut self, pointer: CellPosition, panes: &PaneLayout, width: u16) {
         let direction = self.selection_area(panes, width).and_then(|(rows, cols)| {
+            if matches!(self.drag, Some(MouseDrag::FileTab(_))) {
+                return if pointer.0 == 0 {
+                    edge_direction(pointer.1, cols).map(EdgeStep::Tabs)
+                } else {
+                    None
+                };
+            }
             let vertical = edge_direction(pointer.0, rows).map(EdgeStep::Rows);
             if let Some(MouseDrag::DebugText(s)) = &self.drag {
                 if s.pane() == DebugPane::Variables {
@@ -1159,6 +1223,12 @@ impl View {
                     usize::from(pointer.1).clamp(cols.start, cols.end - 1) as u16,
                 );
                 match step {
+                    EdgeStep::Tabs(delta) => match &mut self.drag {
+                        Some(MouseDrag::FileTab(tab)) => {
+                            tab.move_to(e, tab.current.saturating_add_signed(delta))
+                        }
+                        _ => false,
+                    },
                     EdgeStep::Rows(delta) => self.scroll_selection(e, &panes, at, delta),
                     EdgeStep::Columns(delta) => match (&mut self.drag, e.current_execution_mut()) {
                         (Some(MouseDrag::DebugText(s)), Some(run)) => s.pan(run, at, delta),
@@ -1356,11 +1426,15 @@ impl View {
                             self.drag = None;
                             e.focus_shell(false);
                             e.select_tab(index);
-                            if self
-                                .clicks
-                                .is_double_click(mouse, ClickTarget::FileTab(index))
-                            {
-                                e.toggle_file_panes();
+                            if mouse.modifiers.is_empty() {
+                                self.drag = Some(MouseDrag::FileTab(TabDrag {
+                                    origin: index,
+                                    current: index,
+                                    start_column: mouse.column,
+                                    double_click: self
+                                        .clicks
+                                        .is_double_click(mouse, ClickTarget::FileTab(index)),
+                                }));
                             }
                             return Update::Redraw;
                         }
@@ -1450,6 +1524,9 @@ impl View {
                 match (key.code, drag) {
                     (KeyCode::Esc, drag) => {
                         match drag {
+                            MouseDrag::FileTab(mut tab) => {
+                                tab.move_to(e, tab.origin);
+                            }
                             MouseDrag::Source { anchor, .. } => e.select_source(anchor, anchor),
                             MouseDrag::SourceDivider {
                                 count,
@@ -1728,6 +1805,13 @@ impl View {
                 };
                 let released = matches!(mouse.kind, MouseEventKind::Up(_));
                 match &mut drag {
+                    MouseDrag::FileTab(tab) => {
+                        let moved = tab.update(e, mouse, width, &panes.source, self.first_tab);
+                        if !released {
+                            self.drag = Some(drag);
+                        }
+                        return if moved { Update::Redraw } else { Update::None };
+                    }
                     MouseDrag::Source {
                         anchor,
                         last_cell,
@@ -2027,6 +2111,9 @@ impl View {
         let focused_run = e.focused_execution();
         let live_shell = e.visible_shell();
         let stale_drag = match &self.drag {
+            Some(MouseDrag::FileTab(tab)) => {
+                tab.current != e.active_tab() || panes.source.rows.start == 0
+            }
             Some(MouseDrag::SourceDivider { count, .. }) => *count != panes.source.count(),
             Some(MouseDrag::VariablesDivider { .. }) => panes.variables.is_empty(),
             Some(MouseDrag::DebugText(selection)) => {

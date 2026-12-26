@@ -84,6 +84,40 @@ impl Editor {
         }
     }
 
+    pub fn move_active_tab(&mut self, to: usize) -> bool {
+        let from = self.active;
+        if from == to
+            || to >= self.tabs.len()
+            || self.diff.is_some()
+            || !matches!(self.panel, Panel::Editing)
+        {
+            return false;
+        }
+        // Move the document intact, including unsaved edits, views and running jobs.
+        // Dividers and viewport positions stay with their screen slots.
+        let doc = self.tabs.remove(from);
+        self.tabs.insert(to, doc);
+        self.active = to;
+        let remap = |index: usize| {
+            if index == from {
+                to
+            } else if from < index && index <= to {
+                index - 1
+            } else if to <= index && index < from {
+                index + 1
+            } else {
+                index
+            }
+        };
+        for doc in &mut self.tabs {
+            doc.debug_owner = doc.debug_owner.map(remap);
+        }
+        if let Some(jump) = &mut self.output_jump {
+            jump.owner = remap(jump.owner);
+        }
+        true
+    }
+
     pub fn cycle_tab(&mut self, next: bool) {
         let count = self.tabs.len();
         let offset = if next { 1 } else { count - 1 };

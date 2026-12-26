@@ -335,6 +335,33 @@ def file_syntax_session(binary, directory):
     assert (directory / "plain.log").read_text() == source
 
 
+def drag_file_tab_session(binary, directory):
+    env = {"XDG_STATE_HOME": str(directory / "drag-tabs-state"), "NO_COLOR": "1"}
+    names = ("first.txt", "second.txt", "third.txt")
+    for name, text in zip(names, ("alpha", "bravo", "charlie")):
+        (directory / name).write_text(text)
+    with Terminal(binary, directory, "--standard", *names, env=env) as t:
+        t.expect("F1 Help")
+        # Move the inactive third tab to the first slot, shifting the other two.
+        t.left("down", 56, 1)
+        t.left("drag", 4, 1)
+        t.left("up", 4, 1)
+        t.send("\x1b[1;3C")  # Alt+Right from the moved tab
+        frame = t.expect("EDIT  first.txt").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"1 third.txt" in frame and b"\x1b[7m2 first.txt" in frame
+        assert b"3 second.txt" in frame and b"alpha" in frame
+        t.send("\x1b[1;3D")  # Alt+Left returns to the moved document.
+        assert b"charlie" in t.expect("EDIT  third.txt")
+        t.send("\x11")
+        t.exited()
+    with Terminal(binary, directory, "--standard", env=env) as t:
+        frame = t.expect("F1 Help")
+        assert b"\x1b[7m1 third.txt" in frame and b"charlie" in frame
+        assert b"2 first.txt" in frame and b"3 second.txt" in frame
+        t.send("\x11")
+        t.exited()
+
+
 def reopen_tabs_session(binary, directory):
     root = directory / "restore"
     root.mkdir()
@@ -2552,6 +2579,7 @@ if __name__ == "__main__":
         help_shortcut_session(binary, Path(temp))
         file_browser_session(binary, Path(temp))
         file_tabs_session(binary, Path(temp))
+        drag_file_tab_session(binary, Path(temp))
         reopen_tabs_session(binary, Path(temp))
         reopen_layout_session(binary, Path(temp))
         file_syntax_session(binary, Path(temp))
@@ -2589,4 +2617,4 @@ if __name__ == "__main__":
         terminal_copy_menu_session(binary, Path(temp))
         local_clipboard_session(binary, Path(temp))
         forwarded_x11_clipboard_session(binary, Path(temp))
-    print("All 51 terminal sessions passed.")
+    print("All 53 terminal sessions passed.")

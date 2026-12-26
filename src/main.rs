@@ -87,7 +87,7 @@ Alt+M let the terminal select text for right-click Copy    Esc resume editing
 Ctrl+/ or Ctrl+7 toggles line comments on the selection or current line
 Ctrl+O browse files (Tab, Ctrl+click or Alt+click marks files)    Ctrl+S save    Ctrl+F find    Ctrl+Q quit
 Alt+Left/Right switch tabs    Ctrl+N new tab    Ctrl+W close tab
-Double-click a file tab to split files or return to tabs (Ctrl+P)
+Drag file tabs to reorder them. Double-click to split files or return to tabs (Ctrl+P)
 Click the file type in the status bar to choose a language for this tab before saving
 Ctrl+E or click the encoding to change how the tab will be saved (vi :encoding)
 Press r in the encoding menu to decode the original bytes again before editing

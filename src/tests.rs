@@ -2707,6 +2707,106 @@ fn narrow_file_tabs_stay_under_the_pointer_between_clicks() {
 }
 
 #[test]
+fn dragging_a_title_moves_the_whole_document_and_shifts_its_neighbors() {
+    let dir = Scratch::new();
+    let paths = ["가.txt", "b.txt", "c.txt"].map(|name| dir.path(name));
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    typed(&mut e, "한글");
+    e.buffer.breakpoints.insert(1);
+    e.select_source(0, 3);
+    e.select_tab(1);
+    let mut view = View::default();
+    let size = (81, 12);
+    let left = MouseButton::Left;
+    // A quick click followed by a drag must not trigger the split shortcut.
+    click_with(&mut view, &mut e, size, 3, 0, KeyModifiers::NONE);
+    view.handle(&mut e, mouse(MouseEventKind::Down(left), 3, 0), size);
+    view.handle(&mut e, mouse(MouseEventKind::Drag(left), 56, 0), size);
+    let screen = rendered(&mut view, &mut e, size, false);
+    assert!(screen.contents_between(0, 0, 0, 26).contains("1 b.txt"));
+    assert!(screen.contents_between(0, 26, 0, 52).contains("2 c.txt"));
+    assert!(screen.contents_between(0, 52, 0, 78).contains("3* 가.txt"));
+    view.handle(&mut e, mouse(MouseEventKind::Up(left), 56, 0), size);
+    assert_eq!(e.active_tab(), 2);
+    assert_eq!(e.file.path.as_ref(), Some(&paths[0]));
+    assert_eq!(e.buffer.selection(), Some(0..3));
+    assert!(e.buffer.breakpoints.contains(&1));
+    click_with(&mut view, &mut e, size, 56, 0, KeyModifiers::NONE);
+    assert!(
+        !e.file_panes,
+        "a drag is not the first half of a double-click"
+    );
+    ctrl(&mut e, 'z');
+    assert_eq!(e.buffer.text(), "");
+}
+
+#[test]
+fn dragging_a_split_title_uses_pane_widths_and_can_be_canceled() {
+    let dir = Scratch::new();
+    let paths = ["a", "b", "c"].map(|name| dir.path(name));
+    for (path, text) in paths.iter().zip(["alpha", "bravo", "charlie"]) {
+        fs::write(path, text).unwrap();
+    }
+    let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+    e.split_open_files();
+    e.set_divider_ratio(3, 1, (1, 9));
+    let size = (83, 12); // The second pane begins at column 18.
+    let mut view = View::default();
+    let left = MouseButton::Left;
+    for (escape, release_row, expected) in [(true, 0, 2), (false, 1, 2), (false, 0, 1)] {
+        view.handle(&mut e, mouse(MouseEventKind::Down(left), 60, 0), size);
+        view.handle(&mut e, mouse(MouseEventKind::Drag(left), 20, 0), size);
+        let screen = rendered(&mut view, &mut e, size, false);
+        assert!(screen.contents_between(0, 18, 0, 55).contains("2 c"));
+        assert!(screen.contents_between(1, 18, 1, 55).contains("charlie"));
+        assert!(screen.contents_between(1, 56, 1, 83).contains("bravo"));
+        if escape {
+            view.handle(
+                &mut e,
+                Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                size,
+            );
+        }
+        view.handle(
+            &mut e,
+            mouse(MouseEventKind::Up(left), 20, release_row),
+            size,
+        );
+        assert_eq!(e.active_tab(), expected);
+        assert_eq!(e.file.path.as_ref(), Some(&paths[2]));
+        assert!(e.file_panes);
+        assert_eq!(e.divider_ratio(3, 1), (1, 9));
+    }
+}
+
+#[test]
+fn dragging_at_the_screen_edges_reaches_hidden_tabs_and_stops_on_release() {
+    use std::time::{Duration, Instant};
+    let dir = Scratch::new();
+    let paths = ["a", "b", "c", "d"].map(|name| dir.path(name));
+    for split in [false, true] {
+        let mut e = Editor::from_paths(Mode::Standard, paths.to_vec()).unwrap();
+        e.file_panes = split;
+        let mut view = View::default();
+        let size = (25, 8);
+        let left = MouseButton::Left;
+        for (from, edge, goal) in [(2, 24, 3), (16, 0, 0)] {
+            view.handle(&mut e, mouse(MouseEventKind::Down(left), from, 0), size);
+            view.handle(&mut e, mouse(MouseEventKind::Drag(left), edge, 0), size);
+            for n in 1..=2 {
+                rendered(&mut view, &mut e, size, false);
+                assert!(view.tick_selection(&mut e, size, Instant::now() + Duration::from_secs(n)));
+            }
+            rendered(&mut view, &mut e, size, false);
+            view.handle(&mut e, mouse(MouseEventKind::Up(left), edge, 0), size);
+            assert_eq!(e.active_tab(), goal);
+            assert_eq!(e.file.path.as_ref(), Some(&paths[0]));
+            assert!(view.poll_interval(None).is_none());
+        }
+    }
+}
+
+#[test]
 fn file_tab_clicks_on_different_tabs_or_with_modifiers_do_not_split() {
     let mut e = editor("", Mode::Standard);
     ctrl(&mut e, 'n');
@@ -3942,12 +4042,16 @@ fn output_error_click_reuses_dirty_tabs_and_handles_missing_targets() {
     assert_eq!((e.active_tab(), e.tabs().len()), (1, 2));
     assert_eq!(e.buffer.text(), "first unsaved\n한글x");
     assert_eq!(e.buffer.cursor(), e.buffer.text().find('x').unwrap());
+    // The module keeps the entry's output and error marker across a tab move.
+    assert!(e.move_active_tab(0));
+    assert_eq!(e.source_location(0).unwrap().0.line, 2);
+    assert!(e.visible_execution().is_some());
     jump(
         &mut e,
         "Runtime error: Runtime Error at line 1:1: back to entry",
     );
-    assert_eq!(e.active_tab(), 0);
-    assert!(e.tabs()[1].dirty());
+    assert_eq!(e.active_tab(), 1);
+    assert!(e.tabs()[0].dirty());
 }
 
 #[test]
@@ -5275,6 +5379,32 @@ fn stepping_does_not_replace_unsaved_module_edits_or_switch_background_tabs() {
     assert_eq!(e.active_tab(), 1);
     assert!(e.buffer.text().starts_with("// local edit\n"));
     assert!(e.current_execution().is_none());
+}
+
+#[test]
+fn moving_either_debug_tab_keeps_the_module_connected_to_its_entry() {
+    let dir = Scratch::new();
+    let entry = dir.path("main.tee");
+    let module = dir.path("math.tee");
+    fs::write(&entry, "import math as m\nPRINT(m::inc(1))").unwrap();
+    fs::write(&module, "function inc(n) do\n    return n + 1\nend").unwrap();
+    let mut e = Editor::from_paths(Mode::Standard, vec![entry.clone(), module]).unwrap();
+    for command in [KeyCode::F(8), KeyCode::F(11)] {
+        key(&mut e, command);
+        wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+    }
+    assert_eq!(e.active_tab(), 1);
+    assert!(e.move_active_tab(0));
+    assert_eq!(e.source_location(0).unwrap().0.line, 2);
+    assert!(e.focused_execution().is_some());
+    e.select_tab(1);
+    assert!(e.move_active_tab(0));
+    e.select_tab(1);
+    assert!(e.focused_execution().is_some());
+    typed(&mut e, "c");
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(run.output.iter().any(|s| s == "2"));
+    assert_eq!(e.file.path.as_ref(), Some(&entry));
 }
 
 #[test]
