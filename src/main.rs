@@ -66,7 +66,8 @@ Alt+? or F1 help (:help in vi mode)    F2 switch mode    F4 format
 Tab complete    Ctrl+K check syntax
 F7 run     F8 debug / continue    F9 toggle breakpoint
 While paused or after a successful ProperTee run, e opens Evaluate    Enter submit    Esc back
-After a run, Esc edits with Output visible    Alt+O switches focus    F12 closes Output
+During or after Run, Esc returns to the editor and Alt+O switches Output focus
+F12 stops a run or debugger, then closes Output when pressed after it has ended
 Ctrl+F7 run / Ctrl+F8 debug with options and arguments   Up/Down recall history
 Tab selects --show-shell, --result-only and -p JSON   Space toggles a checkbox
 Click Output, Terminal or Variables to switch bottom tabs    Ctrl+T toggle terminal

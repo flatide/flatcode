@@ -738,7 +738,7 @@ impl Editor {
     pub fn focus_output(&mut self, focused: bool) {
         if let Some(run) = self
             .current_execution_mut()
-            .filter(|r| !r.active() && r.focused != focused)
+            .filter(|r| r.can_edit_source() && r.focused != focused)
         {
             run.focused = focused;
             run.images.selected = None;
@@ -773,6 +773,14 @@ impl Editor {
         }
         let run = doc.execution_for_source()?;
         Some((run.entry_location()?, matches!(run.state, State::Failed(_))))
+    }
+
+    fn launch_default(&mut self, kind: Kind) {
+        if self.current_execution().is_some_and(Execution::active) {
+            self.message = "Already running. Press F12 to stop first.".into();
+            return;
+        }
+        self.launch(kind, Options::default());
     }
 
     fn launch(&mut self, kind: Kind, options: Options) {
@@ -873,29 +881,32 @@ impl Editor {
         let Some(run) = self.current_execution_mut() else {
             return false;
         };
-        if !run.active() {
-            match (key.modifiers, key.code) {
-                (KeyModifiers::ALT, KeyCode::Char('o')) => {
-                    if key.kind == KeyEventKind::Press {
-                        if self.visible_shell().is_some() || self.focused_execution().is_none() {
-                            self.select_bottom(BottomTab::Output);
-                        } else {
-                            self.focus_output(false);
-                        }
+        match (key.modifiers, key.code) {
+            (KeyModifiers::ALT, KeyCode::Char('o')) if run.can_edit_source() => {
+                if key.kind == KeyEventKind::Press {
+                    if !run.focused || self.visible_shell().is_some() {
+                        self.select_bottom(BottomTab::Output);
+                    } else {
+                        self.focus_output(false);
                     }
-                    return true;
                 }
-                (KeyModifiers::NONE, KeyCode::F(12)) => {
-                    if key.kind == KeyEventKind::Press {
+                return true;
+            }
+            (KeyModifiers::NONE, KeyCode::F(12)) => {
+                if key.kind == KeyEventKind::Press {
+                    if run.active() {
+                        run.stop();
+                        self.hide_shell();
+                    } else {
                         let owner = self.execution_tab();
                         self.tabs[owner].execution = None;
                         self.output_jump = None;
                         self.reset_pending_input();
                     }
-                    return true;
                 }
-                _ => {}
+                return true;
             }
+            _ => {}
         }
         if !run.focused {
             return false;
@@ -913,17 +924,17 @@ impl Editor {
                 self.hide_shell();
             }
             KeyCode::Char(_) if !printable(key) => {}
-            KeyCode::Esc if !run.active() => self.focus_output(false),
-            KeyCode::Esc | KeyCode::F(12) | KeyCode::Char('x') => {
+            KeyCode::Esc if run.can_edit_source() => {
+                self.focus_output(false);
+                // Let vi use this same Esc to leave insert or visual mode.
+                return !matches!(self.mode, Mode::ViInsert | Mode::ViVisual);
+            }
+            KeyCode::Char('x') => {
                 run.stop();
                 self.hide_shell();
             }
-            KeyCode::F(7) | KeyCode::Char('r') if !run.active() => {
-                self.launch(Kind::Run, Options::default())
-            }
-            KeyCode::F(8) | KeyCode::Char('d') if !run.active() => {
-                self.launch(Kind::Debug, Options::default())
-            }
+            KeyCode::F(7) | KeyCode::Char('r') if !run.active() => self.launch_default(Kind::Run),
+            KeyCode::F(8) | KeyCode::Char('d') if !run.active() => self.launch_default(Kind::Debug),
             KeyCode::F(8) | KeyCode::Char('c') => self.resume_debugger(DebugCommand::Continue),
             KeyCode::Char('e') if run.can_evaluate() => {
                 if !run.active() {
@@ -1640,7 +1651,7 @@ impl Editor {
             let was_active = run.active();
             let was_running = matches!(run.state, State::Running);
             if run.poll() {
-                if !was_positioned {
+                if !was_positioned && run.focused && doc.execution_revision == doc.buffer.revision {
                     if let Some(at) = run.entry_location() {
                         doc.buffer.go_to_source(at.line, at.column);
                     }
@@ -1794,8 +1805,8 @@ impl Editor {
             ("comment", "") => self.comment_lines(LineComment::Add),
             ("uncomment", "") => self.comment_lines(LineComment::Remove),
             ("terminal", "") => self.toggle_shell(),
-            ("run", "") => self.launch(Kind::Run, Options::default()),
-            ("debug", "") => self.launch(Kind::Debug, Options::default()),
+            ("run", "") => self.launch_default(Kind::Run),
+            ("debug", "") => self.launch_default(Kind::Debug),
             ("break", "") => self.breakpoint(),
             ("help", "") => self.panel = Panel::Help,
             ("", "") => {}
@@ -2134,8 +2145,8 @@ impl Editor {
             KeyCode::F(4) => self.request_file_action(FileAction::Format),
             KeyCode::F(5) => self.prompt(PromptKind::ReplaceFind, String::new()),
             KeyCode::F(6) => self.prompt(PromptKind::SaveAs(None), String::new()),
-            KeyCode::F(7) => self.launch(Kind::Run, Options::default()),
-            KeyCode::F(8) => self.launch(Kind::Debug, Options::default()),
+            KeyCode::F(7) => self.launch_default(Kind::Run),
+            KeyCode::F(8) => self.launch_default(Kind::Debug),
             KeyCode::F(9) => self.breakpoint(),
             KeyCode::Char('F' | 'f')
                 if k.modifiers.contains(KeyModifiers::ALT)

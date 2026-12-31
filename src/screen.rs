@@ -64,7 +64,8 @@ const HELP: &[&str] = &[
     "F11/s Step into calls and imports   F10/n Step over   Shift+F11/o Step out",
     "Paused or after ProperTee finishes   e Evaluate   Enter Submit   Esc Back",
     "Tab Switch Output / Variables   Drag Variables to copy",
-    "PgUp/PgDn Scroll   ←/→ Pan variables   After run   Esc Edit   Alt+O Focus   F12 Close",
+    "During or after Run   Esc Back to editor   Alt+O Focus Output   F12 Stop/close",
+    "PgUp/PgDn Scroll   ←/→ Pan variables",
     "Tab  Complete word or alias::function, indent   Up/Down or Tab  Choose   Enter  Accept",
     "ProperTee .tee   Automatic diagnostics and highlighting with propertee2 --lsp",
     "ProperTee   Alt+G Definition   Alt+H or hover over a name for help   Esc Dismiss",
@@ -2336,6 +2337,9 @@ impl View {
                     State::Finished if run.can_evaluate() => "e Evaluate  Tab Vars  Esc Edit  F12 Close Output  F7 Run  F8 Debug",
                     State::Paused(_) => {
                         "s Into  n Over  o Out  c Continue  e Evaluate  b Break  Tab Output/Vars  x Stop"
+                    }
+                    State::Running | State::Stopping if run.kind == Kind::Run => {
+                        "Esc Back to editor   F12/x Stop   Wheel/PgUp/PgDn Scroll"
                     }
                     State::Running | State::Stopping => {
                         "F12/x Stop   F9 Breakpoint   Wheel/PgUp/PgDn Scroll"

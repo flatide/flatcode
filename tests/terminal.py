@@ -1282,6 +1282,17 @@ def stop_session(binary, directory):
         t.send(":run\r")
         assert b"[Output]" in t.expect("Run running")
         t.expect("waiting")
+        t.expect("Esc Back to editor")
+        t.send("\x1b")
+        frame = t.expect("VI NORMAL").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"Run running" in frame and b"F12 Stop" in frame
+        t.send("ix")
+        t.expect("VI INSERT")
+        t.send("\x1b")
+        t.expect("VI NORMAL")
+        t.send("x\x1bo")  # vi delete, then Alt+O to refocus the same run
+        frame = t.expect("Esc Back to editor").rsplit(b"\x1b[?25l", 1)[-1]
+        assert b"Run running" in frame and b"waiting" in frame
         t.resize(10, 54)
         t.process.send_signal(signal.SIGWINCH)
         t.send("\x1b[24~")  # F12
@@ -2482,6 +2493,8 @@ def external_runtime_session(binary, directory, runtime):
         t.paste('PRINT("wait" + "ing")\nSLEEP(60000)')
         t.send("\x1b[18~")
         t.expect("waiting")
+        t.send("\x1b")
+        assert b"Run running" in t.expect("Alt+O Focus   F12 Stop")
         t.send("\x1b[24~")  # stop the running process
         t.expect("Execution stopped")
         t.send("\x1b[19~")

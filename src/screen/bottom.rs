@@ -168,7 +168,11 @@ fn output_status(header: &mut String, run: &Execution, rows: usize) {
         }
     }
     if !run.focused {
-        header.push_str("   Alt+O Focus   F12 Close");
+        header.push_str(if run.active() {
+            "   Alt+O Focus   F12 Stop"
+        } else {
+            "   Alt+O Focus   F12 Close"
+        });
     }
     if matches!(run.state, State::Failed(_)) {
         header.push_str("   Click error to jump");

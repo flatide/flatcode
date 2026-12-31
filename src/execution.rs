@@ -668,6 +668,12 @@ impl Execution {
         self.worker.is_some() && !matches!(self.state, State::Finished)
     }
 
+    pub fn can_edit_source(&self) -> bool {
+        // A run uses the launch snapshot. A live debugger still needs matching
+        // source positions for its breakpoints and step commands.
+        self.kind == Kind::Run || !self.active()
+    }
+
     pub fn can_evaluate(&self) -> bool {
         matches!(self.state, State::Paused(_))
             || (matches!(self.state, State::Finished) && self.worker.is_some())

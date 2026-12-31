@@ -5640,6 +5640,68 @@ end"#;
 }
 
 #[test]
+fn escape_returns_to_vi_normal_without_stopping_a_running_script() {
+    let mut e = editor("PRINT(\"ready\")\nSLEEP(60000)", Mode::ViInsert);
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| r.output.iter().any(|s| s == "ready"));
+    key(&mut e, KeyCode::Esc);
+    assert!(e.mode == Mode::ViNormal);
+    assert!(e.focused_execution().is_none());
+    assert!(matches!(
+        e.visible_execution().unwrap().state,
+        State::Running
+    ));
+    typed(&mut e, "ix");
+    key(&mut e, KeyCode::Esc);
+    typed(&mut e, "x");
+    key(&mut e, KeyCode::Esc);
+    assert_eq!(e.buffer.text(), "PRINT(\"ready\")\nSLEEP(60000)");
+    assert!(matches!(
+        e.visible_execution().unwrap().state,
+        State::Running
+    ));
+    modified(&mut e, KeyCode::Char('o'), KeyModifiers::ALT);
+    assert!(e.focused_execution().is_some());
+    key(&mut e, KeyCode::Esc);
+    assert!(e.focused_execution().is_none());
+    for f in [7, 8] {
+        key(&mut e, KeyCode::F(f));
+        assert!(e
+            .visible_execution()
+            .unwrap()
+            .output
+            .iter()
+            .any(|s| s == "ready"));
+    }
+    key(&mut e, KeyCode::F(12));
+    assert!(matches!(
+        wait_execution(&mut e, |r| !r.active()).state,
+        State::Stopped
+    ));
+}
+
+#[test]
+fn background_run_keeps_its_source_and_does_not_move_the_editor_caret_on_error() {
+    let dir = Scratch::new();
+    let finish = dir.path("finish");
+    let source = format!(
+        "PRINT(\"ready\")\nloop FILE_EXISTS({finish:?}) == false infinite do\n    SLEEP(10)\nend\nFAIL(\"original\")"
+    );
+    let mut e = editor(&source, Mode::Standard);
+    key(&mut e, KeyCode::F(7));
+    wait_execution(&mut e, |r| r.output.iter().any(|s| s == "ready"));
+    key(&mut e, KeyCode::Esc);
+    typed(&mut e, "// edited");
+    assert!(e.buffer.text().starts_with("// edited"));
+    fs::write(finish, "").unwrap();
+    let run = wait_execution(&mut e, |r| !r.active());
+    assert!(matches!(run.state, State::Failed(_)));
+    assert!(run.output.iter().any(|s| s.contains("original")));
+    assert!(e.focused_execution().is_none());
+    assert_eq!((e.buffer.row(), e.buffer.column()), (0, 9));
+}
+
+#[test]
 fn stop_interrupts_running_sleep_and_a_paused_or_starting_debugger() {
     let mut e = editor(
         "PRINT(\"ready\")\nSLEEP(60000)\nPRINT(\"late\")",
@@ -5655,6 +5717,11 @@ fn stop_interrupts_running_sleep_and_a_paused_or_starting_debugger() {
         key(&mut e, KeyCode::F(8));
         if wait_for_entry {
             wait_execution(&mut e, |r| matches!(r.state, State::Paused(_)));
+            key(&mut e, KeyCode::Esc);
+            assert!(matches!(
+                e.focused_execution().unwrap().state,
+                State::Paused(_)
+            ));
         }
         typed(&mut e, "x");
         assert!(matches!(
